@@ -14,10 +14,19 @@ B := build
 
 all: tools
 
-tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info $(B)/xxq-exl3-decode
+tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info $(B)/xxq-exl3-decode $(B)/xxq-test-exl3-gemv
 
 $(B):
 	mkdir -p $(B)
+
+$(B)/exl3.o: src/quant/exl3.cpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
+
+$(B)/exl3_gemv.o: src/cuda/exl3_gemv.cu src/cuda/exl3_gemv.hpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
+	$(NVCC) $(CUDAFLAGS) $(INC) -Xcompiler -fPIC -c $< -o $@
+
+$(B)/xxq-test-exl3-gemv: tools/xxq_test_exl3_gemv.cu $(B)/exl3_gemv.o $(B)/exl3.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
+	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o -o $@ $(CUDALDG) -lcudart -lcublas
 
 $(B)/bench_gpu: tools/bench_gpu.cu | $(B)
 	$(NVCC) $(CUDAFLAGS) $< -o $@ $(CUDALDG) -lcuda

@@ -39,6 +39,20 @@ inline float f16_to_f32(uint16_t h) {
     return f32_from_bits(out);
 }
 
+// IEEE bfloat16 -> float (all bit patterns map cleanly to the upper 16 bits of fp32).
+inline float bf16_to_f32(uint16_t b) {
+    return f32_from_bits((uint32_t)b << 16);
+}
+
+// Round-to-nearest-even float -> bfloat16 (exact tie handling, NaN preserved).
+inline uint16_t bf16_from_f32(float f) {
+    uint32_t u = f32_bits(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
 inline uint16_t f16_from_f32(float f) {
     uint32_t u = f32_bits(f);
     uint32_t sign = (u >> 16) & 0x8000u;
