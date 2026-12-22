@@ -1,0 +1,32 @@
+# xxq build (Makefile; CMakeLists to follow once cmake is available)
+CUDA_HOME ?= /opt/cuda
+NVCC      ?= $(CUDA_HOME)/bin/nvcc
+CXX       ?= g++
+CXXFLAGS  ?= -O3 -std=c++20 -mavx2 -mfma -mf16c -Wall -Wextra -Wno-unused-parameter
+LDFLAGS   ?=
+CUDAFLAGS ?= -O3 -arch=sm_89 -std=c++20 --expt-relaxed-constexpr -Xcompiler -Wall
+CUDALDG   ?= -L$(CUDA_HOME)/lib64 -lcudart -lcublas
+INC       ?= -Isrc -I$(CUDA_HOME)/include
+
+B := build
+
+.PHONY: all tools clean
+
+all: tools
+
+tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io
+
+$(B):
+	mkdir -p $(B)
+
+$(B)/bench_gpu: tools/bench_gpu.cu | $(B)
+	$(NVCC) $(CUDAFLAGS) $< -o $@ $(CUDALDG) -lcuda
+
+$(B)/bench_cpu: tools/bench_cpu.cpp | $(B)
+	$(CXX) $(CXXFLAGS) $< -o $@ -pthread
+
+$(B)/bench_io: tools/bench_io.cpp | $(B)
+	$(CXX) $(CXXFLAGS) $< -o $@ -luring -pthread
+
+clean:
+	rm -rf $(B)

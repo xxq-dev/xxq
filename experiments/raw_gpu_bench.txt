@@ -1,0 +1,12 @@
+device: NVIDIA GeForce RTX 4050 Laptop GPU sm_89 SMs=20 mem=5821.8 MiB bus=96 bit
+mem free=5633.4 MiB total=5821.8 MiB
+read_bw blocks= 256: 160.7 GB/s (median 3.342 ms)
+read_bw blocks= 512: 162.0 GB/s (median 3.315 ms)
+read_bw blocks=1024: 162.2 GB/s (median 3.310 ms)
+read_bw blocks=2048: 163.3 GB/s (median 3.287 ms)
+write_bw: 158.1 GB/s (median 3.396 ms)
+d2d_copy_bw: 150.5 GB/s (r+w bytes; median 7.135 ms)
+pinned_h2d_bw: 13.40 GB/s (median 10.014 ms for 128 MiB)
+fp16_gemm 2048^3: 25.5 TFLOPS (median 0.673 ms)
+fp16_gemm 4096^3: 26.0 TFLOPS (median 5.280 ms)
+fp16_gemm 8192^3: 26.2 TFLOPS (median 41.960 ms)

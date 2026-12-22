@@ -1,0 +1,15 @@
+bandwidth 163.3 GB/s, peak 26.2 TFLOPS, MFU 0.5
+
+Decode ceiling, concurrency 1 (aggregate tok/s):
+  drafts accept       4K      32K     128K     195K     500K     976K
+       0    1.0       63       51       31       25       13        7
+
+Prefill ceiling (tok/s, practical):
+     4K     2502
+    32K     1727
+   128K      838
+   195K      615
+   500K      280
+   976K      151
+
+KV: 5.37 GB per 256K-token stream
