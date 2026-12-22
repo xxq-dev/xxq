@@ -34,3 +34,7 @@ Timestamped log of every experiment, numbers, verdict, reason.
   - 1.6 MiB: 1,493 IOPS @QD1 (2.45 GB/s) → 1,849 @QD8 (3.03 GB/s).
   - A first run on a `posix_fallocate`-only file returned impossible 88 TB/s (unwritten extents/zeros); discarded and replaced with `/dev/urandom` + fsync file.
 - **Verdict:** baseline recorded; **CPU is not the bottleneck for DRAM (~30 GB/s), GPU read bandwidth 163 GB/s ≈ 85% of 192 GB/s spec**, H2D 13.4 GB/s, FP16 GEMM 26.2 TFLOPS (practical prefill ceiling ~13.1 TFLOPS at 50% MFU). Exit P0 hardware measurements green. Root drive random 8 KiB performance is workable even through LUKS; NVMe1 unencrypted still preferred once mounted.
+
+### Decision — from-scratch implementation, no vendoring (2026-12-22 ~20:40)
+- User clarified: engine must be written from scratch; borrowing ideas/algorithms/reference implementations is allowed, but do NOT vendor third-party code. Removed the experimental `third_party/exllamav3` copy (EXL3 GEMV kernel extraction) and its test harness before committing.
+- ExLlamaV3 remains the numerical oracle/baseline only (installed in `.venv`, never linked into xxq). All kernels/model ops in `xxq/src` will be original implementations based on the documented EXL3/Qwen4 math.
