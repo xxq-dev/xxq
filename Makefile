@@ -14,7 +14,7 @@ B := build
 
 all: tools
 
-tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack
+tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info
 
 $(B):
 	mkdir -p $(B)
@@ -30,6 +30,9 @@ $(B)/bench_io: tools/bench_io.cpp | $(B)
 
 $(B)/xxq-pack: tools/xxq_pack.cpp src/util/json.hpp src/loader/safetensors.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) $< -o $@ -lcrypto
+
+$(B)/xxq-info: tools/xxq_info.cpp src/loader/xxq_model.hpp src/loader/safetensors.hpp src/util/json.hpp | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< -o $@
 
 clean:
 	rm -rf $(B)

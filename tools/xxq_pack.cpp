@@ -451,6 +451,7 @@ static void do_pack(const std::string& model_dir, const std::string& out_dir, co
     };
     Json cfg = read_json_file("config.json");
     Json qc = read_json_file("quantization_config.json");
+    if (!cfg.is_null() && cfg.is_object()) manifest["config"] = cfg;
     if (qc.contains("bits")) manifest["quant"] = Json::object();
     if (qc.contains("bits")) {
         manifest["quant"]["bits"] = qc.at("bits");
