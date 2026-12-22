@@ -1,0 +1,9 @@
+build/
+*.o
+*.so
+*.a
+__pycache__/
+.venv/
+experiments/raw/
+experiments/*.bin
+experiments/out/
