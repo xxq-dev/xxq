@@ -14,7 +14,7 @@ B := build
 
 all: tools
 
-tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info
+tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info $(B)/xxq-exl3-decode
 
 $(B):
 	mkdir -p $(B)
@@ -33,6 +33,9 @@ $(B)/xxq-pack: tools/xxq_pack.cpp src/util/json.hpp src/loader/safetensors.hpp |
 
 $(B)/xxq-info: tools/xxq_info.cpp src/loader/xxq_model.hpp src/loader/safetensors.hpp src/util/json.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) $< -o $@
+
+$(B)/xxq-exl3-decode: tools/xxq_exl3_decode.cpp src/quant/exl3.cpp src/quant/exl3.hpp src/quant/fp16.hpp src/loader/xxq_model.hpp | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< src/quant/exl3.cpp -o $@
 
 clean:
 	rm -rf $(B)
