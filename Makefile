@@ -14,7 +14,7 @@ B := build
 
 all: tools
 
-tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io
+tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack
 
 $(B):
 	mkdir -p $(B)
@@ -27,6 +27,9 @@ $(B)/bench_cpu: tools/bench_cpu.cpp | $(B)
 
 $(B)/bench_io: tools/bench_io.cpp | $(B)
 	$(CXX) $(CXXFLAGS) $< -o $@ -luring -pthread
+
+$(B)/xxq-pack: tools/xxq_pack.cpp src/util/json.hpp src/loader/safetensors.hpp | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< -o $@ -lcrypto
 
 clean:
 	rm -rf $(B)
