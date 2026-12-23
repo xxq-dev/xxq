@@ -62,6 +62,10 @@ void expand_streams(const float* emb, float* streams, int H, int D, cudaStream_t
 
 // MoE helpers.
 void moe_route(const float* logits, int E, int K, int32_t* sel, float* weights, cudaStream_t s = 0);
+// Same routing, but after all outputs are issued to (mapped host) memory writes done_flag=1 with a
+// system-scope fence so a polling host thread can consume sel/weights without a stream sync.
+void moe_route_mapped(const float* logits, int E, int K, int32_t* sel, float* weights,
+                      int* done_flag, cudaStream_t s = 0);
 void weighted_add(float* acc, const float* src, float weight, int n, cudaStream_t s = 0);
 void moe_finalize(const float* routed, const float* shared, const float* shared_logit, float* out,
                   int H, cudaStream_t s = 0);

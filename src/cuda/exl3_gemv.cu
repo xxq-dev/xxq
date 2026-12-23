@@ -524,6 +524,9 @@ void moe_down_kernel(MoeDownArgs a, float* partials, int* counters) {
 // windows), m16n8k16 fp32 accumulation, no per-k shared B staging or block barriers.
 constexpr int kTc2BM = 32;
 constexpr int kTc2BN = 128;
+// Padded shared-A row stride (halfs): 136*2B = 68 words; gid*68 mod 32 = gid*4 breaks the
+// 8-way bank conflict of the mma A-fragment loads (lanes with same tlane, different gid).
+constexpr int kTcAStride = 136;
 
 template <int K>
 __device__ __forceinline__ void tc_extract8(const uint32_t* __restrict__ blk, int lane, uint32_t s[8]) {
@@ -610,7 +613,7 @@ void exl3_gemm_tc_w4_kernel(const uint32_t* __restrict__ trellis,
                 out.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
                 out.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
             }
-            *reinterpret_cast<uint2*>(sh_a + r * 128 + lane * 4) = out;
+            *reinterpret_cast<uint2*>(sh_a + r * kTcAStride + lane * 4) = out;
         }
         __syncthreads();
 
@@ -634,10 +637,10 @@ void exl3_gemm_tc_w4_kernel(const uint32_t* __restrict__ trellis,
             for (int mm = 0; mm < 2; ++mm) {
                 const int r0 = mm * 16 + gid;
                 const int r1 = r0 + 8;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 2 * tlane);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 2 * tlane);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 8 + 2 * tlane);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 8 + 2 * tlane);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * kTcAStride + kin + 2 * tlane);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * kTcAStride + kin + 2 * tlane);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * kTcAStride + kin + 8 + 2 * tlane);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * kTcAStride + kin + 8 + 2 * tlane);
 #pragma unroll
                 for (int nn = 0; nn < 4; ++nn) {
                     asm volatile(
@@ -746,7 +749,7 @@ void exl3_gemm_tc_kernel(const uint32_t* __restrict__ trellis,
                 out.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
                 out.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
             }
-            *reinterpret_cast<uint2*>(sh_a + r * 128 + lane * 4) = out;
+            *reinterpret_cast<uint2*>(sh_a + r * kTcAStride + lane * 4) = out;
         }
         __syncthreads();
 
@@ -764,10 +767,10 @@ void exl3_gemm_tc_kernel(const uint32_t* __restrict__ trellis,
             for (int mm = 0; mm < 2; ++mm) {
                 const int r0 = mm * 16 + gid;
                 const int r1 = r0 + 8;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 2 * tlane);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 2 * tlane);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 8 + 2 * tlane);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 8 + 2 * tlane);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * kTcAStride + kin + 2 * tlane);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * kTcAStride + kin + 2 * tlane);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * kTcAStride + kin + 8 + 2 * tlane);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * kTcAStride + kin + 8 + 2 * tlane);
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -1075,7 +1078,7 @@ void moe_expert_gemm_tc_kernel(const MoeGemmTaskDev* __restrict__ tasks,
                 out.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
                 out.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
             }
-            *reinterpret_cast<uint2*>(sh_a + r * 128 + lane * 4) = out;
+            *reinterpret_cast<uint2*>(sh_a + r * kTcAStride + lane * 4) = out;
         }
         __syncthreads();
 
@@ -1093,10 +1096,10 @@ void moe_expert_gemm_tc_kernel(const MoeGemmTaskDev* __restrict__ tasks,
             for (int mm = 0; mm < 2; ++mm) {
                 const int r0 = mm * 16 + gid;
                 const int r1 = r0 + 8;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 2 * tlane);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 2 * tlane);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 8 + 2 * tlane);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 8 + 2 * tlane);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * kTcAStride + kin + 2 * tlane);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * kTcAStride + kin + 2 * tlane);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * kTcAStride + kin + 8 + 2 * tlane);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * kTcAStride + kin + 8 + 2 * tlane);
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"

@@ -140,6 +140,10 @@ private:
     cudaEvent_t route_copy_ev_ = nullptr;
     int odirect_fd_ = -1;
     uint8_t* route_pin_ = nullptr;  // 64 B pinned host buffer for router sel+weights
+    void* route_map_host_ = nullptr;   // 256 B mapped pinned router output + completion flag
+    uint8_t* route_map_dev_ = nullptr;
+    bool expert_copies_pending_ = false;
+    std::vector<cudaEvent_t> expert_copy_ev_;
 
     // Disk-authoritative QSA KV store + host gather/upload staging.
     KvDiskStore kv_;
@@ -169,6 +173,7 @@ private:
     const uint16_t* exl3_ptr(const std::string& section, uint64_t abs_off) const;
     uint8_t* expert_slot_base(int layer, int expert);
     void sync_expert_copies();
+    void finish_expert_copies(int layer_idx);
     void pread_expert_record(void* dst, size_t n, uint64_t off);
     void init_expert_cache_meta();
     void init_ram_cache_meta();

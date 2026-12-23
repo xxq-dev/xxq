@@ -14,6 +14,13 @@ void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, flo
 // 8-element uint4 weight loads, fp32 accumulation. Requires n_in % 8 == 0 and 16B-aligned w/x.
 void matvec_raw_fast(const uint16_t* w, bool bf16, const float* x, float* y, int n_out, int n_in,
                      cudaStream_t s = 0);
+// epilogue: 0 plain, 1 silu(acc/param), 2 2*sigmoid(acc/param).
+void matvec_raw_fast_epi(const uint16_t* w, bool bf16, const float* x, float* y, int n_out,
+                         int n_in, int epilogue, float param, cudaStream_t s = 0);
+// Fused GDN in_proj_b + in_proj_a matvecs and beta/g activation in one kernel.
+void gdn_ba_fused(const uint16_t* wb, const uint16_t* wa, bool bf16, const uint16_t* dt_bias,
+                  const uint16_t* a_log, const float* x, float* beta, float* gv, int n_out,
+                  int n_in, cudaStream_t s = 0);
 
 void expand_streams_batch(const float* emb, int m, float* streams, int H, int D, cudaStream_t s = 0);
 void hc_mixed_batch(const float* normed, const float* g, float* mixed, int m, int H, int D,

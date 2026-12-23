@@ -406,7 +406,8 @@ __global__ void expand_streams_kernel(const float* __restrict__ emb, float* __re
 }
 
 __global__ void moe_route_kernel(const float* __restrict__ logits, int E, int K,
-                                 int32_t* __restrict__ sel, float* __restrict__ weights) {
+                                 int32_t* __restrict__ sel, float* __restrict__ weights,
+                                 int* __restrict__ done_flag) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     float maxlog = logits[0];
     for (int e = 1; e < E; ++e) if (logits[e] > maxlog) maxlog = logits[e];
@@ -429,6 +430,10 @@ __global__ void moe_route_kernel(const float* __restrict__ logits, int E, int K,
     }
     sum += 1e-20f;
     for (int k = 0; k < K; ++k) weights[k] = hval(wtmp[k] / sum);
+    if (done_flag) {
+        __threadfence_system();
+        *reinterpret_cast<volatile int*>(done_flag) = 1;
+    }
 }
 
 __global__ void weighted_add_kernel(float* __restrict__ acc, const float* __restrict__ src,
@@ -1091,8 +1096,13 @@ void expand_streams(const float* emb, float* streams, int H, int D, cudaStream_t
     check_cuda(cudaGetLastError(), "expand_streams");
 }
 void moe_route(const float* logits, int E, int K, int32_t* sel, float* weights, cudaStream_t s) {
-    moe_route_kernel<<<1, 1, 0, s>>>(logits, E, K, sel, weights);
+    moe_route_kernel<<<1, 1, 0, s>>>(logits, E, K, sel, weights, nullptr);
     check_cuda(cudaGetLastError(), "moe_route");
+}
+void moe_route_mapped(const float* logits, int E, int K, int32_t* sel, float* weights,
+                      int* done_flag, cudaStream_t s) {
+    moe_route_kernel<<<1, 1, 0, s>>>(logits, E, K, sel, weights, done_flag);
+    check_cuda(cudaGetLastError(), "moe_route_mapped");
 }
 void weighted_add(float* acc, const float* src, float weight, int n, cudaStream_t s) {
     weighted_add_kernel<<<grid1(n, 256), 256, 0, s>>>(acc, src, weight, n);
