@@ -69,7 +69,9 @@ int main(int argc, char** argv) {
         ck(cudaMalloc(&dsv, sv.size()), "malloc sv");
         ck(cudaMalloc(&dx, x.size() * 4), "malloc x");
         ck(cudaMalloc(&dy, (size_t)m * r.n_out * 4), "malloc y");
-        ck(cudaMalloc(&dws, (size_t)m * r.n_in * 2), "malloc ws");
+        size_t ws_bytes = cuda::exl3_gemv_workspace_bytes(r.n_in, r.n_out, m);
+        ck(cudaMalloc(&dws, ws_bytes), "malloc ws");
+        ck(cudaMemset(dws, 0, ws_bytes), "zero ws");
         ck(cudaMemcpy(dtr, tr.data(), tr.size(), cudaMemcpyHostToDevice), "copy tr");
         ck(cudaMemcpy(dsu, su.data(), su.size(), cudaMemcpyHostToDevice), "copy su");
         ck(cudaMemcpy(dsv, sv.data(), sv.size(), cudaMemcpyHostToDevice), "copy sv");

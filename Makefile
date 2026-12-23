@@ -14,7 +14,7 @@ B := build
 
 all: tools
 
-tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info $(B)/xxq-exl3-decode $(B)/xxq-test-exl3-gemv $(B)/xxq-cpu-ref $(B)/xxq-test-cpu-ref $(B)/xxq-test-gpu-parity
+tools: $(B)/xxq-bench $(B)/xxq-bench-kernels $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info $(B)/xxq-exl3-decode $(B)/xxq-test-exl3-gemv $(B)/xxq-cpu-ref $(B)/xxq-test-cpu-ref $(B)/xxq-test-gpu-parity
 
 $(B):
 	mkdir -p $(B)
@@ -55,6 +55,9 @@ $(B)/xxq: tools/xxq_server.cpp $(B)/gpu_model.o $(B)/ops.o $(B)/exl3_gemv.o $(B)
 $(B)/xxq-test-exl3-gemv: tools/xxq_test_exl3_gemv.cu $(B)/exl3_gemv.o $(B)/exl3.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o -o $@ $(CUDALDG) -lcudart -lcublas
 
+$(B)/xxq-bench-kernels: tools/xxq_bench_kernels.cu $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
+	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -lcublas
+
 $(B)/bench_gpu: tools/bench_gpu.cu | $(B)
 	$(NVCC) $(CUDAFLAGS) $< -o $@ $(CUDALDG) -lcuda
 
@@ -75,3 +78,6 @@ $(B)/xxq-exl3-decode: tools/xxq_exl3_decode.cpp src/quant/exl3.cpp src/quant/exl
 
 clean:
 	rm -rf $(B)
+
+$(B)/xxq-bench: tools/xxq_bench.cpp $(B)/gpu_model.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64

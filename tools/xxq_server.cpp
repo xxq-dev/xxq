@@ -189,12 +189,14 @@ int main(int argc, char** argv) {
     std::string pack_dir;
     int64_t max_context = 4096;
     int experts = 512;
+    int ram_experts = 4096;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--serve") serve = true;
         else if (a == "--pack" && i + 1 < argc) pack_dir = argv[++i];
         else if (a == "--max-context" && i + 1 < argc) max_context = std::atoll(argv[++i]);
         else if (a == "--experts" && i + 1 < argc) experts = std::atoi(argv[++i]);
+        else if (a == "--ram-experts" && i + 1 < argc) ram_experts = std::atoi(argv[++i]);
         else {
             std::fprintf(stderr, "xxq: unknown argument %s\n", a.c_str());
             return 2;
@@ -207,7 +209,7 @@ int main(int argc, char** argv) {
     try {
         ModelWeights W;
         W.open(pack_dir);
-        GpuModel model(W, experts, max_context);
+        GpuModel model(W, experts, max_context, ram_experts);
         model.reset();
 
         std::atomic<bool> stop_requested{false};

@@ -65,6 +65,10 @@ void moe_route(const float* logits, int E, int K, int32_t* sel, float* weights, 
 void weighted_add(float* acc, const float* src, float weight, int n, cudaStream_t s = 0);
 void moe_finalize(const float* routed, const float* shared, const float* shared_logit, float* out,
                   int H, cudaStream_t s = 0);
+// Fused grouped-MoE finalize: routed = sum_k rw[k] * dy[k] in selection order, then + shared*sigmoid.
+void moe_weighted_finalize_grouped(const float* dy_all, const float* rw, const float* shared,
+                                   const float* shared_logit, float* out, int H, int K,
+                                   cudaStream_t s = 0);
 
 // QSA attention/indexer helpers.
 void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads, int head_dim,

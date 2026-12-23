@@ -446,6 +446,19 @@ __global__ void moe_finalize_kernel(const float* __restrict__ routed, const floa
     out[i] = routed[i] + shared[i] * sg;
 }
 
+__global__ void moe_weighted_finalize_grouped_kernel(const float* __restrict__ dy_all,
+                                                     const float* __restrict__ rw,
+                                                     const float* __restrict__ shared,
+                                                     const float* __restrict__ shared_logit,
+                                                     float* __restrict__ out, int H, int K) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= H) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) acc = fmaf(rw[k], dy_all[(size_t)k * H + i], acc);
+    float sg = sigmoid_d(shared_logit[0]);
+    out[i] = acc + shared[i] * sg;
+}
+
 __global__ void qsa_attend_single_v_kernel(const float* __restrict__ v, float* __restrict__ o_pre,
                                            int q_heads, int kv_heads, int head_dim) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -764,6 +777,13 @@ void moe_finalize(const float* routed, const float* shared, const float* shared_
                   int H, cudaStream_t s) {
     moe_finalize_kernel<<<grid1(H, 256), 256, 0, s>>>(routed, shared, shared_logit, out, H);
     check_cuda(cudaGetLastError(), "moe_finalize");
+}
+void moe_weighted_finalize_grouped(const float* dy_all, const float* rw, const float* shared,
+                                   const float* shared_logit, float* out, int H, int K,
+                                   cudaStream_t s) {
+    moe_weighted_finalize_grouped_kernel<<<grid1(H, 256), 256, 0, s>>>(
+        dy_all, rw, shared, shared_logit, out, H, K);
+    check_cuda(cudaGetLastError(), "moe_weighted_finalize_grouped");
 }
 void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads, int head_dim,
                          cudaStream_t s) {
