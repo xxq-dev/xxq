@@ -10,6 +10,9 @@
 #include <cuda_runtime.h>
 #include <sys/mman.h>
 #include <liburing.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
 
 #include "../cuda/exl3_gemv.hpp"
 #include "../cuda/prefill_ops.hpp"
@@ -23,6 +26,29 @@ namespace {
 constexpr size_t kArenaFloats = 12u * 1024u * 1024u;  // 48 MiB decode activation bump arena
 inline void cuda_ok(cudaError_t e, const char* what) { cuda::check_cuda(e, what); }
 inline bool is_bf16(const TensorRef& t) { return t.dtype == "BF16"; }
+
+inline void lru_unlink(int s, std::vector<int>& prev, std::vector<int>& next, int& head, int& tail) {
+    const int p = prev[(size_t)s], n = next[(size_t)s];
+    if (p >= 0) next[(size_t)p] = n; else head = n;
+    if (n >= 0) prev[(size_t)n] = p; else tail = p;
+    prev[(size_t)s] = next[(size_t)s] = -1;
+}
+inline void lru_push_front(int s, std::vector<int>& prev, std::vector<int>& next, int& head, int& tail) {
+    prev[(size_t)s] = -1;
+    next[(size_t)s] = head;
+    if (head >= 0) prev[(size_t)head] = s; else tail = s;
+    head = s;
+}
+inline void lru_touch(int s, std::vector<int>& prev, std::vector<int>& next, int& head, int& tail) {
+    if (head == s) return;
+    lru_unlink(s, prev, next, head, tail);
+    lru_push_front(s, prev, next, head, tail);
+}
+inline int lru_pop_back(std::vector<int>& prev, std::vector<int>& next, int& head, int& tail) {
+    const int s = tail;
+    lru_unlink(s, prev, next, head, tail);
+    return s;
+}
 }  // namespace
 
 GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_context_tokens,
@@ -30,7 +56,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     H_ = W_.cfg.hc_count;
     D_ = W_.cfg.hidden_size;
     if (W_.cfg.hidden_size != 2048) throw std::runtime_error("GpuModel currently expects hidden_size 2048");
-    exp_slots_ = std::max(1, expert_cache_slots);
+    exp_slots_ = expert_cache_slots;  // <= 0 selects auto-sizing from free VRAM after static allocs
     max_context_tokens_ = std::max<int64_t>(8, max_context_tokens);
     kv_dim_ = W_.cfg.num_key_value_heads * W_.cfg.head_dim;
     pooled_blocks_cap_ = (uint64_t)(max_context_tokens_ / W_.cfg.indexer_compress_ratio + 2);
@@ -108,29 +134,57 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
 
     exp_record_size_ = W_.pack.expert_record_size;
     if (exp_record_size_ == 0) throw std::runtime_error("expert record size missing");
+    if (exp_slots_ <= 0) {
+        size_t free_b = 0, total_b = 0;
+        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo auto expert cache");
+        const size_t reserve = 512ull << 20;
+        const size_t avail = (free_b > reserve) ? (free_b - reserve) : 0;
+        const int max_keys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
+        int auto_slots = (int)(avail / (size_t)exp_record_size_);
+        auto_slots = std::max(256, std::min(auto_slots, max_keys));
+        exp_slots_ = auto_slots;
+        std::fprintf(stderr, "[xxq] auto expert cache slots=%d (free=%.0f MiB, reserve=512 MiB)\n",
+                     exp_slots_, free_b / (1024.0 * 1024.0));
+    }
+    exp_slots_ = std::max(1, exp_slots_);
     size_t cache_bytes = (size_t)exp_slots_ * (size_t)exp_record_size_;
     cuda_ok(cudaMalloc(&exp_cache_dev_, cache_bytes), "cudaMalloc expert cache");
     vram_bytes_ += cache_bytes;
-    exp_staging_.resize((size_t)exp_record_size_);
-    exp_keys_.assign((size_t)exp_slots_, -1);
-    exp_lru_.clear();
-    exp_loaded_ = 0;
+    init_expert_cache_meta();
 
     ram_slots_ = std::max(0, ram_expert_slots);
     if (ram_slots_ > 0) {
         ram_bytes_ = (size_t)ram_slots_ * (size_t)exp_record_size_;
-        ram_cache_ = (uint8_t*)mmap(nullptr, ram_bytes_, PROT_READ | PROT_WRITE,
-                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (ram_cache_ == MAP_FAILED) {
-            ram_cache_ = nullptr;
-            throw std::runtime_error("mmap RAM expert cache failed");
+        void* pinned = nullptr;
+        cudaError_t he = cudaHostAlloc(&pinned, ram_bytes_, cudaHostAllocDefault);
+        if (he == cudaSuccess) {
+            ram_cache_ = reinterpret_cast<uint8_t*>(pinned);
+            ram_pinned_ = true;
+        } else {
+            cudaGetLastError();  // clear the host allocation error
+            ram_cache_ = (uint8_t*)mmap(nullptr, ram_bytes_, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (ram_cache_ == MAP_FAILED) {
+                ram_cache_ = nullptr;
+                throw std::runtime_error("RAM expert cache allocation failed");
+            }
+            madvise(ram_cache_, ram_bytes_, MADV_HUGEPAGE);
+            ram_pinned_ = false;
         }
-        madvise(ram_cache_, ram_bytes_, MADV_HUGEPAGE);
-        ram_keys_.assign((size_t)ram_slots_, -1);
-        ram_lru_.clear();
-        cuda_ok(cudaHostAlloc(&pin_stage_, (size_t)exp_record_size_, cudaHostAllocDefault),
-                "cudaHostAlloc expert staging");
+        init_ram_cache_meta();
     }
+    cuda_ok(cudaHostAlloc(&pin_ring_, (size_t)kPinRingSlots * (size_t)exp_record_size_,
+                          cudaHostAllocDefault), "cudaHostAlloc expert ring");
+    pin_ring_ev_.resize(kPinRingSlots);
+    for (auto& ev : pin_ring_ev_) {
+        cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate pin ring");
+    }
+    pin_ring_busy_.assign(kPinRingSlots, 0);
+    cuda_ok(cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking), "cudaStreamCreate aux");
+    cuda_ok(cudaEventCreateWithFlags(&route_kernel_ev_, cudaEventDisableTiming), "cudaEventCreate route");
+    cuda_ok(cudaEventCreateWithFlags(&route_copy_ev_, cudaEventDisableTiming), "cudaEventCreate route copy");
+    if (!std::getenv("XXQ_EXPERT_NO_ODIRECT"))
+        odirect_fd_ = ::open(W_.file.path.c_str(), O_RDONLY | O_DIRECT);
     cuda_ok(cudaHostAlloc(&route_pin_, 128, cudaHostAllocDefault), "cudaHostAlloc route staging");
     cuda_ok(cudaMalloc(&ntok_dev_, sizeof(int32_t)), "cudaMalloc ntok scratch");
     vram_bytes_ += sizeof(int32_t);
@@ -154,8 +208,16 @@ GpuModel::~GpuModel() {
         if (s.raw_block) cudaFree(s.raw_block);
     }
     if (exp_cache_dev_) cudaFree(exp_cache_dev_);
-    if (ram_cache_) munmap(ram_cache_, ram_bytes_);
-    if (pin_stage_) cudaFreeHost(pin_stage_);
+    if (ram_cache_) {
+        if (ram_pinned_) cudaFreeHost(ram_cache_);
+        else munmap(ram_cache_, ram_bytes_);
+    }
+    if (pin_ring_) cudaFreeHost(pin_ring_);
+    for (auto ev : pin_ring_ev_) if (ev) cudaEventDestroy(ev);
+    if (route_kernel_ev_) cudaEventDestroy(route_kernel_ev_);
+    if (route_copy_ev_) cudaEventDestroy(route_copy_ev_);
+    if (aux_stream_) cudaStreamDestroy(aux_stream_);
+    if (odirect_fd_ >= 0) ::close(odirect_fd_);
     if (route_pin_) cudaFreeHost(route_pin_);
     for (auto* p : kv_tmp_dev_) if (p) cudaFree(p);
     for (auto* p : kv_tmp_pin_) if (p) cudaFreeHost(p);
@@ -284,74 +346,133 @@ const uint16_t* GpuModel::exl3_ptr(const std::string& section, uint64_t abs_off)
     return reinterpret_cast<const uint16_t*>(base + (abs_off - sec.offset));
 }
 
-uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
-    int64_t key = (int64_t)layer * 100000 + expert;
-    int slot = -1;
-    for (int s = 0; s < exp_slots_; ++s) {
-        if (exp_keys_[(size_t)s] == key) { slot = s; break; }
+void GpuModel::init_expert_cache_meta() {
+    const int nkeys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
+    exp_map_.assign((size_t)nkeys, -1);
+    exp_slot_mapidx_.assign((size_t)exp_slots_, -1);
+    exp_prev_.assign((size_t)exp_slots_, -1);
+    exp_next_.assign((size_t)exp_slots_, -1);
+    exp_head_ = exp_tail_ = -1;
+    exp_free_.clear();
+    exp_free_.reserve((size_t)exp_slots_);
+    for (int s = exp_slots_ - 1; s >= 0; --s) exp_free_.push_back(s);
+    exp_loaded_ = 0;
+}
+
+void GpuModel::init_ram_cache_meta() {
+    const int nkeys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
+    ram_map_.assign((size_t)nkeys, -1);
+    ram_slot_mapidx_.assign((size_t)ram_slots_, -1);
+    ram_prev_.assign((size_t)ram_slots_, -1);
+    ram_next_.assign((size_t)ram_slots_, -1);
+    ram_head_ = ram_tail_ = -1;
+    ram_free_.clear();
+    ram_free_.reserve((size_t)ram_slots_);
+    for (int s = ram_slots_ - 1; s >= 0; --s) ram_free_.push_back(s);
+}
+
+void GpuModel::pread_expert_record(void* dst, size_t n, uint64_t off) {
+    const bool aligned = ((uintptr_t)dst % 4096 == 0) && (off % 4096 == 0) && (n % 4096 == 0);
+    if (odirect_fd_ >= 0 && aligned) {
+        size_t got = 0;
+        while (got < n) {
+            ssize_t r = ::pread(odirect_fd_, (char*)dst + got, n - got, (off_t)(off + got));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EINVAL) {  // filesystem rejected O_DIRECT; fall back permanently
+                    ::close(odirect_fd_);
+                    odirect_fd_ = -1;
+                    W_.file.pread((char*)dst + got, n - got, off + got);
+                    return;
+                }
+                throw std::runtime_error(std::string("pack O_DIRECT pread failed: ") + strerror(errno));
+            }
+            if (r == 0) throw std::runtime_error("unexpected EOF in pack");
+            got += (size_t)r;
+        }
+        return;
     }
+    W_.file.pread(dst, n, off);
+}
+
+void GpuModel::sync_expert_copies() {
+    if (aux_stream_) {
+        cuda_ok(cudaStreamSynchronize(aux_stream_), "sync expert copies");
+        for (auto& b : pin_ring_busy_) b = 0;
+    }
+}
+
+uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
+    const int E = W_.cfg.num_experts;
+    const int midx = layer * E + expert;
+    int slot = (midx >= 0 && midx < (int)exp_map_.size()) ? exp_map_[(size_t)midx] : -1;
     if (slot >= 0) {
         exp_hits_++;
-        auto it = std::find(exp_lru_.begin(), exp_lru_.end(), (int64_t)slot);
-        if (it != exp_lru_.end()) exp_lru_.erase(it);
-        exp_lru_.insert(exp_lru_.begin(), slot);
+        lru_touch(slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
         return exp_cache_dev_ + (size_t)slot * exp_record_size_;
     }
     exp_misses_++;
-    if ((int)exp_lru_.size() < exp_slots_) {
-        for (int s = 0; s < exp_slots_; ++s)
-            if (exp_keys_[(size_t)s] == -1) { slot = s; break; }
-        if (slot < 0) throw std::runtime_error("expert cache free slot bug");
+    if (!exp_free_.empty()) {
+        slot = exp_free_.back();
+        exp_free_.pop_back();
         exp_loaded_++;
     } else {
-        slot = (int)exp_lru_.back();
-        exp_lru_.pop_back();
-        exp_keys_[(size_t)slot] = -1;
+        slot = lru_pop_back(exp_prev_, exp_next_, exp_head_, exp_tail_);
+        const int old = exp_slot_mapidx_[(size_t)slot];
+        if (old >= 0) exp_map_[(size_t)old] = -1;
     }
+    exp_slot_mapidx_[(size_t)slot] = midx;
+    exp_map_[(size_t)midx] = slot;
+    lru_push_front(slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
+
     auto tl0 = std::chrono::steady_clock::now();
-    uint64_t off = W_.pack.expert_offset(layer, expert);
+    const uint64_t off = W_.pack.expert_offset(layer, expert);
     const size_t rec = (size_t)exp_record_size_;
     uint8_t* base = exp_cache_dev_ + (size_t)slot * rec;
     const uint8_t* src = nullptr;
-    // Host RAM cache lookup / fill.
-    int rslot = -1;
     if (ram_slots_ > 0) {
-        for (int s = 0; s < ram_slots_; ++s)
-            if (ram_keys_[(size_t)s] == key) { rslot = s; break; }
+        int rslot = ram_map_[(size_t)midx];
         if (rslot >= 0) {
             ram_hits_++;
-            auto it = std::find(ram_lru_.begin(), ram_lru_.end(), (int64_t)rslot);
-            if (it != ram_lru_.end()) ram_lru_.erase(it);
-            ram_lru_.insert(ram_lru_.begin(), rslot);
+            lru_touch(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
         } else {
             ram_misses_++;
-            if ((int)ram_lru_.size() < ram_slots_) {
-                for (int s = 0; s < ram_slots_; ++s)
-                    if (ram_keys_[(size_t)s] == -1) { rslot = s; break; }
+            if (!ram_free_.empty()) {
+                rslot = ram_free_.back();
+                ram_free_.pop_back();
             } else {
-                rslot = (int)ram_lru_.back();
-                ram_lru_.pop_back();
-                ram_keys_[(size_t)rslot] = -1;
+                rslot = lru_pop_back(ram_prev_, ram_next_, ram_head_, ram_tail_);
+                const int old = ram_slot_mapidx_[(size_t)rslot];
+                if (old >= 0) ram_map_[(size_t)old] = -1;
             }
-            uint8_t* dst = ram_cache_ + (size_t)rslot * rec;
-            W_.file.pread(dst, rec, off);
-            ram_keys_[(size_t)rslot] = key;
-            ram_lru_.insert(ram_lru_.begin(), rslot);
+            ram_slot_mapidx_[(size_t)rslot] = midx;
+            ram_map_[(size_t)midx] = rslot;
+            lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+            uint8_t* rbuf = ram_cache_ + (size_t)rslot * rec;
+            pread_expert_record(rbuf, rec, off);
         }
         src = ram_cache_ + (size_t)rslot * rec;
-        if (pin_stage_) {
-            std::memcpy(pin_stage_, src, rec);
-            cuda_ok(cudaMemcpy(base, pin_stage_, rec, cudaMemcpyHostToDevice), "copy expert record");
-        } else {
-            cuda_ok(cudaMemcpy(base, src, rec, cudaMemcpyHostToDevice), "copy expert record");
-        }
+    }
+    if (src && ram_pinned_) {
+        // Source is pinned host memory: direct async DMA with no staging copy.
+        cuda_ok(cudaMemcpyAsync(base, src, rec, cudaMemcpyHostToDevice, aux_stream_),
+                 "copy expert record async");
     } else {
-        W_.file.pread(exp_staging_.data(), rec, off);
-        cuda_ok(cudaMemcpy(base, exp_staging_.data(), rec, cudaMemcpyHostToDevice), "copy expert record");
+        const int ps = pin_ring_next_;
+        pin_ring_next_ = (pin_ring_next_ + 1) % kPinRingSlots;
+        if (pin_ring_busy_[(size_t)ps]) {
+            cuda_ok(cudaEventSynchronize(pin_ring_ev_[(size_t)ps]), "wait pin ring slot");
+            pin_ring_busy_[(size_t)ps] = 0;
+        }
+        uint8_t* pin = pin_ring_ + (size_t)ps * rec;
+        if (src) std::memcpy(pin, src, rec);
+        else pread_expert_record(pin, rec, off);
+        cuda_ok(cudaMemcpyAsync(base, pin, rec, cudaMemcpyHostToDevice, aux_stream_),
+                 "copy expert record async");
+        cuda_ok(cudaEventRecord(pin_ring_ev_[(size_t)ps], aux_stream_), "record pin ring event");
+        pin_ring_busy_[(size_t)ps] = 1;
     }
     exp_load_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
-    exp_keys_[(size_t)slot] = key;
-    exp_lru_.insert(exp_lru_.begin(), slot);
     return base;
 }
 
@@ -637,30 +758,46 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
     float* rw_dev = route_dev + K;
     cuda::moe_route(logits, E, K, sel_dev, rw_dev);
     double t1 = pnow(); mt_route += t1 - t0;
-    cuda_ok(cudaMemcpyAsync(route_pin_, route_dev, (K + K) * 4, cudaMemcpyDeviceToHost, 0),
+    // Copy the routing result on the aux stream; shared-expert compute stays on the main stream and
+    // overlaps both the route readback and host-side expert loading.
+    cuda_ok(cudaEventRecord(route_kernel_ev_, 0), "record route kernel event");
+    cuda_ok(cudaStreamWaitEvent(aux_stream_, route_kernel_ev_, 0), "aux wait route kernel");
+    cuda_ok(cudaMemcpyAsync(route_pin_, route_dev, (K + K) * 4, cudaMemcpyDeviceToHost, aux_stream_),
              "copy route async");
-    cuda_ok(cudaStreamSynchronize(0), "sync route");
+    cuda_ok(cudaEventRecord(route_copy_ev_, aux_stream_), "record route copy event");
+
+    // Shared expert (dense weights resident in VRAM), launched before routed experts and before the
+    // host blocks on the route readback so it runs while expert records are fetched.
+    float* sg = alloc_f32(1);
+    cuda::matvec_raw_fast(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_half, sg, 1, H);
+    float* sgy = alloc_f32(I);
+    gemv_exl3_dense(lw.moe.shared.gate, "dense", x_half, sgy, 1);
+    float* suy = alloc_f32(I);
+    gemv_exl3_dense(lw.moe.shared.up, "dense", x_half, suy, 1);
+    cuda::silu_mul_half(sgy, suy, sgy, I);
+    float* sdown = alloc_f32(H);
+    gemv_exl3_dense(lw.moe.shared.down, "dense", sgy, sdown, 0);
+
+    cuda_ok(cudaEventSynchronize(route_copy_ev_), "sync route readback");
     double t2 = pnow(); mt_sel += t2 - t1;
     int32_t sel[64];
     float rw[64];
     std::memcpy(sel, route_pin_, K * sizeof(int32_t));
     std::memcpy(rw, route_pin_ + K * 4, K * sizeof(float));
     if (sel_out) sel_out->assign(sel, sel + K);
-    float* routed = alloc_f32(H);
-    cuda_ok(cudaMemset(routed, 0, H * sizeof(float)), "memset routed");
 
     const ExpertLayout& L = W_.pack.layout;
     const int kt_gu = H / 16, nt_gu = I / 16;
     const int kt_d = I / 16, nt_d = H / 16;
-    // Pre-load all selected expert records before launching any compute so synchronous copies never
-    // wait behind the GPU work of an earlier expert in this layer.
     uint8_t* bases[64];
     for (int k = 0; k < K; ++k) bases[k] = expert_slot_base(layer_idx, sel[k]);
+    sync_expert_copies();
     double t3 = pnow(); mt_load += t3 - t2;
+
     const bool grouped = (K <= 16 && kt_gu == 128 && nt_gu == 32 && kt_d == 32 && nt_d == 128);
     float* dy_all = nullptr;
+    float* routed = nullptr;
     if (grouped) {
-        // One launch for all experts' gate+up (fused activation H128 per block), then all down.
         cuda::MoeGateUpExpert gu[16];
         for (int k = 0; k < K; ++k) {
             uint8_t* base = bases[k];
@@ -690,6 +827,8 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
         }
         cuda::moe_down_grouped(dn, K, kt_d, nt_d, 2, exl3_ws_, 0);
     } else {
+        routed = alloc_f32(H);
+        cuda_ok(cudaMemset(routed, 0, H * sizeof(float)), "memset routed");
         for (int k = 0; k < K; ++k) {
             uint8_t* base = bases[k];
             auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
@@ -705,17 +844,7 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
             cuda::weighted_add(routed, dy, rw[k], H);
         }
     }
-
     double t4 = pnow(); mt_experts += t4 - t3;
-    float* sg = alloc_f32(1);
-    cuda::matvec_raw_fast(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_half, sg, 1, H);
-    float* sgy = alloc_f32(I);
-    gemv_exl3_dense(lw.moe.shared.gate, "dense", x_half, sgy, 1);
-    float* suy = alloc_f32(I);
-    gemv_exl3_dense(lw.moe.shared.up, "dense", x_half, suy, 1);
-    cuda::silu_mul_half(sgy, suy, sgy, I);
-    float* sdown = alloc_f32(H);
-    gemv_exl3_dense(lw.moe.shared.down, "dense", sgy, sdown, 0);
     if (grouped)
         cuda::moe_weighted_finalize_grouped(dy_all, rw_dev, sdown, sg, out, H, K);
     else
@@ -1167,13 +1296,28 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     int32_t* sel_dev = reinterpret_cast<int32_t*>(alloc_f32((size_t)m * K));
     float* rw_dev = alloc_f32((size_t)m * K);
     cuda::moe_route_batch(logits, m, E, K, sel_dev, rw_dev, 0);
+    cuda_ok(cudaEventRecord(route_kernel_ev_, 0), "record prefill route event");
+    cuda_ok(cudaStreamWaitEvent(aux_stream_, route_kernel_ev_, 0), "aux wait prefill route");
     std::vector<int32_t> hsel((size_t)m * K);
     std::vector<float> hrw((size_t)m * K);
-    cuda_ok(cudaMemcpyAsync(hsel.data(), sel_dev, (size_t)m * K * 4, cudaMemcpyDeviceToHost, 0),
+    cuda_ok(cudaMemcpyAsync(hsel.data(), sel_dev, (size_t)m * K * 4, cudaMemcpyDeviceToHost, aux_stream_),
              "moe chunk sel d2h");
-    cuda_ok(cudaMemcpyAsync(hrw.data(), rw_dev, (size_t)m * K * 4, cudaMemcpyDeviceToHost, 0),
+    cuda_ok(cudaMemcpyAsync(hrw.data(), rw_dev, (size_t)m * K * 4, cudaMemcpyDeviceToHost, aux_stream_),
              "moe chunk rw d2h");
-    cuda_ok(cudaStreamSynchronize(0), "moe chunk route sync");
+    cuda_ok(cudaEventRecord(route_copy_ev_, aux_stream_), "record prefill route copy event");
+    // Shared expert compute is independent of routing; launch it now on the main stream so it runs
+    // while the host waits for routing and streams expert records from RAM/disk.
+    float* sg = alloc_f32(m);
+    cuda::raw_gemm(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_batch, m, D_,
+                   sg, 1, 0);
+    float* sgy = alloc_f32((size_t)m * I);
+    gemv_exl3_dense_rows(lw.moe.shared.gate, "dense", x_batch, m, sgy, true);
+    float* suy = alloc_f32((size_t)m * I);
+    gemv_exl3_dense_rows(lw.moe.shared.up, "dense", x_batch, m, suy, true);
+    cuda::silu_mul_half(sgy, suy, sgy, m * I, 0);
+    float* sdown = alloc_f32((size_t)m * H);
+    gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy, m, sdown, false);
+    cuda_ok(cudaEventSynchronize(route_copy_ev_), "moe chunk route sync");
     double p_t1 = pnow(); p_route = p_t1 - p_t0;
     double load0 = exp_load_s_;
     std::vector<int> cnt((size_t)E, 0), off((size_t)E + 1, 0), cur((size_t)E, 0);
@@ -1229,6 +1373,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     double p_t2 = pnow(); p_load += p_t2 - p_t1;
     size_t gu_bytes = gu_tasks.size() * sizeof(cuda::MoeGemmTask);
     void* gu_task_dev = alloc_f32((int)((gu_bytes + 3) / 4));
+    sync_expert_copies();
     cuda::moe_expert_gemm_tasks(gu_tasks.data(), (int)gu_tasks.size(), kt_gu, nt_gu, D_, I,
                                 x_batch, token_ids_dev, true, gu_task_dev, 0);
     cuda::silu_mul_half(gate_rows, up_rows, gate_rows, total_assign * I, 0);
@@ -1259,16 +1404,6 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
 
     if (mprof) cuda_ok(cudaStreamSynchronize(0), "moepf detail sync");
     double p_t3 = pnow(); p_tasks += p_t3 - p_t2;
-    float* sg = alloc_f32(m);
-    cuda::raw_gemm(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_batch, m, D_,
-                   sg, 1, 0);
-    float* sgy = alloc_f32((size_t)m * I);
-    gemv_exl3_dense_rows(lw.moe.shared.gate, "dense", x_batch, m, sgy, true);
-    float* suy = alloc_f32((size_t)m * I);
-    gemv_exl3_dense_rows(lw.moe.shared.up, "dense", x_batch, m, suy, true);
-    cuda::silu_mul_half(sgy, suy, sgy, m * I, 0);
-    float* sdown = alloc_f32((size_t)m * H);
-    gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy, m, sdown, false);
     cuda::moe_weighted_finalize_chunk(dy_all, sel_assign_dev, rw_dev, sdown, sg, out_batch, m, H,
                                       K, 0);
     if (mprof) {
@@ -1300,9 +1435,7 @@ void GpuModel::resize_expert_cache(int new_slots) {
     cuda_ok(cudaMalloc(&exp_cache_dev_, new_bytes), "cudaMalloc expert cache resize");
     vram_bytes_ += new_bytes;
     exp_slots_ = new_slots;
-    exp_keys_.assign((size_t)new_slots, -1);
-    exp_lru_.clear();
-    exp_loaded_ = 0;
+    init_expert_cache_meta();
 }
 
 void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,

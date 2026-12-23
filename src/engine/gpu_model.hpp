@@ -6,6 +6,7 @@
 #include <string>
 #include <functional>
 #include <vector>
+#include <cuda_runtime_api.h>
 
 #include "../model/weights.hpp"
 #include "kv_disk.hpp"
@@ -113,15 +114,31 @@ private:
     // Expert LRU cache: each VRAM slot and each host RAM slot holds one 1,589,248-byte record.
     uint8_t* exp_cache_dev_ = nullptr;
     uint64_t exp_record_size_ = 0;
-    std::vector<uint8_t> exp_staging_;
-    std::vector<int64_t> exp_keys_;   // -1 empty
-    std::vector<int64_t> exp_lru_;    // most-recent first
+    // O(1) expert cache: direct (layer,expert) -> slot maps and intrusive doubly-linked LRU lists.
+    std::vector<int> exp_map_;        // [layers*E] slot or -1
+    std::vector<int> exp_slot_mapidx_; // per slot: map index or -1
+    std::vector<int> exp_prev_, exp_next_;
+    int exp_head_ = -1, exp_tail_ = -1;
+    std::vector<int> exp_free_;       // free slot stack
     int ram_slots_ = 0;
     size_t ram_bytes_ = 0;
     uint8_t* ram_cache_ = nullptr;
-    std::vector<int64_t> ram_keys_;
-    std::vector<int64_t> ram_lru_;
-    uint8_t* pin_stage_ = nullptr;
+    bool ram_pinned_ = false;
+    std::vector<int> ram_map_;        // [layers*E] slot or -1
+    std::vector<int> ram_slot_mapidx_;
+    std::vector<int> ram_prev_, ram_next_;
+    int ram_head_ = -1, ram_tail_ = -1;
+    std::vector<int> ram_free_;
+    // Pinned staging ring for async expert H2D copies on aux_stream_.
+    static constexpr int kPinRingSlots = 8;
+    uint8_t* pin_ring_ = nullptr;
+    int pin_ring_next_ = 0;
+    std::vector<cudaEvent_t> pin_ring_ev_;
+    std::vector<uint8_t> pin_ring_busy_;
+    cudaStream_t aux_stream_ = nullptr;
+    cudaEvent_t route_kernel_ev_ = nullptr;
+    cudaEvent_t route_copy_ev_ = nullptr;
+    int odirect_fd_ = -1;
     uint8_t* route_pin_ = nullptr;  // 64 B pinned host buffer for router sel+weights
 
     // Disk-authoritative QSA KV store + host gather/upload staging.
@@ -151,6 +168,10 @@ private:
     const uint16_t* tensor_dev_u16(const TensorRef& t) const;
     const uint16_t* exl3_ptr(const std::string& section, uint64_t abs_off) const;
     uint8_t* expert_slot_base(int layer, int expert);
+    void sync_expert_copies();
+    void pread_expert_record(void* dst, size_t n, uint64_t off);
+    void init_expert_cache_meta();
+    void init_ram_cache_meta();
     void gemv_exl3_ptrs(const uint16_t* tr, const uint16_t* suh, const uint16_t* svh, int kt, int nt,
                         int words16, const float* x, float* y, int round_half_out);
     void gemv_exl3_dense(const Exl3Ref& r, const std::string& section, const float* x, float* y,
