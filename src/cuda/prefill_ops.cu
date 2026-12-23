@@ -98,6 +98,49 @@ void raw_gemm_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x
     }
 }
 
+template <bool BF16>
+__global__ __launch_bounds__(128)
+void matvec_raw_warp_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
+                            float* __restrict__ y, int n_out, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int gwarp = blockIdx.x * nwarps + warp_in_block;
+    const int total_warps = gridDim.x * nwarps;
+    for (int row = gwarp; row < n_out; row += total_warps) {
+        const uint16_t* wr = w + (size_t)row * n_in;
+        float acc = 0.0f;
+        if ((n_in & 7) == 0) {
+            const int vecs = n_in >> 3;
+            const uint4* wv = reinterpret_cast<const uint4*>(wr);
+            for (int v = lane; v < vecs; v += 32) {
+                const uint4 q = wv[v];
+                const float4 xa = *reinterpret_cast<const float4*>(x + (size_t)v * 8);
+                const float4 xb = *reinterpret_cast<const float4*>(x + (size_t)v * 8 + 4);
+                const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t lo = (uint16_t)(bits[i] & 0xffffu);
+                    const uint16_t hi = (uint16_t)(bits[i] >> 16);
+                    const float w0 = BF16 ? bf16v(lo) : f16v(lo);
+                    const float w1 = BF16 ? bf16v(hi) : f16v(hi);
+                    acc = __fmaf_rn(w0, xs[2 * i], acc);
+                    acc = __fmaf_rn(w1, xs[2 * i + 1], acc);
+                }
+            }
+        } else {
+            for (int i = lane; i < n_in; i += 32) {
+                const float wv = BF16 ? bf16v(wr[i]) : f16v(wr[i]);
+                acc = __fmaf_rn(wv, x[i], acc);
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) y[row] = acc;
+    }
+}
+
 __global__ void expand_streams_batch_kernel(const float* __restrict__ emb,
                                             float* __restrict__ streams, int total, int H, int D) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -260,6 +303,122 @@ void gdn_recurrence_chunk_kernel(const float* __restrict__ conv_out, const float
     for (int i = tid; i < kd * vd; i += blockDim.x) stg[i] = sh_st[i];
 }
 
+__global__ __launch_bounds__(256)
+void qsa_batch_scores_kernel(const float* __restrict__ qrope, const uint16_t* __restrict__ k_buf,
+                             const int32_t* __restrict__ indices, const int32_t* __restrict__ ntok,
+                             int m, int nmax, float* __restrict__ scores, int kv_dim, float scale) {
+    const int qi = blockIdx.x;
+    const int kvh = blockIdx.y;
+    if (qi >= m) return;
+    const int n = ntok[qi];
+    const int32_t* ind = indices + (size_t)qi * nmax;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = kvh * 8 + warp;  // qh=16, kvh=2
+    const float* qr = qrope + (size_t)qi * 4096 + (size_t)h * 256;
+    float qv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) qv[j] = qr[lane * 8 + j];
+    float* out = scores + ((size_t)qi * 16 + h) * nmax;
+    for (int ti = 0; ti < n; ++ti) {
+        const int t = ind[ti];
+        const uint16_t* kr = k_buf + (size_t)t * kv_dim + (size_t)kvh * 256 + lane * 8;
+        const uint4 v = *reinterpret_cast<const uint4*>(kr);
+        const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint16_t lo = (uint16_t)(bits[i] & 0xffffu);
+            const uint16_t hi = (uint16_t)(bits[i] >> 16);
+            dot = __fmaf_rn(qv[2 * i], f16v(lo), dot);
+            dot = __fmaf_rn(qv[2 * i + 1], f16v(hi), dot);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+        if (lane == 0) out[ti] = dot * scale;
+    }
+}
+
+__device__ __forceinline__ float block_reduce_max(float v, float* red) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    float r = -1e30f;
+    if (warp == 0) {
+        r = (lane < 8) ? red[lane] : -1e30f;
+        for (int off = 16; off > 0; off >>= 1) r = fmaxf(r, __shfl_down_sync(0xffffffffu, r, off));
+        if (lane == 0) red[0] = r;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+__device__ __forceinline__ float block_reduce_sum(float v, float* red) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    float r = 0.0f;
+    if (warp == 0) {
+        r = (lane < 8) ? red[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) r += __shfl_down_sync(0xffffffffu, r, off);
+        if (lane == 0) red[0] = r;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+__global__ __launch_bounds__(256)
+void qsa_batch_softmax_kernel(float* __restrict__ probs, const int32_t* __restrict__ ntok,
+                              int m, int nmax) {
+    const int qi = blockIdx.x;
+    const int h = blockIdx.y;
+    if (qi >= m) return;
+    const int n = ntok[qi];
+    float* row = probs + ((size_t)qi * 16 + h) * nmax;
+    __shared__ float red[8];
+    const int tid = threadIdx.x;
+    float mx = -1e30f;
+    for (int i = tid; i < n; i += 256) mx = fmaxf(mx, row[i]);
+    mx = block_reduce_max(mx, red);
+    float sum = 0.0f;
+    for (int i = tid; i < n; i += 256) {
+        const float e = expf(row[i] - mx);
+        row[i] = e;
+        sum += e;
+    }
+    sum = block_reduce_sum(sum, red);
+    const float inv = 1.0f / sum;
+    for (int i = tid; i < n; i += 256) row[i] *= inv;
+}
+
+__global__ __launch_bounds__(256)
+void qsa_batch_pv_kernel(const float* __restrict__ probs, const uint16_t* __restrict__ v_buf,
+                         const int32_t* __restrict__ indices, const int32_t* __restrict__ ntok,
+                         int m, int nmax, float* __restrict__ o_pre, int kv_dim) {
+    const int qi = blockIdx.x;
+    const int kvh = blockIdx.y;
+    if (qi >= m) return;
+    const int n = ntok[qi];
+    const int32_t* ind = indices + (size_t)qi * nmax;
+    const int d = threadIdx.x;  // 0..255
+    const float* pb = probs + (size_t)qi * 16 * nmax + (size_t)kvh * 8 * nmax;
+    float acc[8];
+#pragma unroll
+    for (int h = 0; h < 8; ++h) acc[h] = 0.0f;
+    for (int ti = 0; ti < n; ++ti) {
+        const int t = ind[ti];
+        const float vv = f16v(v_buf[(size_t)t * kv_dim + (size_t)kvh * 256 + d]);
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            acc[h] = __fmaf_rn(pb[(size_t)h * nmax + ti], vv, acc[h]);
+        }
+    }
+    float* ob = o_pre + (size_t)qi * 4096 + (size_t)kvh * 8 * 256 + d;
+#pragma unroll
+    for (int h = 0; h < 8; ++h) ob[(size_t)h * 256] = acc[h];
+}
+
 __global__ void moe_route_batch_kernel(const float* __restrict__ logits, int m, int E, int K,
                                        int32_t* __restrict__ sel, float* __restrict__ rw) {
     const int tok = blockIdx.x;
@@ -325,6 +484,17 @@ void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, flo
     ck(cudaGetLastError(), "raw_gemm");
 }
 
+void matvec_raw_fast(const uint16_t* w, bool bf16, const float* x, float* y, int n_out, int n_in,
+                     cudaStream_t s) {
+    if (n_out <= 0) return;
+    int warps = (n_out < 256) ? n_out : 256;
+    int blocks = (warps + 3) / 4;
+    if (blocks > 64) blocks = 64;
+    if (bf16) matvec_raw_warp_kernel<true><<<blocks, 128, 0, s>>>(w, x, y, n_out, n_in);
+    else matvec_raw_warp_kernel<false><<<blocks, 128, 0, s>>>(w, x, y, n_out, n_in);
+    ck(cudaGetLastError(), "matvec_raw_fast");
+}
+
 void expand_streams_batch(const float* emb, int m, float* streams, int H, int D, cudaStream_t s) {
     const int total = m * H * D;
     expand_streams_batch_kernel<<<(total + 255) / 256, 256, 0, s>>>(emb, streams, total, H, D);
@@ -373,6 +543,21 @@ void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* be
     gdn_recurrence_chunk_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state, core_out, m, nk, nv,
                                                     kd, vd);
     ck(cudaGetLastError(), "gdn_recurrence_chunk");
+}
+
+void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16_t* v_buf,
+                         const int32_t* indices, const int32_t* ntok, int m, int nmax,
+                         float* o_pre, float* tmp_probs, int kv_dim, cudaStream_t s) {
+    if (kv_dim != 512) throw std::runtime_error("qsa_batch_attention: expected kv_dim 512");
+    const float scale = 1.0f / sqrtf(256.0f);
+    qsa_batch_scores_kernel<<<dim3(m, 2, 1), 256, 0, s>>>(qrope, k_buf, indices, ntok, m, nmax,
+                                                           tmp_probs, kv_dim, scale);
+    ck(cudaGetLastError(), "qsa_batch_scores");
+    qsa_batch_softmax_kernel<<<dim3(m, 16, 1), 256, 0, s>>>(tmp_probs, ntok, m, nmax);
+    ck(cudaGetLastError(), "qsa_batch_softmax");
+    qsa_batch_pv_kernel<<<dim3(m, 2, 1), 256, 0, s>>>(tmp_probs, v_buf, indices, ntok, m, nmax,
+                                                      o_pre, kv_dim);
+    ck(cudaGetLastError(), "qsa_batch_pv");
 }
 
 void moe_route_batch(const float* logits, int m, int E, int K, int32_t* sel, float* rw,

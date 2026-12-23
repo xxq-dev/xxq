@@ -37,10 +37,12 @@ int main(int argc, char** argv) {
     int seed = 123;
     bool no_ref = false;
     int max_ctx = 8192;
+    int decode_steps = 0;
     for (int i = 3; i < argc; ++i) {
         if (std::string(argv[i]) == "--seed" && i + 1 < argc) seed = atoi(argv[++i]);
         else if (std::string(argv[i]) == "--no-ref") no_ref = true;
         else if (std::string(argv[i]) == "--max-ctx" && i + 1 < argc) max_ctx = atoi(argv[++i]);
+        else if (std::string(argv[i]) == "--decode" && i + 1 < argc) decode_steps = atoi(argv[++i]);
     }
     ModelWeights W;
     W.open(pack);
@@ -79,7 +81,23 @@ int main(int argc, char** argv) {
     double prefill_s = now_s() - t1;
     std::printf("n=%d token_loop=%.3fs (%.2f tok/s) prefill+last=%.3fs (%.2f tok/s) speedup=%.2fx\n",
                 n, loop_s, loop_s > 0 ? n / loop_s : 0.0, prefill_s, n / prefill_s, loop_s > 0 ? loop_s / prefill_s : 0.0);
-    if (no_ref) { std::printf("no-ref run\n"); return 0; }
+    if (no_ref) {
+        std::printf("no-ref run\n");
+        if (decode_steps > 0) {
+            int tok = 10;
+            for (int s = 0; s < decode_steps; ++s) {
+                double td0 = now_s();
+                GpuModelOptions o;
+                o.compute_logits = true;
+                auto r = model.forward(tok++, o);
+                double td = now_s() - td0;
+                int am = 0;
+                for (size_t i = 1; i < r.logits.size(); ++i) if (r.logits[i] > r.logits[(size_t)am]) am = (int)i;
+                std::printf("decode step %d (ctx=%lld): %.4fs argmax=%d\n", s, (long long)model.cache_len() - 1, td, am);
+            }
+        }
+        return 0;
+    }
     int rc = compare_logits(last_a, res.logits);
     if (do_trace && trace_a.layers.size() == trace_b.layers.size()) {
         auto rel2 = [](const std::vector<float>& a, const std::vector<float>& b) {

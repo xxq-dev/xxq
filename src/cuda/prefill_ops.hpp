@@ -10,6 +10,11 @@ namespace xxq::cuda {
 void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, float* y, int n_out,
               cudaStream_t s = 0);
 
+// Single-row raw F16/BF16 row-major matvec (decode path): one warp per output row, vectorized
+// 8-element uint4 weight loads, fp32 accumulation. Requires n_in % 8 == 0 and 16B-aligned w/x.
+void matvec_raw_fast(const uint16_t* w, bool bf16, const float* x, float* y, int n_out, int n_in,
+                     cudaStream_t s = 0);
+
 void expand_streams_batch(const float* emb, int m, float* streams, int H, int D, cudaStream_t s = 0);
 void hc_mixed_batch(const float* normed, const float* g, float* mixed, int m, int H, int D,
                     cudaStream_t s = 0);
@@ -28,6 +33,14 @@ void gdn_conv_chunk(const float* qkv, const uint16_t* conv_w, uint16_t* state, f
 void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* beta, uint16_t* state,
                           float* core_out, int m, int nk, int nv, int kd, int vd,
                           cudaStream_t s = 0);
+
+// Batched sparse QSA attention for long-context prefill: per-query selected-token index lists in
+// device memory, K/V stored in a full-context device buffer (token-major). Fixed model layout:
+// q_heads=16, kv_heads=2 (8 q heads per kv head), head_dim=256. Scores/softmax/probs use a scratch
+// buffer [m][q_heads][nmax] floats (overwritten in place by softmax probabilities).
+void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16_t* v_buf,
+                         const int32_t* indices, const int32_t* ntok, int m, int nmax,
+                         float* o_pre, float* tmp_probs, int kv_dim, cudaStream_t s = 0);
 
 // MoE chunk routing: one thread per token; same top-K/tie/softmax-hval logic as moe_route_kernel.
 void moe_route_batch(const float* logits, int m, int E, int K, int32_t* sel, float* rw,
