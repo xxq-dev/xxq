@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <functional>
 #include <vector>
 
 #include "../model/weights.hpp"
@@ -47,7 +48,8 @@ public:
     GpuModelResult forward(int64_t token, const GpuModelOptions& opt = {});
     // Chunked token-loop-free prefill for prompt tokens (no logits). Requires all tokens fit in the
     // GPU KV mirror (visible <= gpu_kv_cap); callers use forward() for the final prompt token.
-    void forward_prefill(const std::vector<int64_t>& tokens);
+    void forward_prefill(const std::vector<int64_t>& tokens,
+                         const std::function<void(int64_t)>& on_progress = {});
     int64_t cache_len() const { return cache_len_; }
     size_t vram_bytes_used() const { return vram_bytes_; }
     int expert_cache_slots() const { return exp_slots_; }

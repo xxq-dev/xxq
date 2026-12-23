@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
     std::string pack_dir;
     int64_t max_context = 4096;
     int experts = 512;
-    int ram_experts = 4096;
+    int ram_experts = 2048;
     std::string kv_file;
     int gpu_kv_tokens = -1;
     for (int i = 1; i < argc; ++i) {
@@ -340,7 +340,13 @@ int main(int argc, char** argv) {
                     std::vector<int64_t> ptok;
                     ptok.reserve((size_t)bulk);
                     for (int i = reused; i < reused + bulk; ++i) ptok.push_back(prompt[(size_t)i]);
-                    model.forward_prefill(ptok);
+                    model.forward_prefill(ptok, [&](int64_t done) {
+                        const int pr = reused + (int)done;
+                        double el = (now_ms() - t_prefill0) / 1000.0;
+                        double rate = el > 0 ? (double)(pr - reused) / el : 0.0;
+                        std::printf("PP %d %zu %.3f %.2f\n", pr, prompt.size(), el * 1000.0, rate);
+                        std::fflush(stdout);
+                    });
                     for (int i = reused; i < reused + bulk; ++i)
                         processed_tokens.push_back(prompt[(size_t)i]);
                     prompt_read = reused + bulk;

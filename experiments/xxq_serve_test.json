@@ -10,7 +10,7 @@
     "--kv-file",
     "/tmp/opencode/xxq_serve_kv.bin",
     "--ram-experts",
-    "4096"
+    "2048"
   ],
   "cwd": "/home/e0u/Projects/xxq-dev/xxq",
   "tokenizer": "/home/e0u/Projects/xxq-dev/xxq/tokenizer_qwen4",

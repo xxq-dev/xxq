@@ -64,6 +64,9 @@ $(B)/xxq-test-exl3-gemv: tools/xxq_test_exl3_gemv.cu $(B)/exl3_gemv.o $(B)/exl3.
 $(B)/xxq-bench-kernels: tools/xxq_bench_kernels.cu $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -lcublas
 
+$(B)/xxq-test-vram-fit: tools/xxq_test_vram_fit.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -luring -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
+
 $(B)/xxq-test-prefill: tools/xxq_test_prefill.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -luring -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
 

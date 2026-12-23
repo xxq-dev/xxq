@@ -1286,7 +1286,8 @@ void GpuModel::resize_expert_cache(int new_slots) {
     exp_loaded_ = 0;
 }
 
-void GpuModel::forward_prefill(const std::vector<int64_t>& tokens) {
+void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
+                               const std::function<void(int64_t)>& on_progress) {
     const ModelConfig& cfg = W_.cfg;
     static const bool pprof = std::getenv("XXQ_PREFILL_PROFILE") != nullptr;
     const bool progress = std::getenv("XXQ_PROGRESS") != nullptr;
@@ -1439,6 +1440,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens) {
         arena_used_ = 0;
         cache_len_ += S;
         off += (size_t)S;
+        if (on_progress) on_progress((int64_t)off);
         if (progress) {
             double el = pnow() - t_start_pf;
             std::fprintf(stderr, "[pf] superchunk done  pos=%lld S=%d elapsed=%.1fs rate=%.1f tok/s\n",
