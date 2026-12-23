@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../model/weights.hpp"
+#include "kv_disk.hpp"
 
 namespace xxq {
 
@@ -35,7 +36,8 @@ struct GpuModelResult {
 class GpuModel {
 public:
     explicit GpuModel(const ModelWeights& w, int expert_cache_slots = 512,
-                      int64_t max_context_tokens = 8192, int ram_expert_slots = 4096);
+                      int64_t max_context_tokens = 8192, int ram_expert_slots = 4096,
+                      const std::string& kv_path = "");
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -54,14 +56,16 @@ public:
     void reset_expert_stats() { exp_hits_ = exp_misses_ = ram_hits_ = ram_misses_ = 0; exp_load_s_ = 0.0; }
     double expert_load_seconds() const { return exp_load_s_; }
     size_t ram_cache_bytes() const { return ram_bytes_; }
+    const KvDiskStore& kv_store() const { return kv_; }
+    int gpu_kv_cache_tokens() const { return gpu_kv_cap_; }
 
 private:
     struct LayerStateDev {
         uint16_t* conv = nullptr;  // GDN conv state [8192*4] bf16
         uint16_t* gdn = nullptr;   // GDN recurrent state [32*128*128] fp16
         // QSA planes (GPU-resident for now; disk-authoritative KV comes later)
-        uint16_t* k_cache = nullptr;   // [max_context][kv_heads*head_dim] fp16
-        uint16_t* v_cache = nullptr;   // [max_context][kv_heads*head_dim] fp16
+        uint16_t* k_cache = nullptr;   // GPU mirror [gpu_kv_cap][kv_dim] fp16 (cache, disk is authoritative)
+        uint16_t* v_cache = nullptr;   // GPU mirror [gpu_kv_cap][kv_dim] fp16
         uint16_t* pooled = nullptr;    // [pooled_blocks_cap][indexer_head_dim] fp16
         uint16_t* raw_block = nullptr; // [4][indexer_head_dim] fp16 (current incomplete block)
     };
@@ -72,8 +76,11 @@ private:
     uint64_t exp_hits_ = 0, exp_misses_ = 0, ram_hits_ = 0, ram_misses_ = 0;
     double exp_load_s_ = 0.0;
     int64_t max_context_tokens_ = 8192;
+    int gpu_kv_cap_ = 8192;
     uint64_t pooled_blocks_cap_ = 0;
     int kv_dim_ = 512;
+    int n_qsa_ = 0;
+    std::vector<int> qsa_slot_;  // layer index -> QSA store slot (or -1)
     int exp_loaded_ = 0;
     size_t vram_bytes_ = 0;
     int64_t cache_len_ = 0;
@@ -112,6 +119,21 @@ private:
     uint8_t* pin_stage_ = nullptr;
     uint8_t* route_pin_ = nullptr;  // 64 B pinned host buffer for router sel+weights
 
+    // Disk-authoritative QSA KV store + host gather/upload staging.
+    KvDiskStore kv_;
+    std::vector<uint16_t*> kv_tmp_dev_;    // per QSA slot [2*kv_dim] halfs (K then V)
+    std::vector<uint16_t*> kv_tmp_pin_;    // pinned mirror of kv_tmp_dev_
+    std::vector<uint16_t*> pooled_tmp_dev_;
+    std::vector<uint16_t*> pooled_tmp_pin_;
+    std::vector<int64_t> pooled_pending_block_;
+    int64_t kv_deferred_pos_ = -1;         // GPU-cached token whose disk append is deferred to flush
+    int gather_cap_tokens_ = 0;
+    uint16_t* gather_k_dev_ = nullptr;
+    uint16_t* gather_v_dev_ = nullptr;
+    uint16_t* gather_k_pin_ = nullptr;
+    uint16_t* gather_v_pin_ = nullptr;
+    int32_t* indices_pin_ = nullptr;       // pinned int32 staging for sparse indices
+
     void upload_sections();
     void alloc_state();
     float* alloc_f32(int n);
@@ -130,6 +152,8 @@ private:
     void gdn_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, float* out);
     void qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, int64_t pos,
                        float* out);
+    void gather_qsa_kv_to_device(int slot, const int32_t* tokens, int n_tokens);
+    void flush_kv_disk();
     void moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float* x_half, float* out,
                        std::vector<int32_t>* sel_out);
 };
