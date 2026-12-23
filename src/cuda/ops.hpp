@@ -78,7 +78,7 @@ void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s = 0)
 void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s = 0);
 void qsa_block_scores(const float* q_idx, const uint16_t* pooled, int nb, int ih, int id, float scale,
                       float* scores, cudaStream_t s = 0);
-void qsa_topk_blocks(float* scores, int nb, int K, int32_t* sel_out, cudaStream_t s = 0);
+void qsa_topk_blocks(const float* scores, int nb, int K, int32_t* sel_out, cudaStream_t s = 0);
 void qsa_expand_indices(const int32_t* sel_blocks, int k, int nb, int visible, int cr,
                         int32_t* indices_out, int nsel, cudaStream_t s = 0);
 void attn_scores(const float* q, const uint16_t* k_cache, const int32_t* indices, int n_tokens,

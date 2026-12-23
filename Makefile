@@ -61,6 +61,9 @@ $(B)/xxq-test-exl3-gemv: tools/xxq_test_exl3_gemv.cu $(B)/exl3_gemv.o $(B)/exl3.
 $(B)/xxq-bench-kernels: tools/xxq_bench_kernels.cu $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -lcublas
 
+$(B)/xxq-test-gpu-qsa-perf: tools/xxq_test_gpu_qsa_perf.cpp $(B)/ops.o | $(B)
+	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/ops.o -o $@ $(CUDALDG) -lcudart
+
 $(B)/bench_gpu: tools/bench_gpu.cu | $(B)
 	$(NVCC) $(CUDAFLAGS) $< -o $@ $(CUDALDG) -lcuda
 
