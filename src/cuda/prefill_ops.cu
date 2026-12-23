@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cmath>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 
 namespace xxq::cuda {
@@ -96,6 +97,47 @@ void raw_gemm_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x
             const int col = col_base + 4 * tc + c;
             if (col < n_out) y[(size_t)row * n_out + col] = acc[r][c];
         }
+    }
+}
+
+template <bool BF16>
+__global__ __launch_bounds__(128)
+void raw_gemm_out4_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
+                          float* __restrict__ y, int m, int n_in) {
+    const int row = (int)blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const uint16_t* w0 = w;
+    const uint16_t* w1 = w + n_in;
+    const uint16_t* w2 = w + 2 * n_in;
+    const uint16_t* w3 = w + 3 * n_in;
+    const float* xr = x + (size_t)row * n_in;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int k = tid; k < n_in; k += 128) {
+        const float xv = xr[k];
+        a0 = __fmaf_rn(BF16 ? bf16v(w0[k]) : f16v(w0[k]), xv, a0);
+        a1 = __fmaf_rn(BF16 ? bf16v(w1[k]) : f16v(w1[k]), xv, a1);
+        a2 = __fmaf_rn(BF16 ? bf16v(w2[k]) : f16v(w2[k]), xv, a2);
+        a3 = __fmaf_rn(BF16 ? bf16v(w3[k]) : f16v(w3[k]), xv, a3);
+    }
+    __shared__ float red[4][4];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        a0 += __shfl_down_sync(0xffffffffu, a0, off);
+        a1 += __shfl_down_sync(0xffffffffu, a1, off);
+        a2 += __shfl_down_sync(0xffffffffu, a2, off);
+        a3 += __shfl_down_sync(0xffffffffu, a3, off);
+    }
+    if (lane == 0) {
+        red[warp][0] = a0; red[warp][1] = a1; red[warp][2] = a2; red[warp][3] = a3;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        const int c = tid;
+        float s = 0.0f;
+        for (int ww = 0; ww < 4; ++ww) s += red[ww][c];
+        y[(size_t)row * 4 + c] = s;
     }
 }
 
@@ -240,6 +282,136 @@ void gdn_conv_chunk_kernel(const float* __restrict__ qkv, const uint16_t* __rest
         s0 = o1; s1 = o2; s2 = o3; s3 = bf16b(q);
     }
     st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+}
+
+// Packed-column GDN chunk recurrence: 64 threads/block, each owns 2 adjacent v columns stored as a
+// packed half2 uint32 word. Shared state is [kd][64] uint32 (conflict-free consecutive words per
+// warp), unrolled 4x for independent accumulator chains. math order per cell preserved exactly.
+__global__ __launch_bounds__(64)
+void gdn_recurrence_chunk_v2_kernel(const float* __restrict__ conv_out,
+                                    const float* __restrict__ g, const float* __restrict__ beta,
+                                    uint16_t* __restrict__ state, float* __restrict__ core_out,
+                                    int m, int nk, int nv, int kd, int vd) {
+    if (kd != 128 || vd != 128) return;
+    const int vh = blockIdx.x;
+    const int tid = threadIdx.x;  // 0..63 -> v pair (2*tid, 2*tid+1)
+    const int group = nv / nk;
+    const int kh = vh / group;
+    const int kdim = nk * 128;
+    const int channels = 2 * kdim + nv * 128;
+    const int zn = nv * 128;
+    __shared__ uint32_t sh_st[128 * 64];
+    __shared__ float sh_q[128], sh_k[128];
+    __shared__ float sh_rq[4], sh_rk[4], sh_inv[2];
+    const int v0 = 2 * tid, v1 = v0 + 1;
+    const int sw = tid;  // word column 0..63
+    uint16_t* stg = state + (size_t)vh * 128 * 128;
+    // Load global state [k][v] into packed shared [k][64 words].
+    for (int kk = 0; kk < 128; kk += 2) {
+        const uint32_t a = *reinterpret_cast<const uint32_t*>(stg + (size_t)kk * 128 + v0);
+        const uint32_t b = *reinterpret_cast<const uint32_t*>(stg + (size_t)(kk + 1) * 128 + v0);
+        sh_st[kk * 64 + sw] = a;
+        sh_st[(kk + 1) * 64 + sw] = b;
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int t = 0; t < m; ++t) {
+        const float* cbase = conv_out + (size_t)t * channels;
+        const float* qsrc = cbase + (size_t)kh * 128;
+        const float* ksrc = cbase + kdim + (size_t)kh * 128;
+        const float q0 = qsrc[tid], q1 = qsrc[tid + 64];
+        const float k0 = ksrc[tid], k1 = ksrc[tid + 64];
+        float sq0 = q0 * q0, sq1 = q1 * q1;
+        float sk0 = k0 * k0, sk1 = k1 * k1;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sq0 += __shfl_down_sync(0xffffffffu, sq0, off);
+            sq1 += __shfl_down_sync(0xffffffffu, sq1, off);
+            sk0 += __shfl_down_sync(0xffffffffu, sk0, off);
+            sk1 += __shfl_down_sync(0xffffffffu, sk1, off);
+        }
+        if (lane == 0) {
+            sh_rq[warp] = sq0;
+            sh_rq[2 + warp] = sq1;
+            sh_rk[warp] = sk0;
+            sh_rk[2 + warp] = sk1;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float tq = 0.0f, tk = 0.0f;
+            for (int w = 0; w < 4; ++w) { tq += sh_rq[w]; tk += sh_rk[w]; }
+            sh_inv[0] = 1.0f / sqrtf(tq + 1e-6f);
+            sh_inv[1] = 1.0f / sqrtf(tk + 1e-6f);
+        }
+        __syncthreads();
+        sh_q[tid] = q0 * sh_inv[0];
+        sh_q[tid + 64] = q1 * sh_inv[0];
+        sh_k[tid] = k0 * sh_inv[1];
+        sh_k[tid + 64] = k1 * sh_inv[1];
+        __syncthreads();
+        const float gh = expf(g[(size_t)t * nv + vh]);
+        const float bh = beta[(size_t)t * nv + vh];
+        const float* vsrc = cbase + 2 * kdim + (size_t)vh * 128 + v0;
+        const float vv0 = vsrc[0], vv1 = vsrc[1];
+        float dot0 = 0.0f, dot1 = 0.0f;
+#pragma unroll 4
+        for (int kk = 0; kk < 128; kk += 4) {
+            const float kk0 = sh_k[kk], kk1 = sh_k[kk + 1], kk2 = sh_k[kk + 2], kk3 = sh_k[kk + 3];
+            const uint32_t w0 = sh_st[(kk + 0) * 64 + sw], w1 = sh_st[(kk + 1) * 64 + sw];
+            const uint32_t w2 = sh_st[(kk + 2) * 64 + sw], w3 = sh_st[(kk + 3) * 64 + sw];
+            dot0 = __fmaf_rn(kk0, f16v((uint16_t)(w0 & 0xffffu)), dot0);
+            dot0 = __fmaf_rn(kk1, f16v((uint16_t)(w1 & 0xffffu)), dot0);
+            dot0 = __fmaf_rn(kk2, f16v((uint16_t)(w2 & 0xffffu)), dot0);
+            dot0 = __fmaf_rn(kk3, f16v((uint16_t)(w3 & 0xffffu)), dot0);
+            dot1 = __fmaf_rn(kk0, f16v((uint16_t)(w0 >> 16)), dot1);
+            dot1 = __fmaf_rn(kk1, f16v((uint16_t)(w1 >> 16)), dot1);
+            dot1 = __fmaf_rn(kk2, f16v((uint16_t)(w2 >> 16)), dot1);
+            dot1 = __fmaf_rn(kk3, f16v((uint16_t)(w3 >> 16)), dot1);
+        }
+        const float ve0 = vv0 - dot0 * gh;
+        const float ve1 = vv1 - dot1 * gh;
+        float ov0 = 0.0f, ov1 = 0.0f;
+#pragma unroll 4
+        for (int kk = 0; kk < 128; kk += 4) {
+            const float kk0 = sh_k[kk], kk1 = sh_k[kk + 1], kk2 = sh_k[kk + 2], kk3 = sh_k[kk + 3];
+            const float qq0 = sh_q[kk], qq1 = sh_q[kk + 1], qq2 = sh_q[kk + 2], qq3 = sh_q[kk + 3];
+            uint32_t w[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) w[j] = sh_st[(kk + j) * 64 + sw];
+            float ns0[4], ns1[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float kv = j == 0 ? kk0 : (j == 1 ? kk1 : (j == 2 ? kk2 : kk3));
+                const float old0 = f16v((uint16_t)(w[j] & 0xffffu));
+                const float old1 = f16v((uint16_t)(w[j] >> 16));
+                ns0[j] = __fmaf_rn(old0, gh, (kv * ve0) * bh);
+                ns1[j] = __fmaf_rn(old1, gh, (kv * ve1) * bh);
+                sh_st[(kk + j) * 64 + sw] = (uint32_t)f16b(ns0[j]) | ((uint32_t)f16b(ns1[j]) << 16);
+            }
+            ov0 = __fmaf_rn(qq0, ns0[0], ov0);
+            ov0 = __fmaf_rn(qq1, ns0[1], ov0);
+            ov0 = __fmaf_rn(qq2, ns0[2], ov0);
+            ov0 = __fmaf_rn(qq3, ns0[3], ov0);
+            ov1 = __fmaf_rn(qq0, ns1[0], ov1);
+            ov1 = __fmaf_rn(qq1, ns1[1], ov1);
+            ov1 = __fmaf_rn(qq2, ns1[2], ov1);
+            ov1 = __fmaf_rn(qq3, ns1[3], ov1);
+        }
+        const float scale = 1.0f / sqrtf(128.0f);
+        const float o0 = ov0 * scale;
+        const float o1 = ov1 * scale;
+        float* dst = core_out + (size_t)t * zn + (size_t)vh * 128 + v0;
+        dst[0] = bf16v((uint16_t)(__float_as_uint(o0) >> 16));
+        dst[1] = bf16v((uint16_t)(__float_as_uint(o1) >> 16));
+        __syncthreads();
+    }
+    // Write back state transposed to global [k][v] layout.
+    for (int kk = 0; kk < 128; kk += 2) {
+        const uint32_t a = sh_st[kk * 64 + sw];
+        const uint32_t b = sh_st[(kk + 1) * 64 + sw];
+        *reinterpret_cast<uint32_t*>(stg + (size_t)kk * 128 + v0) = a;
+        *reinterpret_cast<uint32_t*>(stg + (size_t)(kk + 1) * 128 + v0) = b;
+    }
 }
 
 __global__ __launch_bounds__(128)
@@ -484,9 +656,14 @@ void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, flo
               cudaStream_t s) {
     if (m <= 0 || n_out <= 0) return;
     if (n_in % 32 != 0) throw std::runtime_error("raw_gemm: n_in must be multiple of 32");
-    dim3 grid((n_out + 31) / 32, (m + 31) / 32, 1);
-    if (bf16) raw_gemm_kernel<true><<<grid, 128, 0, s>>>(w, x, y, m, n_in, n_out);
-    else raw_gemm_kernel<false><<<grid, 128, 0, s>>>(w, x, y, m, n_in, n_out);
+    if (n_out == 4) {
+        if (bf16) raw_gemm_out4_kernel<true><<<m, 128, 0, s>>>(w, x, y, m, n_in);
+        else raw_gemm_out4_kernel<false><<<m, 128, 0, s>>>(w, x, y, m, n_in);
+    } else {
+        dim3 grid((n_out + 31) / 32, (m + 31) / 32, 1);
+        if (bf16) raw_gemm_kernel<true><<<grid, 128, 0, s>>>(w, x, y, m, n_in, n_out);
+        else raw_gemm_kernel<false><<<grid, 128, 0, s>>>(w, x, y, m, n_in, n_out);
+    }
     ck(cudaGetLastError(), "raw_gemm");
 }
 
@@ -636,8 +813,14 @@ void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* be
                           float* core_out, int m, int nk, int nv, int kd, int vd,
                           cudaStream_t s) {
     if (kd != 128) throw std::runtime_error("gdn_recurrence_chunk: kd must be 128");
-    gdn_recurrence_chunk_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state, core_out, m, nk, nv,
-                                                    kd, vd);
+    static const bool v2_off = std::getenv("XXQ_GDN_REC_V2") && std::atoi(std::getenv("XXQ_GDN_REC_V2")) == 0;
+    if (!v2_off && vd == 128) {
+        gdn_recurrence_chunk_v2_kernel<<<nv, 64, 0, s>>>(conv_out, g, beta, state, core_out, m, nk,
+                                                         nv, kd, vd);
+    } else {
+        gdn_recurrence_chunk_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state, core_out, m, nk, nv,
+                                                        kd, vd);
+    }
     ck(cudaGetLastError(), "gdn_recurrence_chunk");
 }
 

@@ -1023,6 +1023,146 @@ struct MoeGemmTaskDev {
 constexpr int kMoeTcBM = 32;
 constexpr int kMoeTcBN = 128;
 
+// 4-warp / 32-col tensor-core variant of the grouped MoE task kernel (shares the padded
+// shared-A stride and register-decoded fragments with the dense w4 GEMM).
+template <bool ROUND_OUT, bool INDIRECT>
+__global__ __launch_bounds__(128)
+void moe_expert_gemm_tc_w4_kernel(const MoeGemmTaskDev* __restrict__ tasks,
+                                  const float* __restrict__ x, int ldx,
+                                  const int32_t* __restrict__ row_src, int kt, int nt,
+                                  int out_stride) {
+    constexpr int K = 4;
+    constexpr int W = 32;
+    constexpr int S = kTcAStride;
+    const MoeGemmTaskDev task = tasks[blockIdx.y];
+    if (task.rows <= 0) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, tlane = lane & 3;
+    const int nb = blockIdx.x;
+    const int row_base = task.row_start;
+    const int col_base = nb * kMoeTcBN;
+    const int tile_col_base = nb * 8 + warp * 2;
+    const int rows_valid = min(kMoeTcBM, task.rows);
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    __half* sh_a = reinterpret_cast<__half*>(smem);
+    float* sh_out = reinterpret_cast<float*>(smem);
+
+    float c[2][4][4];
+#pragma unroll
+    for (int mm = 0; mm < 2; ++mm)
+#pragma unroll
+        for (int nn = 0; nn < 4; ++nn)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) c[mm][nn][q] = 0.0f;
+
+    const int chunks = kt / 8;
+    for (int ch = 0; ch < chunks; ++ch) {
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int r = warp * 8 + it;
+            uint2 out{0u, 0u};
+            if (r < rows_valid) {
+                const int src_row = INDIRECT ? row_src[row_base + r] : (row_base + r);
+                const int base_i = ch * 128 + lane * 4;
+                const float* xr = x + (size_t)src_row * ldx + base_i;
+                const __half* sr = task.suh + base_i;
+                float v0 = xr[0] * __half2float(sr[0]);
+                float v1 = xr[1] * __half2float(sr[1]);
+                float v2 = xr[2] * __half2float(sr[2]);
+                float v3 = xr[3] * __half2float(sr[3]);
+                hadamard128_warp(v0, v1, v2, v3, lane);
+                const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+                const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+                const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+                const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+                out.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                out.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+            }
+            *reinterpret_cast<uint2*>(sh_a + r * S + lane * 4) = out;
+        }
+        __syncthreads();
+
+        for (int kl = 0; kl < 8; ++kl) {
+            const int kg = ch * 8 + kl;
+            const int kin = kl * 16;
+            const uint32_t* base = task.tr + ((size_t)kg * nt + tile_col_base) * W;
+            uint32_t st0[8], st1[8];
+            tc_extract8<K>(base, lane, st0);
+            tc_extract8<K>(base + W, lane, st1);
+            uint32_t bb[4][2];
+            bb[0][0] = mul1_half2_bits(st0[0], st0[1]);
+            bb[0][1] = mul1_half2_bits(st0[2], st0[3]);
+            bb[1][0] = mul1_half2_bits(st0[4], st0[5]);
+            bb[1][1] = mul1_half2_bits(st0[6], st0[7]);
+            bb[2][0] = mul1_half2_bits(st1[0], st1[1]);
+            bb[2][1] = mul1_half2_bits(st1[2], st1[3]);
+            bb[3][0] = mul1_half2_bits(st1[4], st1[5]);
+            bb[3][1] = mul1_half2_bits(st1[6], st1[7]);
+#pragma unroll
+            for (int mm = 0; mm < 2; ++mm) {
+                const int r0 = mm * 16 + gid;
+                const int r1 = r0 + 8;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * S + kin + 2 * tlane);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * S + kin + 2 * tlane);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * S + kin + 8 + 2 * tlane);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * S + kin + 8 + 2 * tlane);
+#pragma unroll
+                for (int nn = 0; nn < 4; ++nn) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(c[mm][nn][0]), "+f"(c[mm][nn][1]), "+f"(c[mm][nn][2]), "+f"(c[mm][nn][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bb[nn][0]), "r"(bb[nn][1]));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mm = 0; mm < 2; ++mm) {
+        const int r0 = mm * 16 + gid;
+        const int r1 = r0 + 8;
+        const int cbase = warp * 32;
+#pragma unroll
+        for (int nn = 0; nn < 4; ++nn) {
+            const int c0 = cbase + nn * 8 + 2 * tlane;
+            sh_out[r0 * 128 + c0] = c[mm][nn][0];
+            sh_out[r0 * 128 + c0 + 1] = c[mm][nn][1];
+            sh_out[r1 * 128 + c0] = c[mm][nn][2];
+            sh_out[r1 * 128 + c0 + 1] = c[mm][nn][3];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int r = warp * 8 + it;
+        if (r >= rows_valid) continue;
+        float4 v = *reinterpret_cast<const float4*>(sh_out + r * 128 + lane * 4);
+        hadamard128_warp(v.x, v.y, v.z, v.w, lane);
+        const int c0 = col_base + lane * 4;
+        const uint32_t lo = *reinterpret_cast<const uint32_t*>(task.svh + c0);
+        const uint32_t hi = *reinterpret_cast<const uint32_t*>(task.svh + c0 + 2);
+        const __half2 h0 = *reinterpret_cast<const __half2*>(&lo);
+        const __half2 h1 = *reinterpret_cast<const __half2*>(&hi);
+        float o0 = v.x * __low2float(h0);
+        float o1 = v.y * __high2float(h0);
+        float o2 = v.z * __low2float(h1);
+        float o3 = v.w * __high2float(h1);
+        if constexpr (ROUND_OUT) {
+            o0 = __half2float(__float2half_rn(o0));
+            o1 = __half2float(__float2half_rn(o1));
+            o2 = __half2float(__float2half_rn(o2));
+            o3 = __half2float(__float2half_rn(o3));
+        }
+        float* dst = task.out + (size_t)r * out_stride + c0;
+        dst[0] = o0; dst[1] = o1; dst[2] = o2; dst[3] = o3;
+    }
+}
+
+
 template <bool ROUND_OUT, bool INDIRECT>
 __global__ __launch_bounds__(256)
 void moe_expert_gemm_tc_kernel(const MoeGemmTaskDev* __restrict__ tasks,
@@ -1464,7 +1604,27 @@ void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt
         const int blocks_n = nt / 8;
         const size_t smem = kMoeTcBM * kMoeTcBN * sizeof(float) + 16;
         dim3 grid(blocks_n, n_tasks, 1);
-        if (row_src) {
+        static const bool use_w4m = []() {
+            const char* e = std::getenv("XXQ_MOE_TC_W4");
+            return !(e && std::atoi(e) == 0);
+        }();
+        if (use_w4m) {
+            if (row_src) {
+                if (round_out)
+                    moe_expert_gemm_tc_w4_kernel<true, true><<<grid, 128, smem, stream>>>(
+                        reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, row_src, kt, nt, out_stride);
+                else
+                    moe_expert_gemm_tc_w4_kernel<false, true><<<grid, 128, smem, stream>>>(
+                        reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, row_src, kt, nt, out_stride);
+            } else {
+                if (round_out)
+                    moe_expert_gemm_tc_w4_kernel<true, false><<<grid, 128, smem, stream>>>(
+                        reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, nullptr, kt, nt, out_stride);
+                else
+                    moe_expert_gemm_tc_w4_kernel<false, false><<<grid, 128, smem, stream>>>(
+                        reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, nullptr, kt, nt, out_stride);
+            }
+        } else if (row_src) {
             if (round_out)
                 moe_expert_gemm_tc_kernel<true, true><<<grid, 256, smem, stream>>>(
                     reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, row_src, kt, nt, out_stride);

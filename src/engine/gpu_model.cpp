@@ -919,6 +919,9 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
 
 void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                                  const float* mixed_batch, int m, float* out_batch) {
+    static const bool gprof = std::getenv("XXQ_PREFILL_GDN_DETAIL") != nullptr;
+    auto gnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double gt0 = gnow();
     const ModelConfig& cfg = W_.cfg;
     const int nk = cfg.linear_num_key_heads, nv = cfg.linear_num_value_heads;
     const int kd = cfg.linear_key_head_dim, vd = cfg.linear_value_head_dim;
@@ -936,15 +939,29 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     float* gv = alloc_f32(m * nv);
     cuda::gdn_beta_g_batch(b, a, tensor_dev_u16(lw.gdn.dt_bias), tensor_dev_u16(lw.gdn.a_log), beta,
                            gv, m, nv, 0);
+    if (gprof) cudaStreamSynchronize(0);
+    double gt1 = gnow();
     float* conv_out = alloc_f32(m * channels);
     cuda::gdn_conv_chunk(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out, m, channels,
                          cfg.linear_conv_kernel_dim, 0);
+    if (gprof) cudaStreamSynchronize(0);
+    double gt2 = gnow();
     float* core = alloc_f32(m * zn);
     cuda::gdn_recurrence_chunk(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
+    if (gprof) cudaStreamSynchronize(0);
+    double gt3 = gnow();
     float* norm_half = alloc_f32(m * zn);
     cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, m * nv, vd,
                                  (float)cfg.rms_norm_eps, 0);
+    if (gprof) cudaStreamSynchronize(0);
+    double gt4 = gnow();
     gemv_exl3_dense_rows(lw.gdn.out_proj, "dense", norm_half, m, out_batch, false);
+    if (gprof) {
+        cudaStreamSynchronize(0);
+        double gt5 = gnow();
+        std::fprintf(stderr, "gdnpf[m=%d]: proj=%.5f conv=%.5f rec=%.5f norm=%.5f outproj=%.5f total=%.5f\n",
+                     m, gt1 - gt0, gt2 - gt1, gt3 - gt2, gt4 - gt3, gt5 - gt4, gt5 - gt0);
+    }
 }
 
 void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_dev) {
@@ -983,7 +1000,7 @@ void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_de
             offs[(size_t)i] = W_.pack.ple_row_offset((int)shard, row);
         }
         struct io_uring ring;
-        constexpr unsigned kQDepth = 128;
+        constexpr unsigned kQDepth = 1024;
         if (io_uring_queue_init(kQDepth, &ring, 0) != 0)
             throw std::runtime_error("io_uring_queue_init failed for PLE batch");
         int submitted = 0, completed = 0;
@@ -1536,7 +1553,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         throw std::runtime_error("GpuModel max_context_tokens exceeded");
     constexpr int kSub = 256;
     constexpr int kSuperShort = 8192;
-    constexpr int kSuperLongMax = 32768;
+    constexpr int kSuperLongMax = 65536;
     const size_t total_new = tokens.size();
     // Choose the long-context superchunk size subject to a VRAM budget (temp arena + per-layer KV
     // context staging + 300 MiB safety margin). Short (GPU-mirror) superchunks are clipped at the
