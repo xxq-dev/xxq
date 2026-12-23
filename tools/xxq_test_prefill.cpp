@@ -53,7 +53,9 @@ int main(int argc, char** argv) {
     if (n > 1) toks[0] = 5;
     if (n > 2) toks[1] = 6;
 
-    GpuModel model(W, 512, max_ctx, 4096, "/tmp/opencode/prefill_test_a.bin");
+    int ram_experts = 4096;
+    if (const char* e = std::getenv("XXQ_RAM_EXPERTS")) ram_experts = std::atoi(e);
+    GpuModel model(W, 512, max_ctx, ram_experts, "/tmp/opencode/prefill_test_a.bin");
     // Token loop reference.
     std::vector<float> last_a;
     GpuTrace trace_a, trace_b;

@@ -129,6 +129,8 @@ private:
     std::vector<int> ram_prev_, ram_next_;
     int ram_head_ = -1, ram_tail_ = -1;
     std::vector<int> ram_free_;
+    int ram_pin_layers_ = 0;
+    std::vector<uint8_t> ram_protected_;
     // Pinned staging ring for async expert H2D copies on aux_stream_.
     static constexpr int kPinRingSlots = 8;
     uint8_t* pin_ring_ = nullptr;

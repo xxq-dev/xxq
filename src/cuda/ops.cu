@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
 
 namespace xxq::cuda {
@@ -764,6 +765,78 @@ void qsa_topk_blocks_kernel(const float* __restrict__ scores, int nb, int K,
 }
 
 
+// Tiled batched block scores: each CTA handles QT query rows and 32 pooled blocks, reusing each
+// pooled tile in shared memory across QT queries. Arithmetic order per dot is identical to the
+// single-query kernel.
+template <int QT>
+__global__ __launch_bounds__(256)
+void qsa_block_scores_batch_tiled_kernel(const float* __restrict__ q_idx_base, int q_stride,
+                                         const uint16_t* __restrict__ pooled,
+                                         float* __restrict__ scores, int64_t pos_base,
+                                         int score_stride, int rows, int ih, int id, int cr,
+                                         float scale) {
+    constexpr int KPB = 32;
+    const int row0 = (int)blockIdx.y * QT;
+    const int nr = (rows - row0 < QT) ? (rows - row0) : QT;
+    const int nb_tile = (int)((pos_base + row0 + nr) / cr);
+    const int base = (int)blockIdx.x * KPB;
+    if (base >= nb_tile) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    __shared__ uint16_t sh_pt[KPB * 128];
+    const int nk = (nb_tile - base < KPB) ? (nb_tile - base) : KPB;
+    const int nvec = (nk * id) / 8;
+    const uint4* src = reinterpret_cast<const uint4*>(pooled + (size_t)base * id);
+    uint4* dst = reinterpret_cast<uint4*>(sh_pt);
+    for (int i = tid; i < nvec; i += 256) dst[i] = src[i];
+    __syncthreads();
+    const int d0 = lane * 4;
+    for (int qt = 0; qt < nr; ++qt) {
+        const int row = row0 + qt;
+        // Recompute this row's nb (varies only by row's visible count; CTA rows differ slightly).
+        int nb_row = (int)((pos_base + row + 1) / cr);
+        if (base >= nb_row) continue;
+        const float* q_idx = q_idx_base + (size_t)row * q_stride;
+        float qv[4][4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (h < ih) {
+                const float4 q = *reinterpret_cast<const float4*>(q_idx + h * 128 + d0);
+                qv[h][0] = q.x; qv[h][1] = q.y; qv[h][2] = q.z; qv[h][3] = q.w;
+            } else {
+                qv[h][0] = qv[h][1] = qv[h][2] = qv[h][3] = 0.0f;
+            }
+        }
+        const int nk_row = (nb_row - base < KPB) ? (nb_row - base) : KPB;
+        float* score_row = scores + (size_t)row * score_stride;
+        for (int k = warp; k < nk_row; k += 8) {
+            const uint2 pv = *reinterpret_cast<const uint2*>(sh_pt + k * 128 + d0);
+            const __half2 h0b = *reinterpret_cast<const __half2*>(&pv.x);
+            const __half2 h1b = *reinterpret_cast<const __half2*>(&pv.y);
+            const float p0 = __low2float(h0b), p1 = __high2float(h0b);
+            const float p2 = __low2float(h1b), p3 = __high2float(h1b);
+            float loc[4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+                loc[h] = fmaf(qv[h][0], p0, fmaf(qv[h][1], p1, fmaf(qv[h][2], p2, qv[h][3] * p3)));
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float v = loc[h];
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+                loc[h] = v;
+            }
+            if (lane == 0) {
+                float sm = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h)
+                    if (h < ih) sm += fmaxf(loc[h], 0.0f);
+                score_row[base + k] = sm * scale;
+            }
+        }
+    }
+}
+
 __global__ __launch_bounds__(512)
 void qsa_topk_blocks_batch_kernel(const float* __restrict__ scores_base, int score_stride,
                                   int64_t pos_base, int K, int cr,
@@ -1155,9 +1228,17 @@ void qsa_block_scores_batch(const float* q_idx_base, int q_stride, const uint16_
     if (ih != 4 || id != 128) throw std::runtime_error("qsa_block_scores_batch expects ih=4 id=128");
     const int max_nb = (int)((pos_base + rows) / cr);
     if (max_nb <= 0) return;
-    dim3 grid((max_nb + 31) / 32, (unsigned)rows, 1);
-    qsa_block_scores_batch_kernel<<<grid, 256, 0, s>>>(q_idx_base, q_stride, pooled, scores,
-                                                       pos_base, score_stride, ih, id, cr, scale);
+    static const bool tiled_off = std::getenv("XXQ_QSA_SCORES_OLD") && std::atoi(std::getenv("XXQ_QSA_SCORES_OLD")) == 1;
+    if (!tiled_off && ih == 4 && id == 128) {
+        constexpr int QT = 8;
+        dim3 grid((max_nb + 31) / 32, (unsigned)((rows + QT - 1) / QT), 1);
+        qsa_block_scores_batch_tiled_kernel<QT><<<grid, 256, 0, s>>>(q_idx_base, q_stride, pooled,
+            scores, pos_base, score_stride, rows, ih, id, cr, scale);
+    } else {
+        dim3 grid((max_nb + 31) / 32, (unsigned)rows, 1);
+        qsa_block_scores_batch_kernel<<<grid, 256, 0, s>>>(q_idx_base, q_stride, pooled, scores,
+                                                           pos_base, score_stride, ih, id, cr, scale);
+    }
     check_cuda(cudaGetLastError(), "qsa_block_scores_batch");
 }
 

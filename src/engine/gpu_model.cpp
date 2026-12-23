@@ -27,6 +27,19 @@ constexpr size_t kArenaFloats = 12u * 1024u * 1024u;  // 48 MiB decode activatio
 inline void cuda_ok(cudaError_t e, const char* what) { cuda::check_cuda(e, what); }
 inline bool is_bf16(const TensorRef& t) { return t.dtype == "BF16"; }
 
+size_t read_mem_available_bytes() {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    size_t avail_kb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long long v = 0;
+        if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1) { avail_kb = (size_t)v; break; }
+    }
+    std::fclose(f);
+    return avail_kb * 1024u;
+}
+
 inline void lru_unlink(int s, std::vector<int>& prev, std::vector<int>& next, int& head, int& tail) {
     const int p = prev[(size_t)s], n = next[(size_t)s];
     if (p >= 0) next[(size_t)p] = n; else head = n;
@@ -153,6 +166,17 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     init_expert_cache_meta();
 
     ram_slots_ = std::max(0, ram_expert_slots);
+    if (ram_expert_slots <= 0) {
+        const size_t avail = read_mem_available_bytes();
+        const size_t reserve = 3ull << 30;
+        const size_t usable = avail > reserve ? avail - reserve : 0;
+        const int max_keys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
+        int auto_slots = (int)(usable / (size_t)exp_record_size_);
+        auto_slots = std::max(256, std::min(auto_slots, max_keys));
+        ram_slots_ = auto_slots;
+        std::fprintf(stderr, "[xxq] auto RAM expert cache slots=%d (MemAvailable=%.0f MiB, reserve=3072 MiB)\n",
+                     ram_slots_, avail / (1024.0 * 1024.0));
+    }
     if (ram_slots_ > 0) {
         ram_bytes_ = (size_t)ram_slots_ * (size_t)exp_record_size_;
         void* pinned = nullptr;
@@ -369,10 +393,13 @@ void GpuModel::init_expert_cache_meta() {
 
 void GpuModel::init_ram_cache_meta() {
     const int nkeys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
+    const int E = W_.cfg.num_experts;
+    ram_pin_layers_ = std::min(W_.cfg.num_hidden_layers, ram_slots_ / std::max(1, 2 * E));
     ram_map_.assign((size_t)nkeys, -1);
     ram_slot_mapidx_.assign((size_t)ram_slots_, -1);
     ram_prev_.assign((size_t)ram_slots_, -1);
     ram_next_.assign((size_t)ram_slots_, -1);
+    ram_protected_.assign((size_t)ram_slots_, 0);
     ram_head_ = ram_tail_ = -1;
     ram_free_.clear();
     ram_free_.reserve((size_t)ram_slots_);
@@ -452,9 +479,11 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
         int rslot = ram_map_[(size_t)midx];
         if (rslot >= 0) {
             ram_hits_++;
-            lru_touch(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+            if (!ram_protected_[(size_t)rslot])
+                lru_touch(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
         } else {
             ram_misses_++;
+            const bool want_pin = (layer < ram_pin_layers_);
             if (!ram_free_.empty()) {
                 rslot = ram_free_.back();
                 ram_free_.pop_back();
@@ -462,10 +491,15 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
                 rslot = lru_pop_back(ram_prev_, ram_next_, ram_head_, ram_tail_);
                 const int old = ram_slot_mapidx_[(size_t)rslot];
                 if (old >= 0) ram_map_[(size_t)old] = -1;
+                ram_protected_[(size_t)rslot] = 0;
             }
             ram_slot_mapidx_[(size_t)rslot] = midx;
             ram_map_[(size_t)midx] = rslot;
-            lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+            if (want_pin) {
+                ram_protected_[(size_t)rslot] = 1;
+            } else {
+                lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+            }
             uint8_t* rbuf = ram_cache_ + (size_t)rslot * rec;
             pread_expert_record(rbuf, rec, off);
         }
