@@ -242,7 +242,8 @@ int main(int argc, char** argv) {
             cv.notify_one();
         });
 
-        std::printf("INFO engine=xxq-0.1\n");
+        std::printf("INFO engine=xxq-0.2 kv=disk-fp16 expert_slots=%d ram_expert_slots=%d mtp=0 images=0\n",
+                    model.expert_cache_slots(), ram_experts);
         std::printf("READY %lld stop\n", (long long)max_context);
         std::fflush(stdout);
 
@@ -265,7 +266,9 @@ int main(int argc, char** argv) {
             if (f[0] == "QUIT") break;
             if (f[0] != "GEN") {
                 if (f[0] == "VRAM") {
-                    std::printf("VRAM expert_slots=%d vram_free_mib=0\n", model.expert_cache_slots());
+                    std::printf("VRAM expert_slots=%d expert_cache_mib=%.0f vram_free_mib=0\n",
+                                model.expert_cache_slots(),
+                                model.expert_cache_slots() * 1.589248);
                     std::fflush(stdout);
                 }
                 continue;

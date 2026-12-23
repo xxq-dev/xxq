@@ -311,7 +311,7 @@ void qsa_batch_scores_kernel(const float* __restrict__ qrope, const uint16_t* __
     const int kvh = blockIdx.y;
     if (qi >= m) return;
     const int n = ntok[qi];
-    const int32_t* ind = indices + (size_t)qi * nmax;
+    const int32_t* ind = indices ? (indices + (size_t)qi * nmax) : nullptr;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = kvh * 8 + warp;  // qh=16, kvh=2
     const float* qr = qrope + (size_t)qi * 4096 + (size_t)h * 256;
@@ -320,7 +320,7 @@ void qsa_batch_scores_kernel(const float* __restrict__ qrope, const uint16_t* __
     for (int j = 0; j < 8; ++j) qv[j] = qr[lane * 8 + j];
     float* out = scores + ((size_t)qi * 16 + h) * nmax;
     for (int ti = 0; ti < n; ++ti) {
-        const int t = ind[ti];
+        const int t = ind ? ind[ti] : ti;
         const uint16_t* kr = k_buf + (size_t)t * kv_dim + (size_t)kvh * 256 + lane * 8;
         const uint4 v = *reinterpret_cast<const uint4*>(kr);
         const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
@@ -400,14 +400,14 @@ void qsa_batch_pv_kernel(const float* __restrict__ probs, const uint16_t* __rest
     const int kvh = blockIdx.y;
     if (qi >= m) return;
     const int n = ntok[qi];
-    const int32_t* ind = indices + (size_t)qi * nmax;
+    const int32_t* ind = indices ? (indices + (size_t)qi * nmax) : nullptr;
     const int d = threadIdx.x;  // 0..255
     const float* pb = probs + (size_t)qi * 16 * nmax + (size_t)kvh * 8 * nmax;
     float acc[8];
 #pragma unroll
     for (int h = 0; h < 8; ++h) acc[h] = 0.0f;
     for (int ti = 0; ti < n; ++ti) {
-        const int t = ind[ti];
+        const int t = ind ? ind[ti] : ti;
         const float vv = f16v(v_buf[(size_t)t * kv_dim + (size_t)kvh * 256 + d]);
 #pragma unroll
         for (int h = 0; h < 8; ++h) {
@@ -558,6 +558,26 @@ void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16
     qsa_batch_pv_kernel<<<dim3(m, 2, 1), 256, 0, s>>>(tmp_probs, v_buf, indices, ntok, m, nmax,
                                                       o_pre, kv_dim);
     ck(cudaGetLastError(), "qsa_batch_pv");
+}
+
+__global__ void set_int_kernel(int32_t* p, int v) { if (blockIdx.x == 0 && threadIdx.x == 0) *p = v; }
+
+void qsa_batch_attention_decode(const float* qrope, const uint16_t* k_buf, const uint16_t* v_buf,
+                                const int32_t* indices, int n_tokens, float* o_pre,
+                                float* tmp_probs, int kv_dim, int32_t* ntok_dev,
+                                cudaStream_t s) {
+    if (kv_dim != 512) throw std::runtime_error("qsa_batch_attention_decode: expected kv_dim 512");
+    constexpr int nmax = 2060;
+    set_int_kernel<<<1, 1, 0, s>>>(ntok_dev, n_tokens);
+    const float scale = 1.0f / sqrtf(256.0f);
+    qsa_batch_scores_kernel<<<dim3(1, 2, 1), 256, 0, s>>>(qrope, k_buf, indices, ntok_dev, 1, nmax,
+                                                           tmp_probs, kv_dim, scale);
+    ck(cudaGetLastError(), "qsa_decode_scores");
+    qsa_batch_softmax_kernel<<<dim3(1, 16, 1), 256, 0, s>>>(tmp_probs, ntok_dev, 1, nmax);
+    ck(cudaGetLastError(), "qsa_decode_softmax");
+    qsa_batch_pv_kernel<<<dim3(1, 2, 1), 256, 0, s>>>(tmp_probs, v_buf, indices, ntok_dev, 1, nmax,
+                                                      o_pre, kv_dim);
+    ck(cudaGetLastError(), "qsa_decode_pv");
 }
 
 void moe_route_batch(const float* logits, int m, int E, int K, int32_t* sel, float* rw,

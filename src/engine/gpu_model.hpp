@@ -136,6 +136,7 @@ private:
     uint16_t* gather_k_pin_ = nullptr;
     uint16_t* gather_v_pin_ = nullptr;
     int32_t* indices_pin_ = nullptr;       // pinned int32 staging for sparse indices
+    int32_t* ntok_dev_ = nullptr;          // 1-int device scratch for batched decode attention
     // Long-context prefill layer KV staging (one full-attention layer at a time; freed after prefill).
     uint16_t* pref_k_ = nullptr;
     uint16_t* pref_v_ = nullptr;
@@ -168,6 +169,7 @@ private:
                            float* out_batch);
     void ensure_prefill_kv(int64_t tokens);
     void free_prefill_kv();
+    void resize_expert_cache(int new_slots);
     void ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_dev);
     void ple_prefill(const float* ple_emb, int m, float* streams_batch);
     void gdn_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, float* out);

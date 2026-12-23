@@ -3,6 +3,9 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <liburing.h>
+#include <algorithm>
+#include <unordered_map>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -184,24 +187,112 @@ void KvDiskStore::gather(int slot, const int32_t* tokens, int n, uint16_t* k_out
                          uint16_t* v_out) {
     if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv gather: bad slot");
     const int64_t half_bytes = (int64_t)kv_dim_ * 2;
-    int64_t loaded_block = -1;
-    const uint8_t* block_ptr = nullptr;
+    const uint64_t key_base = (uint64_t)slot * (uint64_t)max_blocks_;
+    const size_t mask = (size_t)(cache_blocks_ - 1);
+    auto cache_idx = [&](uint64_t key) -> size_t {
+        const uint64_t h = key * 0x9E3779B97F4A7C15ull;
+        return (size_t)((h >> 32) ^ h) & mask;
+    };
+    // First pass: classify each token's block as pending/hit or miss.
+    struct Src { uint64_t key; int local; bool hit; const uint8_t* ptr; };
+    std::vector<Src> src((size_t)n);
+    std::vector<uint64_t> misses;
     for (int i = 0; i < n; ++i) {
         const int64_t t = tokens[i];
         if (t < 0) throw std::runtime_error("kv gather: negative token index");
         const int64_t block = t / 4;
         const int local = (int)(t % 4);
-        if (block != loaded_block) {
-            if (pending_block_[(size_t)slot] == block) {
-                block_ptr = pending_buf_.data() + (size_t)slot * (size_t)block_bytes_;
+        const uint64_t key = key_base + (uint64_t)block;
+        if (pending_block_[(size_t)slot] == block) {
+            src[(size_t)i] = {key, local, true,
+                              pending_buf_.data() + (size_t)slot * (size_t)block_bytes_};
+        } else {
+            const size_t ci = cache_idx(key);
+            if (cache_key_[ci] == key) {
+                cache_hits_++;
+                src[(size_t)i] = {key, local, true,
+                                  cache_buf_.data() + ci * (size_t)block_bytes_};
             } else {
-                block_ptr = load_block(slot, block);
+                src[(size_t)i] = {key, local, false, nullptr};
+                misses.push_back(key);
             }
-            loaded_block = block;
         }
-        const uint8_t* src = block_ptr + (size_t)local * (size_t)token_bytes_;
-        std::memcpy(k_out + (size_t)i * kv_dim_, src, (size_t)half_bytes);
-        std::memcpy(v_out + (size_t)i * kv_dim_, src + (size_t)half_bytes, (size_t)half_bytes);
+    }
+    if (!misses.empty()) {
+        std::sort(misses.begin(), misses.end());
+        misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
+        const int nm = (int)misses.size();
+        cache_misses_ += (uint64_t)nm;
+        file_reads_ += (uint64_t)nm;
+        std::vector<uint8_t> tmp((size_t)nm * (size_t)block_bytes_);
+        bool ok = false;
+        if (nm >= 8) {
+            struct io_uring ring;
+            constexpr unsigned kQ = 128;
+            if (io_uring_queue_init(kQ, &ring, 0) == 0) {
+                int submitted = 0, completed = 0;
+                bool failed = false;
+                while (completed < nm && !failed) {
+                    while (submitted < nm && submitted - completed < (int)kQ) {
+                        struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+                        if (!sqe) break;
+                        io_uring_prep_read(sqe, fd_kv_,
+                                           tmp.data() + (size_t)submitted * (size_t)block_bytes_,
+                                           (unsigned)block_bytes_,
+                                           (off_t)(misses[(size_t)submitted] *
+                                                   (uint64_t)block_bytes_));
+                        io_uring_sqe_set_data64(sqe, (uint64_t)submitted);
+                        submitted++;
+                    }
+                    if (io_uring_submit(&ring) < 0) { failed = true; break; }
+                    struct io_uring_cqe* cqe = nullptr;
+                    if (io_uring_wait_cqe(&ring, &cqe) < 0) { failed = true; break; }
+                    if (cqe->res != (int)block_bytes_) failed = true;
+                    io_uring_cqe_seen(&ring, cqe);
+                    completed++;
+                }
+                io_uring_queue_exit(&ring);
+                ok = !failed;
+            }
+        }
+        if (!ok) {
+            for (int b = 0; b < nm; ++b)
+                pread_exact(fd_kv_, tmp.data() + (size_t)b * (size_t)block_bytes_,
+                            (size_t)block_bytes_,
+                            misses[(size_t)b] * (uint64_t)block_bytes_);
+        }
+        // Copy every token's rows before inserting misses into the cache (hit pointers may be evicted).
+        for (int i = 0; i < n; ++i) {
+            const Src& sref = src[(size_t)i];
+            const uint8_t* srcb;
+            if (sref.hit) {
+                srcb = sref.ptr + (size_t)sref.local * (size_t)token_bytes_;
+            } else {
+                const int b = (int)(std::lower_bound(misses.begin(), misses.end(), sref.key) -
+                                    misses.begin());
+                srcb = tmp.data() + (size_t)b * (size_t)block_bytes_ +
+                       (size_t)sref.local * (size_t)token_bytes_;
+            }
+            std::memcpy(k_out + (size_t)i * kv_dim_, srcb, (size_t)half_bytes);
+            std::memcpy(v_out + (size_t)i * kv_dim_, srcb + (size_t)half_bytes, (size_t)half_bytes);
+        }
+        // Insert the loaded blocks into the direct-mapped cache.
+        for (int b = 0; b < nm; ++b) {
+            const size_t ci = cache_idx(misses[(size_t)b]);
+            if (cache_key_[ci] != misses[(size_t)b]) {
+                std::memcpy(cache_buf_.data() + ci * (size_t)block_bytes_,
+                            tmp.data() + (size_t)b * (size_t)block_bytes_,
+                            (size_t)block_bytes_);
+                cache_key_[ci] = misses[(size_t)b];
+            }
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            const Src& sref = src[(size_t)i];
+            const uint8_t* srcb = sref.ptr + (size_t)sref.local * (size_t)token_bytes_;
+            std::memcpy(k_out + (size_t)i * kv_dim_, srcb, (size_t)half_bytes);
+            std::memcpy(v_out + (size_t)i * kv_dim_, srcb + (size_t)half_bytes, (size_t)half_bytes);
+        }
     }
 }
 

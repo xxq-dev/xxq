@@ -132,6 +132,8 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
                 "cudaHostAlloc expert staging");
     }
     cuda_ok(cudaHostAlloc(&route_pin_, 128, cudaHostAllocDefault), "cudaHostAlloc route staging");
+    cuda_ok(cudaMalloc(&ntok_dev_, sizeof(int32_t)), "cudaMalloc ntok scratch");
+    vram_bytes_ += sizeof(int32_t);
 
     reset();
 }
@@ -164,6 +166,7 @@ GpuModel::~GpuModel() {
     if (gather_k_pin_) cudaFreeHost(gather_k_pin_);
     if (gather_v_pin_) cudaFreeHost(gather_v_pin_);
     if (indices_pin_) cudaFreeHost(indices_pin_);
+    if (ntok_dev_) cudaFree(ntok_dev_);
     if (pref_k_) cudaFree(pref_k_);
     if (pref_v_) cudaFree(pref_v_);
 }
@@ -598,13 +601,21 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
         attn_indices = nullptr;
     }
 
-    float* asc = alloc_f32(qh * n_tokens);
-    float* aprobs = alloc_f32(qh * n_tokens);
-    cuda::attn_scores(qrope, k_src, attn_indices, n_tokens, kvdim, qh, kvh, hd,
-                      1.0f / std::sqrt((float)hd), asc);
-    cuda::attn_softmax(asc, aprobs, n_tokens, qh);
     float* o_pre = alloc_f32(qdim);
-    cuda::attn_pv(aprobs, v_src, attn_indices, n_tokens, kvdim, qh, kvh, hd, o_pre);
+    if (sparse) {
+        // Fused batched-style two-pass attention for the 2,048 selected tokens: far fewer launches
+        // and one K/V read per kv-head instead of 32,768 tiny blocks.
+        float* tmp_probs = alloc_f32((size_t)qh * 2060);
+        cuda::qsa_batch_attention_decode(qrope, k_src, v_src, attn_indices, n_tokens, o_pre,
+                                         tmp_probs, kvdim, ntok_dev_, 0);
+    } else {
+        float* asc = alloc_f32(qh * n_tokens);
+        float* aprobs = alloc_f32(qh * n_tokens);
+        cuda::attn_scores(qrope, k_src, attn_indices, n_tokens, kvdim, qh, kvh, hd,
+                          1.0f / std::sqrt((float)hd), asc);
+        cuda::attn_softmax(asc, aprobs, n_tokens, qh);
+        cuda::attn_pv(aprobs, v_src, attn_indices, n_tokens, kvdim, qh, kvh, hd, o_pre);
+    }
     cuda::sigmoid_gate_mul_half(o_pre, gg, qdim);
     gemv_exl3_dense(lw.qsa.o_proj, "dense", o_pre, out, 0);
 }
@@ -910,14 +921,14 @@ void GpuModel::ple_prefill(const float* ple_emb, int m, float* streams_batch) {
 
 void GpuModel::ensure_prefill_kv(int64_t tokens) {
     if (tokens <= pref_kv_cap_) return;
-    const int64_t new_cap = std::max<int64_t>(tokens, std::max<int64_t>(pref_kv_cap_ * 2, 8192));
+    const int64_t new_cap = std::max<int64_t>(tokens, pref_kv_cap_ + 16384);
     const size_t bytes = (size_t)new_cap * (size_t)kv_dim_ * sizeof(uint16_t);
     {
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill kv");
         const size_t old_bytes = (size_t)pref_kv_cap_ * (size_t)kv_dim_ * sizeof(uint16_t);
         const size_t need = 2 * bytes > 2 * old_bytes ? 2 * bytes - 2 * old_bytes : 0;
-        if (need + (300ull << 20) > free_b) {
+        if (need + (100ull << 20) > free_b) {
             char msg[256];
             std::snprintf(msg, sizeof(msg),
                           "prefill KV staging needs %.0f MiB but only %.0f MiB VRAM is free; "
@@ -1252,6 +1263,29 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                       K, 0);
 }
 
+void GpuModel::resize_expert_cache(int new_slots) {
+    new_slots = std::max(1, new_slots);
+    if (new_slots == exp_slots_) return;
+    if (new_slots > exp_slots_ && exp_record_size_ > 0) {
+        const size_t new_bytes = (size_t)new_slots * (size_t)exp_record_size_;
+        const size_t old_bytes = (size_t)exp_slots_ * (size_t)exp_record_size_;
+        size_t free_b = 0, total_b = 0;
+        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo expert resize");
+        if (new_bytes > old_bytes && new_bytes - old_bytes + (64ull << 20) > free_b)
+            throw std::runtime_error("expert cache resize: insufficient VRAM");
+    }
+    cuda_ok(cudaStreamSynchronize(0), "expert cache resize sync");
+    if (exp_cache_dev_) { cudaFree(exp_cache_dev_); exp_cache_dev_ = nullptr; }
+    vram_bytes_ -= (size_t)exp_slots_ * (size_t)exp_record_size_;
+    const size_t new_bytes = (size_t)new_slots * (size_t)exp_record_size_;
+    cuda_ok(cudaMalloc(&exp_cache_dev_, new_bytes), "cudaMalloc expert cache resize");
+    vram_bytes_ += new_bytes;
+    exp_slots_ = new_slots;
+    exp_keys_.assign((size_t)new_slots, -1);
+    exp_lru_.clear();
+    exp_loaded_ = 0;
+}
+
 void GpuModel::forward_prefill(const std::vector<int64_t>& tokens) {
     const ModelConfig& cfg = W_.cfg;
     static const bool pprof = std::getenv("XXQ_PREFILL_PROFILE") != nullptr;
@@ -1271,15 +1305,27 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens) {
     // context staging + 300 MiB safety margin). Short (GPU-mirror) superchunks are clipped at the
     // mirror boundary and are at most 8192 tokens.
     size_t super_long = std::min<size_t>((size_t)kSuperLongMax, total_new);
+    const int saved_exp_slots = exp_slots_;
+    bool shrunk_experts = false;
     if (cache_len_ + (int64_t)total_new > gpu_kv_cap_) {
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill plan");
         const size_t max_pos = (size_t)(cache_len_ + (int64_t)total_new);
+        const size_t pref_bytes = 2 * max_pos * (size_t)kv_dim_ * sizeof(uint16_t);
+        const size_t min_temp =
+            ((size_t)kSuperShort * (size_t)H_ * (size_t)D_ + 28u * 1024u * 1024u) * sizeof(float);
+        if (pref_bytes + min_temp + (100ull << 20) > free_b && exp_slots_ > 256) {
+            const size_t freed = (size_t)(exp_slots_ - 256) * (size_t)exp_record_size_;
+            if (pref_bytes + min_temp + (100ull << 20) <= free_b + freed) {
+                resize_expert_cache(256);
+                shrunk_experts = true;
+                cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill plan 2");
+            }
+        }
         while (super_long > kSuperShort) {
             const size_t temp_bytes =
                 (super_long * (size_t)H_ * (size_t)D_ + 28u * 1024u * 1024u) * sizeof(float);
-            const size_t pref_bytes = 2 * max_pos * (size_t)kv_dim_ * sizeof(uint16_t);
-            if (temp_bytes + pref_bytes + (300ull << 20) <= free_b) break;
+            if (temp_bytes + pref_bytes + (200ull << 20) <= free_b) break;
             super_long /= 2;
         }
     }
@@ -1410,6 +1456,9 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens) {
             arena_floats_ = saved_arena_floats;
             arena_used_ = saved_arena_used;
         }
+        if (shrunk_experts) {
+            try { resize_expert_cache(saved_exp_slots); } catch (...) {}
+        }
         throw;
     }
     if (pprof) {
@@ -1423,6 +1472,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens) {
         arena_floats_ = saved_arena_floats;
         arena_used_ = saved_arena_used;
     }
+    if (shrunk_experts) resize_expert_cache(saved_exp_slots);
 }
 
 GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {

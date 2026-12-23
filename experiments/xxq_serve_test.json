@@ -1,6 +1,17 @@
 {
   "exe": "/home/e0u/Projects/xxq-dev/xxq/build/xxq",
-  "args": ["--pack", "/home/e0u/Projects/xxq-dev/xxq/experiments/raw/qwen4_pack", "--max-context", "4096", "--experts", "512"],
+  "args": [
+    "--pack",
+    "/home/e0u/Projects/xxq-dev/xxq/experiments/raw/qwen4_pack",
+    "--max-context",
+    "4096",
+    "--experts",
+    "512",
+    "--kv-file",
+    "/tmp/opencode/xxq_serve_kv.bin",
+    "--ram-experts",
+    "4096"
+  ],
   "cwd": "/home/e0u/Projects/xxq-dev/xxq",
   "tokenizer": "/home/e0u/Projects/xxq-dev/xxq/tokenizer_qwen4",
   "model_name": "qwen4-35b-a3b-xxq",

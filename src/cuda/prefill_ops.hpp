@@ -42,6 +42,14 @@ void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16
                          const int32_t* indices, const int32_t* ntok, int m, int nmax,
                          float* o_pre, float* tmp_probs, int kv_dim, cudaStream_t s = 0);
 
+// Single-query (decode) variant of qsa_batch_attention; indices may be null (token index = ti), and
+// n_tokens is a host scalar written to a device scratch int so kernels can read it. tmp_probs must
+// hold 16*2060 floats. ntok_dev is a 1-int device scratch buffer owned by the caller.
+void qsa_batch_attention_decode(const float* qrope, const uint16_t* k_buf, const uint16_t* v_buf,
+                                const int32_t* indices, int n_tokens, float* o_pre,
+                                float* tmp_probs, int kv_dim, int32_t* ntok_dev,
+                                cudaStream_t s = 0);
+
 // MoE chunk routing: one thread per token; same top-K/tie/softmax-hval logic as moe_route_kernel.
 void moe_route_batch(const float* logits, int m, int E, int K, int32_t* sel, float* rw,
                      cudaStream_t s = 0);
