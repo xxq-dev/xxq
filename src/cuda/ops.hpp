@@ -79,6 +79,11 @@ void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads
                          cudaStream_t s = 0);
 void sigmoid_gate_mul_half(float* o, const float* g, int n, cudaStream_t s = 0);
 void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s = 0);
+// Direct host-mapped planar KV helpers (fp16 K/V block layout: [block][4xK][4xV]).
+void store_half_planar_kv(const float* k_src, const float* v_src, uint16_t* k_dst,
+                          uint16_t* v_dst, int kv_dim, cudaStream_t s = 0);
+void kv_gather_planar(const uint16_t* kv_map, int64_t slot_block_base, const int32_t* indices,
+                      int n_tokens, uint16_t* k_out, uint16_t* v_out, int kv_dim, cudaStream_t s = 0);
 void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s = 0);
 void qsa_block_scores(const float* q_idx, const uint16_t* pooled, int nb, int ih, int id, float scale,
                       float* scores, cudaStream_t s = 0);

@@ -18,8 +18,9 @@ public:
     KvDiskStore(const KvDiskStore&) = delete;
     KvDiskStore& operator=(const KvDiskStore&) = delete;
 
+    enum class Backend { Disk, Ram, Mmap };
     void open(const std::string& kv_path, int n_slots, int kv_dim, int64_t max_context_tokens,
-              int pooled_dim, int cache_blocks = 8192);
+              int pooled_dim, int cache_blocks = 8192, const std::string& backend = "disk");
     void close();
     // Clear logical session state and truncate backing files; clears pending/cached blocks.
     void reset_session();
@@ -30,6 +31,12 @@ public:
     int64_t block_bytes() const { return block_bytes_; }
     int kv_dim() const { return kv_dim_; }
     int slot_count() const { return n_slots_; }
+    Backend backend() const { return backend_; }
+    const char* backend_name() const {
+        return backend_ == Backend::Ram ? "ram" : (backend_ == Backend::Mmap ? "mmap" : "disk");
+    }
+    size_t memory_bytes() const { return map_bytes_; }
+    void* host_ptr() const { return map_; }
 
     // Append one token's half-rounded K/V (each kv_dim fp16 = kv_dim*2 bytes). Writes the 4-token
     // block through to the kv file when token_pos % 4 == 3.
@@ -47,7 +54,10 @@ public:
     uint64_t block_writes() const { return block_writes_; }
 
 private:
-    int fd_kv_ = -1, fd_pooled_ = -1;
+    int fd_kv_ = -1;
+    Backend backend_ = Backend::Disk;
+    uint8_t* map_ = nullptr;
+    size_t map_bytes_ = 0;
     int n_slots_ = 0, kv_dim_ = 0, pooled_dim_ = 0;
     int64_t max_blocks_ = 0, block_bytes_ = 0, token_bytes_ = 0;
     std::vector<int64_t> pending_block_;

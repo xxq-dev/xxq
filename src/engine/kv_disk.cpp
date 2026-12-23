@@ -5,8 +5,10 @@
 #include <fcntl.h>
 #include <liburing.h>
 #include <algorithm>
-#include <unordered_map>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -23,12 +25,14 @@ int open_rw(const std::string& path) {
 KvDiskStore::~KvDiskStore() { close(); }
 
 void KvDiskStore::close() {
+    if (map_) { ::munmap(map_, map_bytes_); map_ = nullptr; }
+    map_bytes_ = 0;
     if (fd_kv_ >= 0) { ::close(fd_kv_); fd_kv_ = -1; }
-    if (fd_pooled_ >= 0) { ::close(fd_pooled_); fd_pooled_ = -1; }
 }
 
 void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
-                       int64_t max_context_tokens, int pooled_dim, int cache_blocks) {
+                       int64_t max_context_tokens, int pooled_dim, int cache_blocks,
+                       const std::string& backend) {
     close();
     n_slots_ = n_slots;
     kv_dim_ = kv_dim;
@@ -38,38 +42,71 @@ void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
     block_bytes_ = token_bytes_ * 4;
     cache_blocks_ = cache_blocks;
     if (cache_blocks_ <= 0) cache_blocks_ = 1;
-    // Round cache slot count to a power of two for direct-mapped indexing.
     int pow2 = 1;
     while (pow2 < cache_blocks_) pow2 <<= 1;
     cache_blocks_ = pow2;
+    pending_block_.assign((size_t)n_slots_, -1);
+    cache_hits_ = cache_misses_ = file_reads_ = block_writes_ = 0;
+    const size_t total = (size_t)n_slots_ * (size_t)max_blocks_ * (size_t)block_bytes_;
+    const bool preserve = (std::getenv("XXQ_KV_NO_RESET") != nullptr);
+    std::string b = backend.empty() ? "disk" : backend;
+    if (b == "ram") {
+        backend_ = Backend::Ram;
+        void* p = ::mmap(nullptr, total, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) throw std::runtime_error("KV RAM mmap failed");
+        map_ = reinterpret_cast<uint8_t*>(p);
+        map_bytes_ = total;
+        ::madvise(map_, map_bytes_, MADV_HUGEPAGE);
+        std::fprintf(stderr, "[xxq] KV backend=ram bytes=%.0f MiB (no disk I/O)\n",
+                     (double)map_bytes_ / (1024.0 * 1024.0));
+        return;
+    }
+    if (b == "mmap") {
+        backend_ = Backend::Mmap;
+        fd_kv_ = ::open(kv_path.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd_kv_ < 0)
+            throw std::runtime_error("open kv mmap file failed: " + kv_path + ": " + strerror(errno));
+        if (!preserve && ::ftruncate(fd_kv_, 0) != 0)
+            throw std::runtime_error("truncate kv file failed");
+        if (::ftruncate(fd_kv_, (off_t)total) != 0)
+            throw std::runtime_error("ftruncate kv file failed");
+        void* p = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd_kv_, 0);
+        if (p == MAP_FAILED) throw std::runtime_error("KV mmap failed");
+        map_ = reinterpret_cast<uint8_t*>(p);
+        map_bytes_ = total;
+        std::fprintf(stderr, "[xxq] KV backend=mmap file=%s bytes=%.0f MiB\n", kv_path.c_str(),
+                     (double)map_bytes_ / (1024.0 * 1024.0));
+        return;
+    }
+    backend_ = Backend::Disk;
     cache_buf_.assign((size_t)cache_blocks_ * (size_t)block_bytes_, 0);
     cache_key_.assign((size_t)cache_blocks_, UINT64_MAX);
-    pending_block_.assign((size_t)n_slots_, -1);
     pending_buf_.assign((size_t)n_slots_ * (size_t)block_bytes_, 0);
     fd_kv_ = open_rw(kv_path);
-    fd_pooled_ = open_rw(kv_path + ".pooled");
-    if (::ftruncate(fd_kv_, 0) != 0 || ::ftruncate(fd_pooled_, 0) != 0)
-        throw std::runtime_error("truncate kv files failed");
-    cache_hits_ = cache_misses_ = file_reads_ = block_writes_ = 0;
+    if (::ftruncate(fd_kv_, 0) != 0) throw std::runtime_error("truncate kv file failed");
+    std::fprintf(stderr, "[xxq] KV backend=disk file=%s cache=%.0f MiB\n", kv_path.c_str(),
+                 (double)cache_blocks_ * (double)block_bytes_ / (1024.0 * 1024.0));
 }
 
 void KvDiskStore::reset_session() {
-    if (fd_kv_ >= 0) {
+    const bool preserve = (std::getenv("XXQ_KV_NO_RESET") != nullptr);
+    const size_t total = (size_t)n_slots_ * (size_t)max_blocks_ * (size_t)block_bytes_;
+    if (backend_ == Backend::Mmap && fd_kv_ >= 0 && !preserve) {
+        // Keep the mapping stable (GPU-mapped pointers stay valid); logical session state resets,
+        // and appended tokens overwrite the old contents.
+        (void)total;
+    } else if (backend_ == Backend::Disk && fd_kv_ >= 0 && !preserve) {
         if (::ftruncate(fd_kv_, 0) != 0) throw std::runtime_error("truncate kv failed");
         ::lseek(fd_kv_, 0, SEEK_SET);
     }
-    if (fd_pooled_ >= 0) {
-        if (::ftruncate(fd_pooled_, 0) != 0) throw std::runtime_error("truncate pooled failed");
-        ::lseek(fd_pooled_, 0, SEEK_SET);
-    }
-    std::fill(cache_key_.begin(), cache_key_.end(), UINT64_MAX);
+    if (!cache_key_.empty()) std::fill(cache_key_.begin(), cache_key_.end(), UINT64_MAX);
     std::fill(pending_block_.begin(), pending_block_.end(), -1);
     cache_hits_ = cache_misses_ = file_reads_ = block_writes_ = 0;
 }
 
 void KvDiskStore::sync() {
-    if (fd_kv_ >= 0) ::fdatasync(fd_kv_);
-    if (fd_pooled_ >= 0) ::fdatasync(fd_pooled_);
+    if (backend_ == Backend::Disk && fd_kv_ >= 0) ::fdatasync(fd_kv_);
 }
 
 void KvDiskStore::pread_exact(int fd, uint8_t* dst, size_t n, uint64_t off) {
@@ -87,7 +124,6 @@ void KvDiskStore::pread_exact(int fd, uint8_t* dst, size_t n, uint64_t off) {
 
 const uint8_t* KvDiskStore::load_block(int slot, int64_t block) {
     const uint64_t key = (uint64_t)slot * (uint64_t)max_blocks_ + (uint64_t)block;
-    // Fibonacci-style multiplicative hash to spread sequential blocks across direct-mapped slots.
     const uint64_t h = key * 0x9E3779B97F4A7C15ull;
     const size_t idx = (size_t)((h >> 32) ^ h) & (size_t)(cache_blocks_ - 1);
     if (cache_key_[idx] == key) {
@@ -115,7 +151,6 @@ void KvDiskStore::write_block(int slot, int64_t block, const uint8_t* data) {
         done += (size_t)w;
     }
     block_writes_++;
-    // Keep the completed block hot in the cache so the immediately following attention can reuse it.
     const uint64_t h = key * 0x9E3779B97F4A7C15ull;
     const size_t idx = (size_t)((h >> 32) ^ h) & (size_t)(cache_blocks_ - 1);
     if (cache_key_[idx] != key) {
@@ -130,35 +165,38 @@ void KvDiskStore::append_token(int slot, int64_t token_pos, const uint16_t* k_bi
     const int64_t block = token_pos / 4;
     const int local = (int)(token_pos % 4);
     if (block >= max_blocks_) throw std::runtime_error("kv append: context exceeds max_blocks");
-    if (pending_block_[(size_t)slot] != block) {
-        pending_block_[(size_t)slot] = block;
+    const size_t hb = (size_t)kv_dim_ * 2;
+    const size_t plane_b = (size_t)block_bytes_ / 2;
+    if (backend_ != Backend::Disk) {
+        const size_t key = (size_t)slot * (size_t)max_blocks_ + (size_t)block;
+        uint8_t* blk = map_ + key * (size_t)block_bytes_;
+        std::memcpy(blk + (size_t)local * hb, k_bits, hb);
+        std::memcpy(blk + plane_b + (size_t)local * hb, v_bits, hb);
+        if (local == 3) block_writes_++;
+        return;
     }
+    pending_block_[(size_t)slot] = block;
     uint8_t* base = pending_buf_.data() + (size_t)slot * (size_t)block_bytes_;
-    const int64_t half_bytes = (int64_t)kv_dim_ * 2;
-    std::memcpy(base + (size_t)local * (size_t)token_bytes_, k_bits, (size_t)half_bytes);
-    std::memcpy(base + (size_t)local * (size_t)token_bytes_ + (size_t)half_bytes, v_bits,
-                (size_t)half_bytes);
-    // Write this token's K/V through to the authoritative file immediately (2 KiB buffered pwrite),
-    // so even the current incomplete block's valid tokens exist on disk at all times.
-    const uint64_t key = (uint64_t)slot * (uint64_t)max_blocks_ + (uint64_t)block;
-    const uint64_t off = key * (uint64_t)block_bytes_ + (uint64_t)local * (uint64_t)token_bytes_;
-    size_t done = 0;
-    const size_t n = (size_t)token_bytes_;
-    const uint8_t* tsrc = base + (size_t)local * (size_t)token_bytes_;
-    while (done < n) {
-        ssize_t w = ::pwrite(fd_kv_, tsrc + done, n - done, (off_t)(off + done));
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error(std::string("kv token pwrite failed: ") + strerror(errno));
-        }
-        done += (size_t)w;
-    }
+    std::memcpy(base + (size_t)local * hb, k_bits, hb);
+    std::memcpy(base + plane_b + (size_t)local * hb, v_bits, hb);
     if (local == 3) {
-        // Keep the freshly completed block hot in the cache without rewriting the file.
+        // Write the complete 8 KiB block once (4x fewer write syscalls/IOs and linear layout).
+        const uint64_t key = (uint64_t)slot * (uint64_t)max_blocks_ + (uint64_t)block;
+        const uint64_t off = key * (uint64_t)block_bytes_;
+        size_t done = 0;
+        const size_t n = (size_t)block_bytes_;
+        while (done < n) {
+            ssize_t w = ::pwrite(fd_kv_, base + done, n - done, (off_t)(off + done));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("kv block pwrite failed: ") + strerror(errno));
+            }
+            done += (size_t)w;
+        }
         const uint64_t h = key * 0x9E3779B97F4A7C15ull;
         const size_t idx = (size_t)((h >> 32) ^ h) & (size_t)(cache_blocks_ - 1);
         if (cache_key_[idx] != key) {
-            std::memcpy(cache_buf_.data() + idx * (size_t)block_bytes_, base, (size_t)block_bytes_);
+            std::memcpy(cache_buf_.data() + idx * (size_t)block_bytes_, base, n);
             cache_key_[idx] = key;
         }
         block_writes_++;
@@ -167,25 +205,41 @@ void KvDiskStore::append_token(int slot, int64_t token_pos, const uint16_t* k_bi
 }
 
 void KvDiskStore::write_pooled(int slot, int64_t block, const uint16_t* pooled_bits) {
+    (void)pooled_bits;
     if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv pooled: bad slot");
     if (block >= max_blocks_) throw std::runtime_error("kv pooled: block exceeds max_blocks");
-    const uint64_t key = (uint64_t)slot * (uint64_t)max_blocks_ + (uint64_t)block;
-    const size_t n = (size_t)pooled_dim_ * 2;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = ::pwrite(fd_pooled_, reinterpret_cast<const uint8_t*>(pooled_bits) + done,
-                             n - done, (off_t)(key * n + done));
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            throw std::runtime_error(std::string("pooled pwrite failed: ") + strerror(errno));
-        }
-        done += (size_t)w;
-    }
+    // Pooled indexer state is kept on the GPU (and in checkpoints); no disk sidecar is needed.
 }
 
 void KvDiskStore::gather(int slot, const int32_t* tokens, int n, uint16_t* k_out,
                          uint16_t* v_out) {
     if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv gather: bad slot");
+    const size_t hb = (size_t)kv_dim_ * 2;
+    const size_t plane_b = (size_t)block_bytes_ / 2;
+    if (backend_ != Backend::Disk) {
+        const size_t slot_base = (size_t)slot * (size_t)max_blocks_;
+        int i = 0;
+        while (i < n) {
+            const int64_t t = tokens[i];
+            if (t < 0) throw std::runtime_error("kv gather: negative token index");
+            const int64_t block = t / 4;
+            if (block >= max_blocks_) throw std::runtime_error("kv gather: token out of range");
+            const int local = (int)(t % 4);
+            const uint8_t* blk = map_ + (slot_base + (size_t)block) * (size_t)block_bytes_;
+            if (local == 0 && i + 3 < n && tokens[i + 1] == t + 1 && tokens[i + 2] == t + 2 &&
+                tokens[i + 3] == t + 3) {
+                std::memcpy(k_out + (size_t)i * kv_dim_, blk, plane_b);
+                std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane_b, plane_b);
+                i += 4;
+                continue;
+            }
+            std::memcpy(k_out + (size_t)i * kv_dim_, blk + (size_t)local * hb, hb);
+            std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane_b + (size_t)local * hb, hb);
+            i++;
+        }
+        cache_hits_ += (uint64_t)n;
+        return;
+    }
     const int64_t half_bytes = (int64_t)kv_dim_ * 2;
     const uint64_t key_base = (uint64_t)slot * (uint64_t)max_blocks_;
     const size_t mask = (size_t)(cache_blocks_ - 1);
@@ -193,7 +247,6 @@ void KvDiskStore::gather(int slot, const int32_t* tokens, int n, uint16_t* k_out
         const uint64_t h = key * 0x9E3779B97F4A7C15ull;
         return (size_t)((h >> 32) ^ h) & mask;
     };
-    // First pass: classify each token's block as pending/hit or miss.
     struct Src { uint64_t key; int local; bool hit; const uint8_t* ptr; };
     std::vector<Src> src((size_t)n);
     std::vector<uint64_t> misses;
@@ -261,22 +314,33 @@ void KvDiskStore::gather(int slot, const int32_t* tokens, int n, uint16_t* k_out
                             (size_t)block_bytes_,
                             misses[(size_t)b] * (uint64_t)block_bytes_);
         }
-        // Copy every token's rows before inserting misses into the cache (hit pointers may be evicted).
-        for (int i = 0; i < n; ++i) {
-            const Src& sref = src[(size_t)i];
-            const uint8_t* srcb;
-            if (sref.hit) {
-                srcb = sref.ptr + (size_t)sref.local * (size_t)token_bytes_;
-            } else {
-                const int b = (int)(std::lower_bound(misses.begin(), misses.end(), sref.key) -
-                                    misses.begin());
-                srcb = tmp.data() + (size_t)b * (size_t)block_bytes_ +
-                       (size_t)sref.local * (size_t)token_bytes_;
+        {
+            const size_t hb2 = (size_t)kv_dim_ * 2;
+            const size_t plane2 = (size_t)block_bytes_ / 2;
+            int i = 0;
+            while (i < n) {
+                const Src& sref = src[(size_t)i];
+                const uint8_t* blk;
+                if (sref.hit) {
+                    blk = sref.ptr;
+                } else {
+                    const int b = (int)(std::lower_bound(misses.begin(), misses.end(), sref.key) -
+                                        misses.begin());
+                    blk = tmp.data() + (size_t)b * (size_t)block_bytes_;
+                }
+                const int64_t t = tokens[i];
+                if (sref.local == 0 && i + 3 < n && tokens[i + 1] == t + 1 &&
+                    tokens[i + 2] == t + 2 && tokens[i + 3] == t + 3) {
+                    std::memcpy(k_out + (size_t)i * kv_dim_, blk, plane2);
+                    std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane2, plane2);
+                    i += 4;
+                    continue;
+                }
+                std::memcpy(k_out + (size_t)i * kv_dim_, blk + (size_t)sref.local * hb2, hb2);
+                std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane2 + (size_t)sref.local * hb2, hb2);
+                i++;
             }
-            std::memcpy(k_out + (size_t)i * kv_dim_, srcb, (size_t)half_bytes);
-            std::memcpy(v_out + (size_t)i * kv_dim_, srcb + (size_t)half_bytes, (size_t)half_bytes);
         }
-        // Insert the loaded blocks into the direct-mapped cache.
         for (int b = 0; b < nm; ++b) {
             const size_t ci = cache_idx(misses[(size_t)b]);
             if (cache_key_[ci] != misses[(size_t)b]) {
@@ -287,11 +351,23 @@ void KvDiskStore::gather(int slot, const int32_t* tokens, int n, uint16_t* k_out
             }
         }
     } else {
-        for (int i = 0; i < n; ++i) {
+        const size_t hb2 = (size_t)kv_dim_ * 2;
+        const size_t plane2 = (size_t)block_bytes_ / 2;
+        int i = 0;
+        while (i < n) {
             const Src& sref = src[(size_t)i];
-            const uint8_t* srcb = sref.ptr + (size_t)sref.local * (size_t)token_bytes_;
-            std::memcpy(k_out + (size_t)i * kv_dim_, srcb, (size_t)half_bytes);
-            std::memcpy(v_out + (size_t)i * kv_dim_, srcb + (size_t)half_bytes, (size_t)half_bytes);
+            const uint8_t* blk = sref.ptr;
+            const int64_t t = tokens[i];
+            if (sref.local == 0 && i + 3 < n && tokens[i + 1] == t + 1 &&
+                tokens[i + 2] == t + 2 && tokens[i + 3] == t + 3) {
+                std::memcpy(k_out + (size_t)i * kv_dim_, blk, plane2);
+                std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane2, plane2);
+                i += 4;
+                continue;
+            }
+            std::memcpy(k_out + (size_t)i * kv_dim_, blk + (size_t)sref.local * hb2, hb2);
+            std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane2 + (size_t)sref.local * hb2, hb2);
+            i++;
         }
     }
 }
@@ -299,7 +375,21 @@ void KvDiskStore::gather(int slot, const int32_t* tokens, int n, uint16_t* k_out
 void KvDiskStore::read_sequential(int slot, int64_t first, int n, uint16_t* k_out,
                                   uint16_t* v_out) {
     if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv read_sequential: bad slot");
-    const int64_t half_bytes = (int64_t)kv_dim_ * 2;
+    const size_t hb = (size_t)kv_dim_ * 2;
+    const size_t plane_b = (size_t)block_bytes_ / 2;
+    if (backend_ != Backend::Disk) {
+        const size_t slot_base = (size_t)slot * (size_t)max_blocks_;
+        for (int i = 0; i < n; ++i) {
+            const int64_t t = first + i;
+            if (t < 0 || t / 4 >= max_blocks_)
+                throw std::runtime_error("kv read_sequential: out of range");
+            const uint8_t* blk = map_ + (slot_base + (size_t)(t / 4)) * (size_t)block_bytes_;
+            const int local = (int)(t % 4);
+            std::memcpy(k_out + (size_t)i * kv_dim_, blk + (size_t)local * hb, hb);
+            std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane_b + (size_t)local * hb, hb);
+        }
+        return;
+    }
     int64_t loaded_block = -1;
     const uint8_t* block_ptr = nullptr;
     for (int i = 0; i < n; ++i) {
@@ -313,9 +403,8 @@ void KvDiskStore::read_sequential(int slot, int64_t first, int n, uint16_t* k_ou
                 block_ptr = load_block(slot, block);
             loaded_block = block;
         }
-        const uint8_t* src = block_ptr + (size_t)local * (size_t)token_bytes_;
-        std::memcpy(k_out + (size_t)i * kv_dim_, src, (size_t)half_bytes);
-        std::memcpy(v_out + (size_t)i * kv_dim_, src + (size_t)half_bytes, (size_t)half_bytes);
+        std::memcpy(k_out + (size_t)i * kv_dim_, block_ptr + (size_t)local * hb, hb);
+        std::memcpy(v_out + (size_t)i * kv_dim_, block_ptr + plane_b + (size_t)local * hb, hb);
     }
 }
 

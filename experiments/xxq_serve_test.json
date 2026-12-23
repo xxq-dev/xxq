@@ -10,7 +10,7 @@
     "--kv-file",
     "/home/e0u/xxq_kv.bin",
     "--ram-experts",
-    "4096"
+    "0"
   ],
   "cwd": "/home/e0u/Projects/xxq-dev/xxq",
   "tokenizer": "/home/e0u/Projects/xxq-dev/xxq/tokenizer_qwen4",

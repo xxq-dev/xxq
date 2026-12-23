@@ -920,9 +920,10 @@ void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, flo
 void matvec_raw_fast(const uint16_t* w, bool bf16, const float* x, float* y, int n_out, int n_in,
                      cudaStream_t s) {
     if (n_out <= 0) return;
-    int warps = (n_out < 256) ? n_out : 256;
+    int warps = (n_out < 2048) ? n_out : 2048;
+    if (n_out <= 256) warps = n_out;
     int blocks = (warps + 3) / 4;
-    if (blocks > 64) blocks = 64;
+    if (blocks > 512) blocks = 512;
     if (bf16) matvec_raw_warp_kernel<true><<<blocks, 128, 0, s>>>(w, x, y, n_out, n_in, 0, 0.0f);
     else matvec_raw_warp_kernel<false><<<blocks, 128, 0, s>>>(w, x, y, n_out, n_in, 0, 0.0f);
     ck(cudaGetLastError(), "matvec_raw_fast");
@@ -931,9 +932,10 @@ void matvec_raw_fast(const uint16_t* w, bool bf16, const float* x, float* y, int
 void matvec_raw_fast_epi(const uint16_t* w, bool bf16, const float* x, float* y, int n_out,
                          int n_in, int epilogue, float param, cudaStream_t s) {
     if (n_out <= 0) return;
-    int warps = (n_out < 256) ? n_out : 256;
+    int warps = (n_out < 2048) ? n_out : 2048;
+    if (n_out <= 256) warps = n_out;
     int blocks = (warps + 3) / 4;
-    if (blocks > 64) blocks = 64;
+    if (blocks > 512) blocks = 512;
     if (bf16)
         matvec_raw_warp_kernel<true><<<blocks, 128, 0, s>>>(w, x, y, n_out, n_in, epilogue, param);
     else

@@ -67,7 +67,25 @@ public:
     double expert_load_seconds() const { return exp_load_s_; }
     size_t ram_cache_bytes() const { return ram_bytes_; }
     const KvDiskStore& kv_store() const { return kv_; }
+    void tick_freq();
+    void warm_vram_from_ram();
+    void ple_prefetch_async(int64_t token);
+    void drop_page_cache_for_ram_keys();
+    bool ensure_kv_registered(int slot, int64_t block_needed);
+    void unregister_kv_chunks();
+    void release_lmhead_vram();
+    void reload_lmhead_vram();
+    void release_gpu_kv_mirror();
+    void ensure_gpu_kv_mirror();
+    void ram_release_after_copy(int rslot, int key);
+    int lfu_evict_slot(std::vector<int>& prev, std::vector<int>& next, int& head, int& tail,
+                       const std::vector<int>& slot_key, const std::vector<uint32_t>& freq);
     int gpu_kv_cache_tokens() const { return gpu_kv_cap_; }
+    // Long-context checkpoint: saves/restores recurrent states + GPU pooled/raw QSA sidecars to a
+    // host file; the KV/pooled disk files stay authoritative and must be preserved across processes
+    // (set XXQ_KV_NO_RESET=1 before construction when loading).
+    void save_checkpoint(const std::string& path);
+    void load_checkpoint(const std::string& path);
 
 private:
     struct LayerStateDev {
@@ -100,6 +118,8 @@ private:
     size_t dense_size_ = 0;
     uint8_t* lmhead_dev_ = nullptr;
     size_t lmhead_size_ = 0;
+    bool mirror_released_ = false;
+    size_t mirror_freed_bytes_ = 0;
     bool mtp_probe_ = false;
     uint8_t* mtp_dev_ = nullptr;
     size_t mtp_size_ = 0;
@@ -109,6 +129,9 @@ private:
     float* mtp_last_hidden_dev_ = nullptr;
     std::vector<float> mtp_last_stack_half_;
 
+    uint16_t* kv_map_dev_ = nullptr;  // host-mapped KV store device pointer (RAM/Mmap backends)
+    bool kv_gpu_mapped_ = false;
+    std::vector<int64_t> kv_reg_blocks_;  // per QSA slot: registered block prefix for GPU mapping
     float* arena_ = nullptr;
     size_t arena_floats_ = 0;
     size_t arena_used_ = 0;
@@ -132,6 +155,9 @@ private:
     std::vector<int> exp_prev_, exp_next_;
     int exp_head_ = -1, exp_tail_ = -1;
     std::vector<int> exp_free_;       // free slot stack
+    std::vector<uint32_t> exp_freq_, ram_freq_;  // per-key access frequency (LFU-ish victim selection)
+    uint64_t freq_accesses_ = 0;
+    bool in_prefill_ = false;
     int ram_slots_ = 0;
     size_t ram_bytes_ = 0;
     uint8_t* ram_cache_ = nullptr;
@@ -141,6 +167,8 @@ private:
     std::vector<int> ram_prev_, ram_next_;
     int ram_head_ = -1, ram_tail_ = -1;
     std::vector<int> ram_free_;
+    std::vector<int> ram_released_;  // exclusive-cache slots pending async H2D completion
+    std::vector<cudaEvent_t> ram_slot_ev_;
     int ram_pin_layers_ = 0;
     std::vector<uint8_t> ram_protected_;
     // Pinned staging ring for async expert H2D copies on aux_stream_.
@@ -206,7 +234,8 @@ private:
     void gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
                            int m, float* out_batch);
     void qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
-                           int m, int64_t pos0, float* out_batch, bool load_prior_kv);
+                           int m, int64_t pos0, float* out_batch, bool load_prior_kv,
+                           bool force_long = false);
     void moe_layer_prefill(const LayerWeights& lw, int layer_idx, const float* x_batch, int m,
                            float* out_batch);
     void ensure_prefill_kv(int64_t tokens);

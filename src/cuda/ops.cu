@@ -489,6 +489,41 @@ __global__ void store_half_bits_kernel(const float* __restrict__ src, uint16_t* 
     if (i < n) dst[i] = f16b(src[i]);
 }
 
+__global__ __launch_bounds__(256)
+void store_half_planar_kv_kernel(const float* __restrict__ ksrc, const float* __restrict__ vsrc,
+                                 uint16_t* __restrict__ kdst, uint16_t* __restrict__ vdst,
+                                 int kv_dim) {
+    for (int i = threadIdx.x; i < kv_dim; i += blockDim.x) {
+        kdst[i] = f16b(ksrc[i]);
+        vdst[i] = f16b(vsrc[i]);
+    }
+    __threadfence_system();
+}
+
+// Copy selected KV rows straight from a host-mapped planar KV store into contiguous device
+// gather buffers. One CTA per selected token; threads 0..63 move each 1 KiB half-row as uint4.
+__global__ __launch_bounds__(128)
+void kv_gather_planar_kernel(const uint16_t* __restrict__ kv_map, int64_t slot_block_base,
+                             const int32_t* __restrict__ indices, int n_tokens,
+                             uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out,
+                             int kv_dim) {
+    const int ti = blockIdx.x;
+    if (ti >= n_tokens) return;
+    const int t = indices ? indices[ti] : ti;
+    const int block = t >> 2;
+    const int loc = t & 3;
+    const size_t blk_u16 = (size_t)(slot_block_base + (int64_t)block) * (size_t)(8 * kv_dim);
+    const uint4* ksrc = reinterpret_cast<const uint4*>(kv_map + blk_u16 + (size_t)loc * kv_dim);
+    const uint4* vsrc = reinterpret_cast<const uint4*>(kv_map + blk_u16 +
+                                                       (size_t)(4 * kv_dim + loc * kv_dim));
+    uint4* kdst = reinterpret_cast<uint4*>(k_out + (size_t)ti * kv_dim);
+    uint4* vdst = reinterpret_cast<uint4*>(v_out + (size_t)ti * kv_dim);
+    const int nvec = kv_dim / 8;  // 64 uint4 per 512-half row
+    const int tid = threadIdx.x;
+    if (tid < nvec) kdst[tid] = ksrc[tid];
+    else if (tid < 2 * nvec) vdst[tid - nvec] = vsrc[tid - nvec];
+}
+
 __global__ void pool_mean4_kernel(const uint16_t* __restrict__ raw_block,
                                   float* __restrict__ mean_rounded, int dim) {
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
@@ -1207,6 +1242,19 @@ void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s) {
     store_half_bits_kernel<<<grid1(n, 256), 256, 0, s>>>(src, dst, n);
     check_cuda(cudaGetLastError(), "store_half_bits");
 }
+void store_half_planar_kv(const float* k_src, const float* v_src, uint16_t* k_dst,
+                          uint16_t* v_dst, int kv_dim, cudaStream_t s) {
+    store_half_planar_kv_kernel<<<1, 256, 0, s>>>(k_src, v_src, k_dst, v_dst, kv_dim);
+    check_cuda(cudaGetLastError(), "store_half_planar_kv");
+}
+void kv_gather_planar(const uint16_t* kv_map, int64_t slot_block_base, const int32_t* indices,
+                      int n_tokens, uint16_t* k_out, uint16_t* v_out, int kv_dim, cudaStream_t s) {
+    if (n_tokens <= 0) return;
+    if (kv_dim != 512) throw std::runtime_error("kv_gather_planar expects kv_dim 512");
+    kv_gather_planar_kernel<<<n_tokens, 128, 0, s>>>(kv_map, slot_block_base, indices, n_tokens,
+                                                      k_out, v_out, kv_dim);
+    check_cuda(cudaGetLastError(), "kv_gather_planar");
+}
 void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s) {
     pool_mean4_kernel<<<1, 128, 0, s>>>(raw_block, mean_rounded, dim);
     check_cuda(cudaGetLastError(), "pool_mean4");
@@ -1269,12 +1317,46 @@ void qsa_expand_indices(const int32_t* sel_blocks, int k, int nb, int visible, i
                                                                indices_out, nsel);
     check_cuda(cudaGetLastError(), "qsa_expand_indices");
 }
+// GQA-shared score kernel (qwen4 QSA decode shape: 16 q heads, 2 kv heads, head_dim 256): one
+// block per (token, kv-head) stages the K row once in shared memory and 8 warps compute the 8 query
+// heads. Per-head arithmetic order is identical to attn_scores_kernel (lane-strided dims + shfl tree).
+__global__ __launch_bounds__(256)
+void attn_scores_gqa_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_cache,
+                            const int32_t* __restrict__ indices, int n_tokens, int kv_dim,
+                            int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                            float* __restrict__ scores) {
+    const int ti = blockIdx.x;
+    const int kvh = blockIdx.y;
+    if (ti >= n_tokens) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int group = n_q_heads / n_kv_heads;
+    if (warp >= group || head_dim != 256 || group != 8) return;
+    const int t = indices ? indices[ti] : ti;
+    __shared__ uint16_t sh_k[256];
+    const uint16_t* kr = k_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+    sh_k[threadIdx.x] = kr[threadIdx.x];
+    __syncthreads();
+    const int h = kvh * group + warp;
+    const float* qr = q + (size_t)h * head_dim;
+    float dot = 0.0f;
+    for (int d = lane; d < head_dim; d += 32)
+        dot = fmaf(qr[d], f16v(sh_k[d]), dot);
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+    if (lane == 0) scores[(size_t)h * n_tokens + ti] = dot * scale;
+}
+
 void attn_scores(const float* q, const uint16_t* k_cache, const int32_t* indices, int n_tokens,
                  int kv_dim, int n_q_heads, int n_kv_heads, int head_dim, float scale, float* scores,
                  cudaStream_t s) {
-    dim3 grid(n_tokens, n_q_heads);
-    attn_scores_kernel<<<grid, 32, 0, s>>>(q, k_cache, indices, n_tokens, kv_dim, n_q_heads, n_kv_heads,
-                                           head_dim, scale, scores);
+    if (head_dim == 256 && n_q_heads == 16 && n_kv_heads == 2) {
+        dim3 grid(n_tokens, n_kv_heads);
+        attn_scores_gqa_kernel<<<grid, 256, 0, s>>>(q, k_cache, indices, n_tokens, kv_dim, n_q_heads,
+                                                    n_kv_heads, head_dim, scale, scores);
+    } else {
+        dim3 grid(n_tokens, n_q_heads);
+        attn_scores_kernel<<<grid, 32, 0, s>>>(q, k_cache, indices, n_tokens, kv_dim, n_q_heads,
+                                               n_kv_heads, head_dim, scale, scores);
+    }
     check_cuda(cudaGetLastError(), "attn_scores");
 }
 void attn_softmax(const float* scores, float* probs, int n_tokens, int n_heads, cudaStream_t s) {
