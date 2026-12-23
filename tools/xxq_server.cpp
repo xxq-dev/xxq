@@ -190,6 +190,8 @@ int main(int argc, char** argv) {
     int64_t max_context = 4096;
     int experts = 512;
     int ram_experts = 4096;
+    std::string kv_file;
+    int gpu_kv_tokens = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--serve") serve = true;
@@ -197,6 +199,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-context" && i + 1 < argc) max_context = std::atoll(argv[++i]);
         else if (a == "--experts" && i + 1 < argc) experts = std::atoi(argv[++i]);
         else if (a == "--ram-experts" && i + 1 < argc) ram_experts = std::atoi(argv[++i]);
+        else if (a == "--kv-file" && i + 1 < argc) kv_file = argv[++i];
+        else if (a == "--gpu-kv-tokens" && i + 1 < argc) gpu_kv_tokens = std::atoi(argv[++i]);
         else {
             std::fprintf(stderr, "xxq: unknown argument %s\n", a.c_str());
             return 2;
@@ -209,7 +213,12 @@ int main(int argc, char** argv) {
     try {
         ModelWeights W;
         W.open(pack_dir);
-        GpuModel model(W, experts, max_context, ram_experts);
+        if (gpu_kv_tokens >= 0) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%d", gpu_kv_tokens);
+            setenv("XXQ_GPU_KV_TOKENS", buf, 1);
+        }
+        GpuModel model(W, experts, max_context, ram_experts, kv_file);
         model.reset();
 
         std::atomic<bool> stop_requested{false};
@@ -320,19 +329,35 @@ int main(int argc, char** argv) {
                 std::printf("RESUME %d\n", reused);
                 std::fflush(stdout);
             }
-            for (int i = reused; i < (int)prompt.size(); ++i) {
-                if (stop_requested.load()) { cancelled = true; break; }
-                GpuModelOptions o;
-                o.compute_logits = (i + 1 == (int)prompt.size());
-                o.trace = false;
-                auto res = model.forward(prompt[(size_t)i], o);
-                if (o.compute_logits) logits = std::move(res.logits);
-                processed_tokens.push_back(prompt[(size_t)i]);
-                prompt_read = i + 1;
-                if ((i + 1) % 16 == 0 || i + 1 == (int)prompt.size()) {
+            {
+                const bool need_logits = (!prefill_only && left > 0);
+                const int total_new = (int)prompt.size() - reused;
+                const int bulk = need_logits ? total_new - 1 : total_new;
+                if (bulk > 0) {
+                    std::vector<int64_t> ptok;
+                    ptok.reserve((size_t)bulk);
+                    for (int i = reused; i < reused + bulk; ++i) ptok.push_back(prompt[(size_t)i]);
+                    model.forward_prefill(ptok);
+                    for (int i = reused; i < reused + bulk; ++i)
+                        processed_tokens.push_back(prompt[(size_t)i]);
+                    prompt_read = reused + bulk;
+                    if (stop_requested.load()) cancelled = true;
                     double el = (now_ms() - t_prefill0) / 1000.0;
-                    double rate = el > 0 ? (double)(i + 1 - reused) / el : 0.0;
-                    std::printf("PP %d %zu %.3f %.2f\n", i + 1, prompt.size(), el * 1000.0, rate);
+                    double rate = el > 0 ? (double)bulk / el : 0.0;
+                    std::printf("PP %d %zu %.3f %.2f\n", prompt_read, prompt.size(), el * 1000.0, rate);
+                    std::fflush(stdout);
+                }
+                if (!cancelled && need_logits) {
+                    GpuModelOptions o;
+                    o.compute_logits = true;
+                    o.trace = false;
+                    auto res = model.forward(prompt.back(), o);
+                    logits = std::move(res.logits);
+                    processed_tokens.push_back(prompt.back());
+                    prompt_read = (int)prompt.size();
+                    double el = (now_ms() - t_prefill0) / 1000.0;
+                    double rate = el > 0 ? (double)(prompt.size() - reused) / el : 0.0;
+                    std::printf("PP %d %zu %.3f %.2f\n", prompt_read, prompt.size(), el * 1000.0, rate);
                     std::fflush(stdout);
                 }
             }

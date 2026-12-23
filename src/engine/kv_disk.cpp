@@ -205,4 +205,27 @@ void KvDiskStore::gather(int slot, const int32_t* tokens, int n, uint16_t* k_out
     }
 }
 
+void KvDiskStore::read_sequential(int slot, int64_t first, int n, uint16_t* k_out,
+                                  uint16_t* v_out) {
+    if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv read_sequential: bad slot");
+    const int64_t half_bytes = (int64_t)kv_dim_ * 2;
+    int64_t loaded_block = -1;
+    const uint8_t* block_ptr = nullptr;
+    for (int i = 0; i < n; ++i) {
+        const int64_t t = first + i;
+        const int64_t block = t / 4;
+        const int local = (int)(t % 4);
+        if (block != loaded_block) {
+            if (pending_block_[(size_t)slot] == block)
+                block_ptr = pending_buf_.data() + (size_t)slot * (size_t)block_bytes_;
+            else
+                block_ptr = load_block(slot, block);
+            loaded_block = block;
+        }
+        const uint8_t* src = block_ptr + (size_t)local * (size_t)token_bytes_;
+        std::memcpy(k_out + (size_t)i * kv_dim_, src, (size_t)half_bytes);
+        std::memcpy(v_out + (size_t)i * kv_dim_, src + (size_t)half_bytes, (size_t)half_bytes);
+    }
+}
+
 }  // namespace xxq

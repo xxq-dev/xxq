@@ -45,6 +45,9 @@ public:
     void reset();
     // One-token decode step at the session's current position (single-token pos0 path for now).
     GpuModelResult forward(int64_t token, const GpuModelOptions& opt = {});
+    // Chunked token-loop-free prefill for prompt tokens (no logits). Requires all tokens fit in the
+    // GPU KV mirror (visible <= gpu_kv_cap); callers use forward() for the final prompt token.
+    void forward_prefill(const std::vector<int64_t>& tokens);
     int64_t cache_len() const { return cache_len_; }
     size_t vram_bytes_used() const { return vram_bytes_; }
     int expert_cache_slots() const { return exp_slots_; }
@@ -133,6 +136,10 @@ private:
     uint16_t* gather_k_pin_ = nullptr;
     uint16_t* gather_v_pin_ = nullptr;
     int32_t* indices_pin_ = nullptr;       // pinned int32 staging for sparse indices
+    // Long-context prefill layer KV staging (one full-attention layer at a time; freed after prefill).
+    uint16_t* pref_k_ = nullptr;
+    uint16_t* pref_v_ = nullptr;
+    int64_t pref_kv_cap_ = 0;
 
     void upload_sections();
     void alloc_state();
@@ -149,6 +156,20 @@ private:
     void ple_prepare_emb(int64_t token, float* emb_dev);
     void hc_mix_gpu(const HCWeights& hc, const float* streams, bool combine, float* post_dev,
                     float* mixed_dev);
+    void gemv_exl3_dense_rows(const Exl3Ref& r, const std::string& section, const float* x, int m,
+                              float* y, bool round_out);
+    void hc_mix_prefill(const HCWeights& hc, const float* streams_batch, bool combine,
+                        float* post_batch, float* mixed_batch, int m);
+    void gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
+                           int m, float* out_batch);
+    void qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
+                           int m, int64_t pos0, float* out_batch, bool load_prior_kv);
+    void moe_layer_prefill(const LayerWeights& lw, int layer_idx, const float* x_batch, int m,
+                           float* out_batch);
+    void ensure_prefill_kv(int64_t tokens);
+    void free_prefill_kv();
+    void ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_dev);
+    void ple_prefill(const float* ple_emb, int m, float* streams_batch);
     void gdn_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, float* out);
     void qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, int64_t pos,
                        float* out);

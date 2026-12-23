@@ -20,6 +20,27 @@ void exl3_gemv(const uint16_t* trellis, const void* suh_half, const void* svh_ha
                const float* x, int ldx, float* y, int ldy, int m,
                void* workspace, cudaStream_t stream);
 
+// Batched (shared-weight) EXL3 GEMM for m rows; exact same rotated-domain math and half rounding.
+// If round_out, outputs are rounded to half (hval) like gemv_exl3_dense(...,1). m < 8 falls back
+// to per-row exl3_gemv (round_out fallback unsupported -> callers should use m>=8 or round separately).
+void exl3_gemv_rows(const uint16_t* trellis, const void* suh_half, const void* svh_half,
+                    int kt, int nt, int words16, const float* x, int ldx, float* y, int ldy, int m,
+                    bool round_out, void* workspace, cudaStream_t stream);
+
+// Grouped batched K=4 expert GEMM tasks: each task is one expert/projection tile of <=8 assignment
+// rows; row_src maps assignment rows to token rows in x (null => identity, for down projections).
+struct MoeGemmTask {
+    const void* trellis;
+    const void* suh;
+    const void* svh;
+    float* out;
+    int row_start;
+    int rows;
+};
+void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt, int ldx,
+                           int out_stride, const float* x, const int32_t* row_src, bool round_out,
+                           void* task_dev, cudaStream_t stream);
+
 // Grouped K=4 MoE decode kernels (single launch over selected experts, 512-col blocks, 256 threads).
 // Fused activation transform (x*suh -> H128 -> half) and split-K reduction inside the launch.
 struct MoeGateUpExpert {

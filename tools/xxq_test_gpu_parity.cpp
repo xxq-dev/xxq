@@ -124,6 +124,7 @@ int main(int argc, char** argv) {
     double max_rel = 0.01;
     bool quiet = false;
     bool allow_route_mismatch = false;
+    bool use_prefill = false;
     std::vector<int64_t> prompt;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
@@ -141,6 +142,7 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--quiet") quiet = true;
         else if (a == "--allow-routing-near-tie") allow_route_mismatch = true;
+        else if (a == "--prefill") use_prefill = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     try {
@@ -160,15 +162,27 @@ int main(int argc, char** argv) {
         GpuModelResult res;
         double gen_sec = 0.0;
         auto tg0 = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < prompt.size(); ++i) {
+        if (use_prefill && prompt.size() > 1) {
+            std::vector<int64_t> pre(prompt.begin(), prompt.end() - 1);
+            gpu.forward_prefill(pre);
             GpuModelOptions po;
-            po.trace = (i + 1 == prompt.size());
-            po.compute_logits = (i + 1 == prompt.size());
+            po.trace = true;
+            po.compute_logits = true;
             auto t_a = std::chrono::steady_clock::now();
-            res = gpu.forward(prompt[i], po);
+            res = gpu.forward(prompt.back(), po);
             auto t_b = std::chrono::steady_clock::now();
-            if (i + 1 == prompt.size())
-                gen_sec = std::chrono::duration<double>(t_b - t_a).count();
+            gen_sec = std::chrono::duration<double>(t_b - t_a).count();
+        } else {
+            for (size_t i = 0; i < prompt.size(); ++i) {
+                GpuModelOptions po;
+                po.trace = (i + 1 == prompt.size());
+                po.compute_logits = (i + 1 == prompt.size());
+                auto t_a = std::chrono::steady_clock::now();
+                res = gpu.forward(prompt[i], po);
+                auto t_b = std::chrono::steady_clock::now();
+                if (i + 1 == prompt.size())
+                    gen_sec = std::chrono::duration<double>(t_b - t_a).count();
+            }
         }
         auto t1 = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(t1 - t0).count();

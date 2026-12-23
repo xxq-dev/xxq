@@ -40,26 +40,35 @@ $(B)/exl3_gemv.o: src/cuda/exl3_gemv.cu src/cuda/exl3_gemv.hpp src/quant/exl3.hp
 $(B)/ops.o: src/cuda/ops.cu src/cuda/ops.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) -Xcompiler -fPIC -c $< -o $@
 
+$(B)/prefill_ops.o: src/cuda/prefill_ops.cu src/cuda/prefill_ops.hpp | $(B)
+	$(NVCC) $(CUDAFLAGS) $(INC) -Xcompiler -fPIC -c $< -o $@
+
 $(B)/kv_disk.o: src/engine/kv_disk.cpp src/engine/kv_disk.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 
-$(B)/gpu_model.o: src/engine/gpu_model.cpp src/engine/gpu_model.hpp src/model/weights.hpp src/model/ngram.hpp src/cuda/ops.hpp src/cuda/exl3_gemv.hpp src/engine/kv_disk.hpp | $(B)
+$(B)/gpu_model.o: src/engine/gpu_model.cpp src/engine/gpu_model.hpp src/model/weights.hpp src/model/ngram.hpp src/cuda/ops.hpp src/cuda/exl3_gemv.hpp src/cuda/prefill_ops.hpp src/engine/kv_disk.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 
-$(B)/xxq-test-gpu-parity: tools/xxq_test_gpu_parity.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
-	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
+$(B)/xxq-test-gpu-parity: tools/xxq_test_gpu_parity.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
 
 $(B)/xxq-test-gpu-ops: tools/xxq_test_gpu_ops.cpp $(B)/ops.o $(B)/cpu_reference.o $(B)/exl3.o $(B)/ngram.o | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/ops.o $(B)/cpu_reference.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64 -pthread
 
-$(B)/xxq: tools/xxq_server.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
-	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
+$(B)/xxq: tools/xxq_server.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
 
 $(B)/xxq-test-exl3-gemv: tools/xxq_test_exl3_gemv.cu $(B)/exl3_gemv.o $(B)/exl3.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o -o $@ $(CUDALDG) -lcudart -lcublas
 
 $(B)/xxq-bench-kernels: tools/xxq_bench_kernels.cu $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -lcublas
+
+$(B)/xxq-test-prefill: tools/xxq_test_prefill.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
+
+$(B)/xxq-test-exl3-gemv-batched: tools/xxq_test_exl3_gemv_batched.cu $(B)/exl3_gemv.o $(B)/exl3.o | $(B)
+	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o -o $@ $(CUDALDG) -lcudart
 
 $(B)/xxq-test-gpu-qsa-perf: tools/xxq_test_gpu_qsa_perf.cpp $(B)/ops.o | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/ops.o -o $@ $(CUDALDG) -lcudart
@@ -85,5 +94,5 @@ $(B)/xxq-exl3-decode: tools/xxq_exl3_decode.cpp src/quant/exl3.cpp src/quant/exl
 clean:
 	rm -rf $(B)
 
-$(B)/xxq-bench: tools/xxq_bench.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
-	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
+$(B)/xxq-bench: tools/xxq_bench.cpp $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64

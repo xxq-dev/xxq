@@ -38,6 +38,8 @@ public:
     void write_pooled(int slot, int64_t block, const uint16_t* pooled_bits);
     // Gather K/V rows for the given token indices into contiguous [n][kv_dim] buffers (row-major).
     void gather(int slot, const int32_t* tokens, int n, uint16_t* k_out, uint16_t* v_out);
+    // Read a sequential token range [first, first+n) (used to stage a layer's context for prefill).
+    void read_sequential(int slot, int64_t first, int n, uint16_t* k_out, uint16_t* v_out);
     // Counters for tests/diagnostics.
     uint64_t cache_hits() const { return cache_hits_; }
     uint64_t cache_misses() const { return cache_misses_; }
