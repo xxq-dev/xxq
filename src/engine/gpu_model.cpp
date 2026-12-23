@@ -723,14 +723,16 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
     }
 
     float* o_pre = alloc_f32(qdim);
-    if (n_tokens > 2060) throw std::runtime_error("qsa decode attention token budget exceeded");
     {
-        // Fused two-pass attention for both dense (<=2051 visible) and sparse (<=2051 selected)
-        // queries: one K/V read per kv-head instead of tens of thousands of tiny blocks. Dense
-        // queries pass indices=nullptr so token index is directly ti.
-        float* tmp_probs = alloc_f32((size_t)qh * 2060);
-        cuda::qsa_batch_attention_decode(qrope, k_src, v_src, attn_indices, n_tokens, o_pre,
-                                         tmp_probs, kvdim, ntok_dev_, 0);
+        // Single-query attention: the grid over (selected token, q-head) parallelizes across all
+        // SMs and is ~2.5-3x faster than the 2-block batched decode kernel (microbench: dense
+        // n=300 28.7us vs 74.2us; sparse n=2048 226.7us vs 561.0us at locked 2400MHz).
+        float* asc = alloc_f32(qh * n_tokens);
+        float* aprobs = alloc_f32(qh * n_tokens);
+        cuda::attn_scores(qrope, k_src, attn_indices, n_tokens, kvdim, qh, kvh, hd,
+                          1.0f / std::sqrt((float)hd), asc);
+        cuda::attn_softmax(asc, aprobs, n_tokens, qh);
+        cuda::attn_pv(aprobs, v_src, attn_indices, n_tokens, kvdim, qh, kvh, hd, o_pre);
     }
     cuda::sigmoid_gate_mul_half(o_pre, gg, qdim);
     gemv_exl3_dense(lw.qsa.o_proj, "dense", o_pre, out, 0);

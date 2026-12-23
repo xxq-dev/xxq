@@ -208,10 +208,13 @@ void exl3_gemv_kernel(const uint32_t* __restrict__ trellis,
     if constexpr (K == 4) {
         const int lane = tid & 31;
         const int prev_lane = (lane & ~7) | ((lane + 7) & 7);
+        const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * TILE_WORDS + lane8 * K;
+        const size_t kt_stride = (size_t)nt * TILE_WORDS;
+        uint4 v_next = (nk > 0) ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0, 0, 0, 0);
         for (int kl = 0; kl < nk; ++kl) {
-            const uint32_t* p = trellis +
-                ((size_t)(kt0 + kl) * nt + tile_global) * TILE_WORDS + lane8 * K;
-            uint4 v = *reinterpret_cast<const uint4*>(p);
+            const uint4 v = v_next;
+            if (kl + 1 < nk)
+                v_next = __ldg(reinterpret_cast<const uint4*>(p + (size_t)(kl + 1) * kt_stride));
             uint32_t w[K] = {v.x, v.y, v.z, v.w};
             uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
             accum_kt<K>(w, prevw, sact + kl * 16, a0, a1);
@@ -441,10 +444,13 @@ __device__ __forceinline__ void grouped_k4_body(const uint32_t* const* tr,
     const int lane32 = tid & 31;
     const int prev_lane = (lane32 & ~7) | ((lane32 + 7) & 7);
     float a0 = 0.0f, a1 = 0.0f;
+    const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * 32 + lane8 * 4;
+    const size_t kt_stride = (size_t)nt * 32;
+    uint4 v_next = (nk > 0) ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0, 0, 0, 0);
     for (int kl = 0; kl < nk; ++kl) {
-        const uint32_t* p = trellis +
-            ((size_t)(kt0 + kl) * nt + tile_global) * 32 + lane8 * 4;
-        uint4 v = *reinterpret_cast<const uint4*>(p);
+        const uint4 v = v_next;
+        if (kl + 1 < nk)
+            v_next = __ldg(reinterpret_cast<const uint4*>(p + (size_t)(kl + 1) * kt_stride));
         uint32_t w[4] = {v.x, v.y, v.z, v.w};
         uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
         accum_kt<4>(w, prevw, sact + kl * 16, a0, a1);
