@@ -4,11 +4,11 @@
     "--pack",
     "/home/e0u/Projects/xxq-dev/xxq/experiments/raw/qwen4_pack",
     "--max-context",
-    "4096",
+    "200000",
     "--experts",
     "0",
     "--kv-file",
-    "/tmp/opencode/xxq_serve_kv.bin",
+    "/home/e0u/xxq_kv.bin",
     "--ram-experts",
     "4096"
   ],
