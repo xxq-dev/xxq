@@ -28,6 +28,7 @@ struct CpuRefLayerTrace {
     std::vector<float> mlp_in;     // D, half-valued input to the MoE
     std::vector<float> mlp_post;   // H, fp32 residual injection gate
     std::vector<float> mlp_out;    // D, fp32 MoE output
+    std::vector<int32_t> moe_sel;  // K selected expert ids in router order
     std::vector<float> streams;    // H*D, fp32 streams after block
 };
 
@@ -131,10 +132,11 @@ void gated_residual_mix_ref(const ModelWeights& W, const HCWeights& hc,
 }  // namespace cpuref
 
 // Write a simple binary trace for GPU parity tests (magic XXQREF01):
-//   i64 token, i32 n_layers, D, H, n_logits, has_final, has_rows;
+//   i64 token, i32 n_layers, D, H, n_logits, has_final, has_rows, moe_k;
 //   if has_rows: n_logits * i64 logit row ids;
 //   if trace: f32 embed[D], streams_ple[H*D], per layer f32
-//     attn_in[D], attn_post[H], attn_out[D], mlp_in[D], mlp_post[H], mlp_out[D], streams[H*D],
+//     attn_in[D], attn_post[H], attn_out[D], mlp_in[D], mlp_post[H], mlp_out[D],
+//     i32 moe_sel[moe_k], f32 streams[H*D],
 //     then final_mixed[D] if has_final;
 //   then logits[n_logits] f32.
 void save_cpu_ref_trace(const std::string& path, int64_t token, const ModelConfig& cfg,

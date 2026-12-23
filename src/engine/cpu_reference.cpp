@@ -842,7 +842,8 @@ void silu_mul_half(const std::vector<float>& gate, const std::vector<float>& up,
 }
 
 void moe_forward(const ModelWeights& W, int layer_idx, const LayerWeights& lw,
-                 const std::vector<float>& x_half, int threads, std::vector<float>& out) {
+                 const std::vector<float>& x_half, int threads, std::vector<float>& out,
+                 std::vector<int32_t>* sel_out = nullptr) {
     const ModelConfig& cfg = W.cfg;
     const int H = cfg.hidden_size;
     const int I = cfg.moe_intermediate_size;
@@ -855,6 +856,10 @@ void moe_forward(const ModelWeights& W, int layer_idx, const LayerWeights& lw,
     std::vector<int> sel;
     std::vector<float> rw;
     cpuref::moe_route_logits(logits, K, sel, rw);
+    if (sel_out) {
+        sel_out->resize(sel.size());
+        for (size_t k = 0; k < sel.size(); ++k) (*sel_out)[k] = (int32_t)sel[k];
+    }
 
     std::vector<float> routed(H, 0.0f);
     for (int k = 0; k < K; ++k) {
@@ -1110,7 +1115,7 @@ CpuRefResult CpuReference::forward(CpuRefSession& st, int64_t token, const CpuRe
             lt->mlp_post = post;
         }
         std::vector<float> mlp_out;
-        moe_forward(W_, i, lw, mixed, threads_, mlp_out);
+        moe_forward(W_, i, lw, mixed, threads_, mlp_out, lt ? &lt->moe_sel : nullptr);
         if (lt) lt->mlp_out = mlp_out;
         apply_streams(streams, post, H_, D_, mlp_out);
         if (lt) lt->streams = streams;
@@ -1169,6 +1174,7 @@ void save_cpu_ref_trace(const std::string& path, int64_t token, const ModelConfi
     const int32_t n_logits = (int32_t)res.logits.size();
     const int32_t has_final = res.trace.enabled && !res.trace.final_mixed.empty() ? 1 : 0;
     const int32_t has_rows = res.logits_rows.empty() ? 0 : 1;
+    const int32_t moe_k = cfg.num_experts_per_tok;
     w_i64(token);
     w_i32(n_layers);
     w_i32(D);
@@ -1176,6 +1182,7 @@ void save_cpu_ref_trace(const std::string& path, int64_t token, const ModelConfi
     w_i32(n_logits);
     w_i32(has_final);
     w_i32(has_rows);
+    w_i32(moe_k);
     if (has_rows)
         for (int32_t i = 0; i < n_logits; ++i) w_i64(res.logits_rows[(size_t)i]);
     if (res.trace.enabled) {
@@ -1199,6 +1206,12 @@ void save_cpu_ref_trace(const std::string& path, int64_t token, const ModelConfi
             wf(lt.mlp_in, (size_t)D);
             wf(lt.mlp_post, (size_t)H);
             wf(lt.mlp_out, (size_t)D);
+            {
+                std::vector<int32_t> z((size_t)moe_k, -1);
+                const int32_t* sp = z.data();
+                if (lt.moe_sel.size() == z.size()) sp = lt.moe_sel.data();
+                f.write(reinterpret_cast<const char*>(sp), (std::streamsize)((size_t)moe_k * 4));
+            }
             wf(lt.streams, (size_t)H * D);
         }
         if (has_final) w_fv(res.trace.final_mixed);

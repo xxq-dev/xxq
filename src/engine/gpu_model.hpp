@@ -13,6 +13,7 @@ namespace xxq {
 struct GpuTraceLayer {
     std::vector<float> attn_in, attn_post, attn_out;
     std::vector<float> mlp_in, mlp_post, mlp_out;
+    std::vector<int32_t> moe_sel;
     std::vector<float> streams;
 };
 struct GpuTrace {
@@ -33,7 +34,8 @@ struct GpuModelResult {
 
 class GpuModel {
 public:
-    explicit GpuModel(const ModelWeights& w, int expert_cache_slots = 512);
+    explicit GpuModel(const ModelWeights& w, int expert_cache_slots = 512,
+                      int64_t max_context_tokens = 8192);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -50,11 +52,19 @@ private:
     struct LayerStateDev {
         uint16_t* conv = nullptr;  // GDN conv state [8192*4] bf16
         uint16_t* gdn = nullptr;   // GDN recurrent state [32*128*128] fp16
+        // QSA planes (GPU-resident for now; disk-authoritative KV comes later)
+        uint16_t* k_cache = nullptr;   // [max_context][kv_heads*head_dim] fp16
+        uint16_t* v_cache = nullptr;   // [max_context][kv_heads*head_dim] fp16
+        uint16_t* pooled = nullptr;    // [pooled_blocks_cap][indexer_head_dim] fp16
+        uint16_t* raw_block = nullptr; // [4][indexer_head_dim] fp16 (current incomplete block)
     };
 
     const ModelWeights& W_;
     int H_ = 4, D_ = 2048;
     int exp_slots_ = 512;
+    int64_t max_context_tokens_ = 8192;
+    uint64_t pooled_blocks_cap_ = 0;
+    int kv_dim_ = 512;
     int exp_loaded_ = 0;
     size_t vram_bytes_ = 0;
     int64_t cache_len_ = 0;
@@ -102,8 +112,10 @@ private:
     void hc_mix_gpu(const HCWeights& hc, const float* streams, bool combine, float* post_dev,
                     float* mixed_dev);
     void gdn_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, float* out);
-    void qsa_layer_gpu(const LayerWeights& lw, const float* x_half, float* out);
-    void moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float* x_half, float* out);
+    void qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, int64_t pos,
+                       float* out);
+    void moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float* x_half, float* out,
+                       std::vector<int32_t>* sel_out);
 };
 
 }  // namespace xxq

@@ -66,9 +66,23 @@ void weighted_add(float* acc, const float* src, float weight, int n, cudaStream_
 void moe_finalize(const float* routed, const float* shared, const float* shared_logit, float* out,
                   int H, cudaStream_t s = 0);
 
-// QSA one-token helpers.
+// QSA attention/indexer helpers.
 void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads, int head_dim,
                          cudaStream_t s = 0);
 void sigmoid_gate_mul_half(float* o, const float* g, int n, cudaStream_t s = 0);
+void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s = 0);
+void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s = 0);
+void qsa_block_scores(const float* q_idx, const uint16_t* pooled, int nb, int ih, int id, float scale,
+                      float* scores, cudaStream_t s = 0);
+void qsa_topk_blocks(float* scores, int nb, int K, int32_t* sel_out, cudaStream_t s = 0);
+void qsa_expand_indices(const int32_t* sel_blocks, int k, int nb, int visible, int cr,
+                        int32_t* indices_out, int nsel, cudaStream_t s = 0);
+void attn_scores(const float* q, const uint16_t* k_cache, const int32_t* indices, int n_tokens,
+                 int kv_dim, int n_q_heads, int n_kv_heads, int head_dim, float scale, float* scores,
+                 cudaStream_t s = 0);
+void attn_softmax(const float* scores, float* probs, int n_tokens, int n_heads, cudaStream_t s = 0);
+void attn_pv(const float* probs, const uint16_t* v_cache, const int32_t* indices, int n_tokens,
+             int kv_dim, int n_q_heads, int n_kv_heads, int head_dim, float* out_pre_half,
+             cudaStream_t s = 0);
 
 }  // namespace xxq::cuda

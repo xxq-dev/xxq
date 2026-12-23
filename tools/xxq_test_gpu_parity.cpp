@@ -16,11 +16,12 @@ using namespace xxq;
 
 struct RefTrace {
     int64_t token = 0;
-    int32_t n_layers = 0, D = 0, H = 0, n_logits = 0, has_final = 0, has_rows = 0;
+    int32_t n_layers = 0, D = 0, H = 0, n_logits = 0, has_final = 0, has_rows = 0, moe_k = 0;
     std::vector<int64_t> rows;
     std::vector<float> embed, streams_ple, final_mixed, logits;
     struct L {
         std::vector<float> attn_in, attn_post, attn_out, mlp_in, mlp_post, mlp_out, streams;
+        std::vector<int32_t> moe_sel;
     };
     std::vector<L> layers;
 };
@@ -48,6 +49,7 @@ static RefTrace load_trace(const std::string& path) {
     t.n_logits = ri32();
     t.has_final = ri32();
     t.has_rows = ri32();
+    t.moe_k = ri32();
     if (t.has_rows) {
         t.rows.resize((size_t)t.n_logits);
         for (int32_t i = 0; i < t.n_logits; ++i) rd(&t.rows[(size_t)i], 8);
@@ -69,6 +71,8 @@ static RefTrace load_trace(const std::string& path) {
             l.mlp_in = rf((size_t)t.D);
             l.mlp_post = rf((size_t)t.H);
             l.mlp_out = rf((size_t)t.D);
+            l.moe_sel.resize((size_t)t.moe_k);
+            if (t.moe_k > 0) rd(l.moe_sel.data(), (size_t)t.moe_k * 4);
             l.streams = rf((size_t)t.H * t.D);
         }
         if (t.has_final) t.final_mixed = rf((size_t)t.D);
@@ -119,31 +123,63 @@ int main(int argc, char** argv) {
     int experts = 512;
     double max_rel = 0.01;
     bool quiet = false;
+    bool allow_route_mismatch = false;
+    std::vector<int64_t> prompt;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--experts" && i + 1 < argc) experts = std::atoi(argv[++i]);
         else if (a == "--max-rel" && i + 1 < argc) max_rel = std::atof(argv[++i]);
-        else if (a == "--quiet") quiet = true;
+        else if (a == "--tokens" && i + 1 < argc) {
+            std::string s = argv[++i];
+            size_t p0 = 0;
+            while (p0 < s.size()) {
+                size_t c = s.find(',', p0);
+                std::string part = s.substr(p0, c == std::string::npos ? std::string::npos : c - p0);
+                if (!part.empty()) prompt.push_back(std::stoll(part));
+                if (c == std::string::npos) break;
+                p0 = c + 1;
+            }
+        } else if (a == "--quiet") quiet = true;
+        else if (a == "--allow-routing-near-tie") allow_route_mismatch = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     try {
         RefTrace ref = load_trace(trace_path);
+        if (prompt.empty()) prompt.push_back(ref.token);
+        if (prompt.back() != ref.token) {
+            std::fprintf(stderr, "error: prompt last token %lld != trace token %lld\n",
+                         (long long)prompt.back(), (long long)ref.token);
+            return 2;
+        }
         auto t0 = std::chrono::steady_clock::now();
         ModelWeights W;
         W.open(pack_dir);
-        GpuModel gpu(W, experts);
+        int64_t max_ctx = std::max<int64_t>(8192, (int64_t)prompt.size() + 8);
+        GpuModel gpu(W, experts, max_ctx);
         gpu.reset();
-        GpuModelOptions opt;
-        opt.trace = true;
-        opt.compute_logits = true;
-        auto res = gpu.forward(ref.token, opt);
+        GpuModelResult res;
+        double gen_sec = 0.0;
+        auto tg0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            GpuModelOptions po;
+            po.trace = (i + 1 == prompt.size());
+            po.compute_logits = (i + 1 == prompt.size());
+            auto t_a = std::chrono::steady_clock::now();
+            res = gpu.forward(prompt[i], po);
+            auto t_b = std::chrono::steady_clock::now();
+            if (i + 1 == prompt.size())
+                gen_sec = std::chrono::duration<double>(t_b - t_a).count();
+        }
         auto t1 = std::chrono::steady_clock::now();
         double sec = std::chrono::duration<double>(t1 - t0).count();
-        std::printf("gpu forward: token=%lld wall_total=%.3fs vram=%.1f MiB expert_slots=%d loaded=%d\n",
-                    (long long)ref.token, sec, gpu.vram_bytes_used() / (1024.0 * 1024.0),
-                    gpu.expert_cache_slots(), gpu.expert_cache_entries());
+        (void)tg0;
+        std::printf("gpu forward: prompt=%zu last_token=%lld wall_total=%.3fs last_step=%.4fs vram=%.1f MiB expert_slots=%d loaded=%d\n",
+                    prompt.size(), (long long)ref.token, sec, gen_sec,
+                    gpu.vram_bytes_used() / (1024.0 * 1024.0), gpu.expert_cache_slots(),
+                    gpu.expert_cache_entries());
 
         int fails = 0;
+        bool near_tie_route = false;
         auto report = [&](const char* name, const std::vector<float>& a, const std::vector<float>& b,
                           bool must_pass) {
             Diff d = compare(a, b);
@@ -161,7 +197,6 @@ int main(int argc, char** argv) {
         if (!quiet) std::printf("top-level:\n");
         report("embed", ref.embed, res.trace.embed, true);
         report("streams_ple", ref.streams_ple, res.trace.streams_ple, true);
-        report("final_mixed", ref.final_mixed, res.trace.final_mixed, true);
         if (!quiet) std::printf("layers:\n");
         double worst_rel = 0;
         int worst_layer = -1;
@@ -178,12 +213,29 @@ int main(int argc, char** argv) {
             double wr = std::max({din.rel_l2, dap.rel_l2, dao.rel_l2, dmi.rel_l2, dmp.rel_l2,
                                   dmo.rel_l2, dst.rel_l2});
             if (wr > worst_rel) { worst_rel = wr; worst_layer = i; }
+            bool route_mismatch = (rl.moe_sel != gl.moe_sel);
+            bool set_mismatch = false;
+            if (route_mismatch) {
+                std::vector<int32_t> a = rl.moe_sel, b = gl.moe_sel;
+                std::sort(a.begin(), a.end());
+                std::sort(b.begin(), b.end());
+                set_mismatch = (a != b);
+                if (set_mismatch) near_tie_route = true;
+                std::printf("ROUTE%s layer %02d sel differs:", set_mismatch ? "-SET" : "-ORDER", i);
+                std::printf(" cpu=[");
+                for (size_t k = 0; k < rl.moe_sel.size(); ++k) std::printf("%s%d", k ? "," : "", rl.moe_sel[k]);
+                std::printf("] gpu=[");
+                for (size_t k = 0; k < gl.moe_sel.size(); ++k) std::printf("%s%d", k ? "," : "", gl.moe_sel[k]);
+                std::printf("]\n");
+            }
             if (!quiet || wr > max_rel * 0.5) {
                 std::printf("L%02d rel: in=%.3g post=%.3g out=%.3g mlin=%.3g mlp=%.3g mlo=%.3g str=%.3g | max out=%.4g mlo=%.4g\n",
                             i, din.rel_l2, dap.rel_l2, dao.rel_l2, dmi.rel_l2, dmp.rel_l2, dmo.rel_l2,
                             dst.rel_l2, dao.max_abs, dmo.max_abs);
             }
-            if (wr > max_rel) {
+            double layer_limit = max_rel;
+            if (allow_route_mismatch && (route_mismatch || near_tie_route)) layer_limit = std::max(layer_limit, 0.25);
+            if (wr > layer_limit) {
                 if (fails < 20)
                     std::printf("FAIL layer %d worst rel_l2=%.5g (in=%.3g post=%.3g out=%.3g mlin=%.3g mlp=%.3g mlo=%.3g str=%.3g)\n",
                                 i, wr, din.rel_l2, dap.rel_l2, dao.rel_l2, dmi.rel_l2, dmp.rel_l2,
@@ -191,7 +243,21 @@ int main(int argc, char** argv) {
                 fails++;
             }
         }
-        std::printf("worst layer %d rel_l2=%.5g\n", worst_layer, worst_rel);
+        std::printf("worst layer %d rel_l2=%.5g%s\n", worst_layer, worst_rel,
+                    near_tie_route ? " (near-tie routing set mismatch occurred)" : "");
+
+        {
+            Diff dfm = compare(ref.final_mixed, res.trace.final_mixed);
+            if (!quiet)
+                std::printf("  %-14s ref_rms=%.5g max_abs=%.5g rel_l2=%.5g mean_abs=%.4g\n", "final_mixed",
+                            dfm.ref_rms, dfm.max_abs, dfm.rel_l2, dfm.mean_abs);
+            double limit = max_rel;
+            if (allow_route_mismatch && near_tie_route) limit = std::max(limit, 0.10);
+            if (!(dfm.rel_l2 <= limit) || !std::isfinite(dfm.max_abs)) {
+                std::printf("FAIL final_mixed rel_l2=%.5g max_abs=%.5g\n", dfm.rel_l2, dfm.max_abs);
+                fails++;
+            }
+        }
 
         if (ref.n_logits > 0) {
             std::vector<float> gl;
@@ -236,7 +302,9 @@ int main(int argc, char** argv) {
                 }
                 std::printf("top-%d overlap: %d/%d\n", topk, matches, topk);
             }
-            if (!(dl.rel_l2 <= max_rel) || !std::isfinite(dl.max_abs)) {
+            double logit_limit = max_rel;
+            if (allow_route_mismatch && near_tie_route) logit_limit = std::max(logit_limit, 0.10);
+            if (!(dl.rel_l2 <= logit_limit) || !std::isfinite(dl.max_abs)) {
                 std::printf("FAIL logits rel_l2=%.5g max_abs=%.5g\n", dl.rel_l2, dl.max_abs);
                 fails++;
             }

@@ -44,3 +44,8 @@
 - Original CUDA ops mirror CPU reference rounding boundaries; GPU GEMV uses the validated rotated-domain K=4/5/6 kernel; raw F16/BF16 matvecs use fp32 accumulation.
 - Token-5 pos0 trace parity: embed exact; streams_ple rel 3.2e-4; 40-layer worst rel 3.0e-3; logits max_abs 6.8e-3 (rel 1.3e-3). Residual is reduction order/exp/sigmoid-ulp drift, not semantic mismatch.
 - Static VRAM at 512 expert slots: dense 1.558 GiB + lm_head 0.356 GiB + expert cache 0.776 GiB + arena/states 0.08 GiB = 2815.5 MiB reported (leaves ~2.8 GiB of 5.7 GiB free for MTP/vision/workspace on this laptop).
+
+## Multi-token GPU state and near-tie routing (E3)
+- QSA indexer pooled keys: GPU keeps raw current-block 4x128 fp16 and pooled fp16 [blocks][128] (GPU-resident for now at max_context=8192; disk sidecar + hot cache still required for 200K/1M). K/V GPU-resident fp16 same capacity until disk-authoritative KV is wired.
+- Dense/sparse attention GPU kernels match double CPU reference at 17-token op test (rel 0) and full-model dense multi-token trace agrees with CPU oracle.
+- Router near-tie evidence (token 8, layer 39): 8th vs 9th logit margin 1.91e-4 while accumulated layer input rel diff ~2.3e-3, flipping expert 162 -> 227 (layer39 mlp_out rel 0.084, logits rel 0.020 downstream). Any fp32 reduction-order or transcendental difference can flip such margins; exact speculative verification / quality gates must report routing disagreement rates rather than demand bitwise parity. Thresholds for routing-sensitive logs: top-8 set mismatch triggers near-tie allowance 0.25 layer / 0.10 final/logits in parity tool.

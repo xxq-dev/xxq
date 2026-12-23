@@ -464,6 +464,192 @@ __global__ void gate_mul_kernel(float* __restrict__ o, const float* __restrict__
     o[i] = hval(o[i] * sigmoid_d(g[i]));
 }
 
+__global__ void store_half_bits_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst,
+                                       int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = f16b(src[i]);
+}
+
+__global__ void pool_mean4_kernel(const uint16_t* __restrict__ raw_block,
+                                  float* __restrict__ mean_rounded, int dim) {
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float sum = 0.0f;
+        for (int j = 0; j < 4; ++j) sum += f16v(raw_block[(size_t)j * dim + d]);
+        mean_rounded[d] = hval(sum / 4.0f);
+    }
+}
+
+__global__ void qsa_block_scores_kernel(const float* __restrict__ q_idx,
+                                        const uint16_t* __restrict__ pooled, int nb, int ih, int id,
+                                        float scale, float* __restrict__ scores) {
+    int j = blockIdx.x;
+    if (j >= nb) return;
+    const uint16_t* pb = pooled + (size_t)j * id;
+    float loc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int d = threadIdx.x; d < id; d += blockDim.x) {
+        float p = f16v(pb[d]);
+        for (int h = 0; h < ih; ++h) loc[h] = fmaf(q_idx[(size_t)h * id + d], p, loc[h]);
+    }
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ float sh[4][32];
+    for (int h = 0; h < ih; ++h) {
+        for (int off = 16; off > 0; off >>= 1) loc[h] += __shfl_down_sync(0xffffffffu, loc[h], off);
+        if (lane == 0) sh[h][warp] = loc[h];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float s = 0.0f;
+        for (int h = 0; h < ih; ++h) {
+            float dot = 0.0f;
+            for (int w = 0; w < nw; ++w) dot += sh[h][w];
+            s += fmaxf(dot, 0.0f);
+        }
+        scores[j] = s * scale;
+    }
+}
+
+__device__ __forceinline__ void better_pair(float& s, int& idx, float os, int oi) {
+    if (os > s || (os == s && oi < idx)) { s = os; idx = oi; }
+}
+
+__global__ void qsa_topk_blocks_kernel(float* __restrict__ scores, int nb, int K,
+                                       int32_t* __restrict__ sel_out) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    int nw = (blockDim.x + 31) >> 5;
+    __shared__ float sh_s[8];
+    __shared__ int sh_i[8];
+    for (int k = 0; k < K; ++k) {
+        float bs = -1e30f;
+        int bi = 0x7fffffff;
+        for (int i = tid; i < nb; i += blockDim.x) {
+            float v = scores[i];
+            if (v > bs || (v == bs && i < bi)) { bs = v; bi = i; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            float os = __shfl_down_sync(0xffffffffu, bs, off);
+            int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            better_pair(bs, bi, os, oi);
+        }
+        if (lane == 0) { sh_s[warp] = bs; sh_i[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float ws = lane < nw ? sh_s[lane] : -1e30f;
+            int wi = lane < nw ? sh_i[lane] : 0x7fffffff;
+            for (int off = 16; off > 0; off >>= 1) {
+                float os = __shfl_down_sync(0xffffffffu, ws, off);
+                int oi = __shfl_down_sync(0xffffffffu, wi, off);
+                better_pair(ws, wi, os, oi);
+            }
+            if (lane == 0) {
+                sh_s[0] = ws;
+                sh_i[0] = wi;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bi = sh_i[0];
+            sel_out[k] = bi;
+            scores[bi] = -1e30f;  // retire (all real scores are >= 0)
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void qsa_expand_indices_kernel(const int32_t* __restrict__ sel_blocks, int k, int nb,
+                                          int visible, int cr, int32_t* __restrict__ indices_out,
+                                          int nsel) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nsel) return;
+    int kt = k * cr;
+    if (i < kt) {
+        int b = sel_blocks[i / cr];
+        indices_out[i] = b * cr + (i % cr);
+    } else {
+        indices_out[i] = nb * cr + (i - kt);
+    }
+    (void)visible;
+}
+
+__global__ void attn_scores_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_cache,
+                                   const int32_t* __restrict__ indices, int n_tokens, int kv_dim,
+                                   int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                                   float* __restrict__ scores) {
+    int ti = blockIdx.x;
+    int h = blockIdx.y;
+    if (ti >= n_tokens) return;
+    int t = indices ? indices[ti] : ti;
+    int group = n_q_heads / n_kv_heads;
+    int kvh = h / group;
+    const float* qr = q + (size_t)h * head_dim;
+    const uint16_t* kr = k_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x)
+        dot = fmaf(qr[d], f16v(kr[d]), dot);
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+    if (threadIdx.x == 0) scores[(size_t)h * n_tokens + ti] = dot * scale;
+}
+
+__global__ void attn_softmax_kernel(const float* __restrict__ scores, float* __restrict__ probs,
+                                    int n_tokens, int n_heads) {
+    int h = blockIdx.x;
+    if (h >= n_heads) return;
+    const float* sr = scores + (size_t)h * n_tokens;
+    float* pr = probs + (size_t)h * n_tokens;
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < n_tokens; i += blockDim.x) mx = fmaxf(mx, sr[i]);
+    __shared__ float red[8];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float m = -1e30f;
+        for (int w = 0; w < nw; ++w) m = fmaxf(m, red[w]);
+        red[0] = m;
+    }
+    __syncthreads();
+    mx = red[0];
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n_tokens; i += blockDim.x) {
+        float e = expf(sr[i] - mx);
+        pr[i] = e;
+        sum += e;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float s = 0.0f;
+        for (int w = 0; w < nw; ++w) s += red[w];
+        red[0] = 1.0f / s;
+    }
+    __syncthreads();
+    float inv = red[0];
+    for (int i = threadIdx.x; i < n_tokens; i += blockDim.x) pr[i] *= inv;
+}
+
+__global__ void attn_pv_kernel(const float* __restrict__ probs, const uint16_t* __restrict__ v_cache,
+                               const int32_t* __restrict__ indices, int n_tokens, int kv_dim,
+                               int n_q_heads, int n_kv_heads, int head_dim, float* __restrict__ out_pre) {
+    int h = blockIdx.x;
+    int d = blockIdx.y * blockDim.x + threadIdx.x;
+    if (h >= n_q_heads || d >= head_dim) return;
+    int group = n_q_heads / n_kv_heads;
+    int kvh = h / group;
+    const float* pr = probs + (size_t)h * n_tokens;
+    float sum = 0.0f;
+    for (int i = 0; i < n_tokens; ++i) {
+        int t = indices ? indices[i] : i;
+        const uint16_t* vr = v_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+        sum = fmaf(pr[i], f16v(vr[d]), sum);
+    }
+    out_pre[(size_t)h * head_dim + d] = hval(sum);
+}
+
 inline int grid1(int n, int block) { return (n + block - 1) / block; }
 
 }  // namespace
@@ -588,6 +774,49 @@ void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads
 void sigmoid_gate_mul_half(float* o, const float* g, int n, cudaStream_t s) {
     gate_mul_kernel<<<grid1(n, 256), 256, 0, s>>>(o, g, n);
     check_cuda(cudaGetLastError(), "sigmoid_gate_mul_half");
+}
+void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s) {
+    store_half_bits_kernel<<<grid1(n, 256), 256, 0, s>>>(src, dst, n);
+    check_cuda(cudaGetLastError(), "store_half_bits");
+}
+void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s) {
+    pool_mean4_kernel<<<1, 128, 0, s>>>(raw_block, mean_rounded, dim);
+    check_cuda(cudaGetLastError(), "pool_mean4");
+}
+void qsa_block_scores(const float* q_idx, const uint16_t* pooled, int nb, int ih, int id, float scale,
+                      float* scores, cudaStream_t s) {
+    qsa_block_scores_kernel<<<nb, 128, 0, s>>>(q_idx, pooled, nb, ih, id, scale, scores);
+    check_cuda(cudaGetLastError(), "qsa_block_scores");
+}
+void qsa_topk_blocks(float* scores, int nb, int K, int32_t* sel_out, cudaStream_t s) {
+    qsa_topk_blocks_kernel<<<1, 256, 0, s>>>(scores, nb, K, sel_out);
+    check_cuda(cudaGetLastError(), "qsa_topk_blocks");
+}
+void qsa_expand_indices(const int32_t* sel_blocks, int k, int nb, int visible, int cr,
+                        int32_t* indices_out, int nsel, cudaStream_t s) {
+    qsa_expand_indices_kernel<<<grid1(nsel, 256), 256, 0, s>>>(sel_blocks, k, nb, visible, cr,
+                                                               indices_out, nsel);
+    check_cuda(cudaGetLastError(), "qsa_expand_indices");
+}
+void attn_scores(const float* q, const uint16_t* k_cache, const int32_t* indices, int n_tokens,
+                 int kv_dim, int n_q_heads, int n_kv_heads, int head_dim, float scale, float* scores,
+                 cudaStream_t s) {
+    dim3 grid(n_tokens, n_q_heads);
+    attn_scores_kernel<<<grid, 32, 0, s>>>(q, k_cache, indices, n_tokens, kv_dim, n_q_heads, n_kv_heads,
+                                           head_dim, scale, scores);
+    check_cuda(cudaGetLastError(), "attn_scores");
+}
+void attn_softmax(const float* scores, float* probs, int n_tokens, int n_heads, cudaStream_t s) {
+    attn_softmax_kernel<<<n_heads, 256, 0, s>>>(scores, probs, n_tokens, n_heads);
+    check_cuda(cudaGetLastError(), "attn_softmax");
+}
+void attn_pv(const float* probs, const uint16_t* v_cache, const int32_t* indices, int n_tokens,
+             int kv_dim, int n_q_heads, int n_kv_heads, int head_dim, float* out_pre_half,
+             cudaStream_t s) {
+    dim3 grid(n_q_heads, (head_dim + 255) / 256);
+    attn_pv_kernel<<<grid, 256, 0, s>>>(probs, v_cache, indices, n_tokens, kv_dim, n_q_heads, n_kv_heads,
+                                        head_dim, out_pre_half);
+    check_cuda(cudaGetLastError(), "attn_pv");
 }
 
 }  // namespace xxq::cuda
