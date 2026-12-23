@@ -254,6 +254,11 @@ public:
         return load_exl3("mtp", pre);
     }
 
+    Exl3Ref mtp_expert_exl3(int expert, const std::string& proj) const {
+        std::string pre = "mtp.layers.0.mlp.experts." + std::to_string(expert) + "." + proj + "_proj";
+        return load_exl3("mtp", pre);
+    }
+
     void read_bytes_into(const TensorRef& t, std::vector<uint8_t>& out) const {
         if (!t.valid) throw std::runtime_error("missing tensor for raw read");
         out.resize(t.size);
@@ -346,7 +351,7 @@ private:
         lw.prefix = prefix;
         lw.is_mtp = mtp;
         lw.layer_idx = idx;
-        lw.is_full = cfg.is_full_attention(idx);
+        lw.is_full = mtp ? true : cfg.is_full_attention(idx);
         lw.attn_hc = load_hc(prefix + ".attn_hyper_connection", true);
         lw.mlp_hc = load_hc(prefix + ".mlp_hyper_connection", true);
         if (!lw.is_full) {

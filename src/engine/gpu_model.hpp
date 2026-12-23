@@ -54,6 +54,10 @@ public:
     int64_t cache_len() const { return cache_len_; }
     size_t vram_bytes_used() const { return vram_bytes_; }
     int expert_cache_slots() const { return exp_slots_; }
+    bool mtp_probe_enabled() const { return mtp_probe_; }
+    std::vector<float> mtp_get_last_trunk_hidden();
+    std::vector<float> mtp_probe_forward(int64_t token, int64_t pos,
+                                         const std::vector<float>* target_hidden);
     int expert_cache_entries() const { return exp_loaded_; }
     uint64_t expert_hits() const { return exp_hits_; }
     uint64_t expert_misses() const { return exp_misses_; }
@@ -96,6 +100,14 @@ private:
     size_t dense_size_ = 0;
     uint8_t* lmhead_dev_ = nullptr;
     size_t lmhead_size_ = 0;
+    bool mtp_probe_ = false;
+    uint8_t* mtp_dev_ = nullptr;
+    size_t mtp_size_ = 0;
+    uint64_t mtp_pack_off_ = 0;
+    int mtp_state_idx_ = -1;
+    bool skip_kv_write_ = false;
+    float* mtp_last_hidden_dev_ = nullptr;
+    std::vector<float> mtp_last_stack_half_;
 
     float* arena_ = nullptr;
     size_t arena_floats_ = 0;

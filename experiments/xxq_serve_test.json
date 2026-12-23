@@ -6,11 +6,11 @@
     "--max-context",
     "4096",
     "--experts",
-    "512",
+    "0",
     "--kv-file",
     "/tmp/opencode/xxq_serve_kv.bin",
     "--ram-experts",
-    "2048"
+    "4096"
   ],
   "cwd": "/home/e0u/Projects/xxq-dev/xxq",
   "tokenizer": "/home/e0u/Projects/xxq-dev/xxq/tokenizer_qwen4",

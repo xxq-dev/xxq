@@ -1074,6 +1074,56 @@ void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* be
     ck(cudaGetLastError(), "gdn_recurrence_chunk");
 }
 
+__global__ void mtp_norm_flat_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                    int w_bf16, float* __restrict__ y, int dim, float eps,
+                                    int early_round, int w_add_one) {
+    __shared__ float red[8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float ss = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) ss = __fmaf_rn(x[d], x[d], ss);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int ww = 0; ww < (int)(blockDim.x >> 5); ++ww) s += red[ww];
+        red[0] = rsqrt_mean(s, (float)dim, eps);
+    }
+    __syncthreads();
+    const float rmf = red[0];
+    for (int d = tid; d < dim; d += blockDim.x) {
+        float xv = x[d] * rmf;
+        if (early_round) xv = hval(xv);
+        const float wv = (w_bf16 ? bf16v(w[d]) : f16v(w[d])) + (w_add_one ? 1.0f : 0.0f);
+        y[d] = hval(xv * wv);
+    }
+}
+
+void mtp_norm_flat(const float* x, const void* w, bool w_bf16, float* y, int dim, float eps,
+                   bool early_round, bool w_add_one, cudaStream_t s) {
+    mtp_norm_flat_kernel<<<1, 256, 0, s>>>(x, reinterpret_cast<const uint16_t*>(w), w_bf16 ? 1 : 0, y,
+                                          dim, eps, early_round ? 1 : 0, w_add_one ? 1 : 0);
+    ck(cudaGetLastError(), "mtp_norm_flat");
+}
+
+__global__ void mtp_add_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ emb,
+                                         float* __restrict__ out, int rows, int dim) {
+    const int total = rows * dim;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int)gridDim.x * blockDim.x) {
+        const int r = i / dim, d = i - r * dim;
+        out[i] = h[i] + emb[d];
+    }
+}
+
+void mtp_add_broadcast(const float* h, const float* emb, float* out, int rows, int dim,
+                       cudaStream_t s) {
+    const int total = rows * dim;
+    const int blocks = (total + 255) / 256;
+    mtp_add_broadcast_kernel<<<blocks, 256, 0, s>>>(h, emb, out, rows, dim);
+    ck(cudaGetLastError(), "mtp_add_broadcast");
+}
+
 void qsa_q_prep_batch(const float* qg_all, float* qrope_all, float* gg_all,
                       const void* q_norm, bool norm_bf16, int64_t pos0, int m, int qh,
                       float eps, const float* inv_freq, cudaStream_t s) {

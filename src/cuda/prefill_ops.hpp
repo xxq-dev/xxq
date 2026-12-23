@@ -41,6 +41,12 @@ void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* be
                           float* core_out, int m, int nk, int nv, int kd, int vd,
                           cudaStream_t s = 0);
 
+// MTP probe helpers: flattened RMSNorm (optional early half-round of normalized x) and broadcast add.
+void mtp_norm_flat(const float* x, const void* w, bool w_bf16, float* y, int dim, float eps,
+                   bool early_round, bool w_add_one, cudaStream_t s = 0);
+void mtp_add_broadcast(const float* h, const float* emb, float* out, int rows, int dim,
+                       cudaStream_t s = 0);
+
 // Batched QSA prefill preparation: q/k/v norm+rope and pooled block mean/norm/rope.
 void qsa_q_prep_batch(const float* qg_all, float* qrope_all, float* gg_all,
                       const void* q_norm, bool norm_bf16, int64_t pos0, int m, int qh,
