@@ -1196,104 +1196,56 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     }
     const int base = (int)arena_used_;
     int64_t blk_first = -1, blk_last = -1;
+    if (cfg.rotary_dim != 64) throw std::runtime_error("qsa batch prep expects rotary_dim 64");
+    int nd = 0;
+    while (nd < m && (pos0 + nd + 1) <= cfg.indexer_sparse_threshold) ++nd;
     for (int t = 0; t < m; ++t) {
-        arena_used_ = base;
-        const int64_t pos = pos0 + t;
-        const int64_t visible = pos + 1;
-        const bool token_sparse = visible > cfg.indexer_sparse_threshold;
-        float* qk = qk_all + (size_t)t * (ih + 1) * id;
-        cuda::store_half_bits(qk + (size_t)ih * id, ls.raw_block + (size_t)(pos % cr) * id, id);
-        float* qidx = nullptr;
-        if (token_sparse) {
-            float* qln = alloc_f32((size_t)ih * id);
-            cuda::rms_norm(qk, tensor_dev_u16(lw.qsa.q_layernorm), is_bf16(lw.qsa.q_layernorm), qln, ih,
-                           id, 1, 1.0f, eps, 0, true);
-            qidx = qidx_all + (size_t)t * ih * id;
-            cuda::rope_apply(qln, qidx, ih, id, cfg.rotary_dim, pos, inv_freq_dev_);
-        }
-        if ((pos + 1) % cr == 0) {
-            const int64_t block_idx = pos / cr;
-            if ((uint64_t)block_idx >= pooled_blocks_cap_)
-                throw std::runtime_error("QSA pooled capacity exceeded");
-            float* mean = alloc_f32(id);
-            cuda::pool_mean4(ls.raw_block, mean, id);
-            float* pnorm = alloc_f32(id);
-            cuda::rms_norm(mean, tensor_dev_u16(lw.qsa.k_layernorm), is_bf16(lw.qsa.k_layernorm),
-                           pnorm, 1, id, 1, 1.0f, eps, 0, true);
-            float* prope = alloc_f32(id);
-            cuda::rope_apply(pnorm, prope, 1, id, cfg.rotary_dim, pos + 1 - cr, inv_freq_dev_);
-            cuda::store_half_bits(prope, ls.pooled + (size_t)block_idx * id, id);
-            if (blk_first < 0) blk_first = block_idx;
-            blk_last = block_idx;
-        }
-        const float* qg_row = qg_all + (size_t)t * qh * 2 * hd;
-        float* qraw = alloc_f32(qdim);
-        float* gg = batch_attn ? (gg_all + (size_t)t * qdim) : alloc_f32(qdim);
-        cuda::deinterleave_qg(qg_row, qraw, gg, qh, hd);
-        float* qrope = batch_attn ? (qrope_all + (size_t)t * qdim) : alloc_f32(qdim);
-        cuda::norm_rope_fused(qraw, qrope, qh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.q_norm),
-                              1.0f, eps, pos, inv_freq_dev_);
-        const float* kp_row = kp_all + (size_t)t * kvdim;
-        float* krope = alloc_f32(kvdim);
-        cuda::norm_rope_fused(kp_row, krope, kvh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.k_norm),
-                              1.0f, eps, pos, inv_freq_dev_);
-        const float* vp_row = vp_all + (size_t)t * kvdim;
-        uint16_t* k_dst = long_ctx ? (pref_k_ + (size_t)pos * kvdim)
-                                   : (ls.k_cache + (size_t)pos * kvdim);
-        uint16_t* v_dst = long_ctx ? (pref_v_ + (size_t)pos * kvdim)
-                                   : (ls.v_cache + (size_t)pos * kvdim);
-        cuda::store_half_bits(krope, k_dst, kvdim);
-        cuda::store_half_bits(vp_row, v_dst, kvdim);
-
-        const bool sparse = token_sparse;
-        if (batch_attn) {
-            if (sparse) {
-                int64_t nb = visible / cr;
-                if ((uint64_t)nb > pooled_blocks_cap_)
-                    throw std::runtime_error("QSA pooled nb capacity");
-                int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
-                int64_t tail = visible - nb * cr;
-                ntok_host[(size_t)t] = (int32_t)((int64_t)ksel * cr + tail);
-            } else {
-                ntok_host[(size_t)t] = (int32_t)visible;
-            }
+        const int64_t visible = pos0 + t + 1;
+        if (t >= nd) {
+            const int64_t nb = visible / cr;
+            if ((uint64_t)nb > pooled_blocks_cap_)
+                throw std::runtime_error("QSA pooled nb capacity");
+            const int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
+            ntok_host[(size_t)t] = (int32_t)((int64_t)ksel * cr + (visible - nb * cr));
         } else {
-            int n_tokens = 0;
-            const int32_t* indices_dev = nullptr;
-            if (!sparse) {
-                n_tokens = (int)visible;
-            } else {
-                int64_t nb = visible / cr;
-                if ((uint64_t)nb > pooled_blocks_cap_)
-                    throw std::runtime_error("QSA pooled nb capacity");
-                float* bscores = alloc_f32((int)nb);
-                cuda::qsa_block_scores(qidx, ls.pooled, (int)nb, ih, id,
-                                       1.0f / std::sqrt((float)id), bscores);
-                int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
-                int32_t* sel_dev = reinterpret_cast<int32_t*>(alloc_f32(ksel));
-                cuda::qsa_topk_blocks(bscores, (int)nb, ksel, sel_dev);
-                int64_t tail = visible - nb * cr;
-                n_tokens = (int)((int64_t)ksel * cr + tail);
-                int32_t* idx_buf = reinterpret_cast<int32_t*>(alloc_f32(n_tokens));
-                cuda::qsa_expand_indices(sel_dev, ksel, (int)nb, (int)visible, cr, idx_buf,
-                                         n_tokens);
-                indices_dev = idx_buf;
-            }
-            float* asc = alloc_f32(qh * n_tokens);
-            float* aprobs = alloc_f32(qh * n_tokens);
-            const uint16_t* k_src = long_ctx ? pref_k_ : ls.k_cache;
-            const uint16_t* v_src = long_ctx ? pref_v_ : ls.v_cache;
-            cuda::attn_scores(qrope, k_src, indices_dev, n_tokens, kvdim, qh, kvh, hd,
-                              1.0f / std::sqrt((float)hd), asc);
-            cuda::attn_softmax(asc, aprobs, n_tokens, qh);
-            float* o_pre = o_pre_all + (size_t)t * qdim;
-            cuda::attn_pv(aprobs, v_src, indices_dev, n_tokens, kvdim, qh, kvh, hd, o_pre);
-            cuda::sigmoid_gate_mul_half(o_pre, gg, qdim);
+            ntok_host[(size_t)t] = (int32_t)visible;
         }
     }
+    const int64_t bi_first = pos0 / cr;
+    const int64_t nb_done = (pos0 + (int64_t)m) / cr - pos0 / cr;
+    const int64_t bi_last = bi_first + nb_done - 1;
+    if (nb_done > 0 && (uint64_t)bi_last >= pooled_blocks_cap_)
+        throw std::runtime_error("QSA pooled capacity exceeded");
+    const int qk_stride = (ih + 1) * id;
+    const size_t raw_bytes = (size_t)cr * id * sizeof(uint16_t);
+    uint8_t* raw_old = nullptr;
+    if (nb_done > 0) {
+        raw_old = reinterpret_cast<uint8_t*>(alloc_f32((int)((raw_bytes + 3) / 4)));
+        cuda_ok(cudaMemcpyAsync(raw_old, ls.raw_block, raw_bytes, cudaMemcpyDeviceToDevice, 0),
+                "qsa raw snapshot");
+    }
+    cuda::qsa_raw_tail(qk_all, ls.raw_block, pos0, m, cr, qk_stride, ih, 0);
+    if (nb_done > 0) {
+        cuda::qsa_pool_batch(qk_all, raw_old, tensor_dev_u16(lw.qsa.k_layernorm),
+                             is_bf16(lw.qsa.k_layernorm), ls.pooled, pos0, bi_first, nb_done,
+                             qk_stride, ih, eps, inv_freq_dev_, 0);
+        blk_first = bi_first;
+        blk_last = bi_last;
+    }
+    cuda::qsa_q_prep_batch(qg_all, qrope_all, gg_all, tensor_dev_u16(lw.qsa.q_norm),
+                           is_bf16(lw.qsa.q_norm), pos0, m, qh, eps, inv_freq_dev_, 0);
+    uint16_t* k_base = long_ctx ? (pref_k_ + (size_t)pos0 * kvdim)
+                                : (ls.k_cache + (size_t)pos0 * kvdim);
+    uint16_t* v_base = long_ctx ? (pref_v_ + (size_t)pos0 * kvdim)
+                                : (ls.v_cache + (size_t)pos0 * kvdim);
+    cuda::qsa_kv_prep_batch(kp_all, vp_all, tensor_dev_u16(lw.qsa.k_norm),
+                            is_bf16(lw.qsa.k_norm), k_base, v_base, pos0, m, kvh, kvdim, eps,
+                            inv_freq_dev_, 0);
+    if (nd < m)
+        cuda::qsa_index_q_prep(qk_all, tensor_dev_u16(lw.qsa.q_layernorm),
+                               is_bf16(lw.qsa.q_layernorm), qidx_all, pos0, nd, m - nd, qk_stride,
+                               ih, id, eps, inv_freq_dev_, 0);
     if (batch_attn) {
-        int nd = 0;
-        while (nd < m && (pos0 + nd + 1) <= cfg.indexer_sparse_threshold) ++nd;
         if (nd < m) {
             if (!idx_all || !qidx_all) throw std::runtime_error("qsa sparse buffers missing");
             const int K = cfg.indexer_block_topk;

@@ -41,6 +41,22 @@ void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* be
                           float* core_out, int m, int nk, int nv, int kd, int vd,
                           cudaStream_t s = 0);
 
+// Batched QSA prefill preparation: q/k/v norm+rope and pooled block mean/norm/rope.
+void qsa_q_prep_batch(const float* qg_all, float* qrope_all, float* gg_all,
+                      const void* q_norm, bool norm_bf16, int64_t pos0, int m, int qh,
+                      float eps, const float* inv_freq, cudaStream_t s = 0);
+void qsa_kv_prep_batch(const float* kp_all, const float* vp_all, const void* k_norm,
+                       bool norm_bf16, void* k_dst, void* v_dst, int64_t pos0, int m, int kvh,
+                       int kv_dim, float eps, const float* inv_freq, cudaStream_t s = 0);
+void qsa_pool_batch(const float* qk_all, const void* raw_old, const void* k_layernorm,
+                    bool norm_bf16, void* pooled, int64_t pos0, int64_t bi_first, int64_t nb_done,
+                    int qk_stride, int ih, float eps, const float* inv_freq, cudaStream_t s = 0);
+void qsa_raw_tail(const float* qk_all, void* raw_block, int64_t pos0, int m, int cr,
+                  int qk_stride, int ih, cudaStream_t s = 0);
+void qsa_index_q_prep(const float* qk_all, const void* q_layernorm, bool norm_bf16,
+                      float* qidx_base, int64_t pos0, int t0, int rows, int qk_stride, int ih,
+                      int id, float eps, const float* inv_freq, cudaStream_t s = 0);
+
 // Batched sparse QSA attention for long-context prefill: per-query selected-token index lists in
 // device memory, K/V stored in a full-context device buffer (token-major). Fixed model layout:
 // q_heads=16, kv_heads=2 (8 q heads per kv head), head_dim=256. Scores/softmax/probs use a scratch
