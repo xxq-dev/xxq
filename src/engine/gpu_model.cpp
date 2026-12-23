@@ -1,0 +1,478 @@
+#include "gpu_model.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+
+#include <cuda_runtime.h>
+
+#include "../cuda/exl3_gemv.hpp"
+#include "../cuda/ops.hpp"
+#include "../model/ngram.hpp"
+#include "../quant/fp16.hpp"
+
+namespace xxq {
+
+namespace {
+constexpr size_t kArenaFloats = 12u * 1024u * 1024u;  // 48 MiB activation bump arena
+inline void cuda_ok(cudaError_t e, const char* what) { cuda::check_cuda(e, what); }
+inline bool is_bf16(const TensorRef& t) { return t.dtype == "BF16"; }
+}  // namespace
+
+GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots) : W_(w) {
+    H_ = W_.cfg.hc_count;
+    D_ = W_.cfg.hidden_size;
+    if (W_.cfg.hidden_size != 2048) throw std::runtime_error("GpuModel currently expects hidden_size 2048");
+    exp_slots_ = std::max(1, expert_cache_slots);
+    // rotary inv_freq
+    inv_freq_len_ = W_.cfg.rotary_dim / 2;
+    std::vector<float> inv(inv_freq_len_);
+    for (int i = 0; i < inv_freq_len_; ++i)
+        inv[i] = (float)(1.0 / std::pow(W_.cfg.rope_theta, (2.0 * i) / (double)W_.cfg.rotary_dim));
+    cuda_ok(cudaMalloc(&inv_freq_dev_, inv.size() * sizeof(float)), "cudaMalloc inv_freq");
+    vram_bytes_ += inv.size() * sizeof(float);
+    cuda_ok(cudaMemcpy(inv_freq_dev_, inv.data(), inv.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "copy inv_freq");
+
+    upload_sections();
+
+    exl3_ws_bytes_ = (size_t)8 * 8192 * sizeof(uint16_t);
+    cuda_ok(cudaMalloc(&exl3_ws_, exl3_ws_bytes_), "cudaMalloc exl3 ws");
+    vram_bytes_ += exl3_ws_bytes_;
+
+    arena_floats_ = kArenaFloats;
+    cuda_ok(cudaMalloc(&arena_, arena_floats_ * sizeof(float)), "cudaMalloc arena");
+    vram_bytes_ += arena_floats_ * sizeof(float);
+
+    alloc_state();
+
+    exp_record_size_ = W_.pack.expert_record_size;
+    if (exp_record_size_ == 0) throw std::runtime_error("expert record size missing");
+    size_t cache_bytes = (size_t)exp_slots_ * (size_t)exp_record_size_;
+    cuda_ok(cudaMalloc(&exp_cache_dev_, cache_bytes), "cudaMalloc expert cache");
+    vram_bytes_ += cache_bytes;
+    exp_staging_.resize((size_t)exp_record_size_);
+    exp_keys_.assign((size_t)exp_slots_, -1);
+    exp_lru_.clear();
+    exp_loaded_ = 0;
+
+    reset();
+}
+
+GpuModel::~GpuModel() {
+    if (dense_dev_) cudaFree(dense_dev_);
+    if (lmhead_dev_) cudaFree(lmhead_dev_);
+    if (arena_) cudaFree(arena_);
+    if (exl3_ws_) cudaFree(exl3_ws_);
+    if (inv_freq_dev_) cudaFree(inv_freq_dev_);
+    if (ple_conv_state_) cudaFree(ple_conv_state_);
+    for (auto& s : state_dev_) {
+        if (s.conv) cudaFree(s.conv);
+        if (s.gdn) cudaFree(s.gdn);
+    }
+    if (exp_cache_dev_) cudaFree(exp_cache_dev_);
+}
+
+void GpuModel::upload_sections() {
+    auto upload = [&](const std::string& name, uint8_t** out_dev, size_t& out_size) {
+        const PackSection& sec = W_.pack.section(name);
+        out_size = (size_t)sec.size;
+        cuda_ok(cudaMalloc(out_dev, out_size), ("cudaMalloc section " + name).c_str());
+        vram_bytes_ += out_size;
+        std::vector<uint8_t> buf(std::min<size_t>(out_size, 8u << 20));
+        size_t done = 0;
+        while (done < out_size) {
+            size_t n = std::min<size_t>(buf.size(), out_size - done);
+            W_.file.pread(buf.data(), n, sec.offset + done);
+            cuda_ok(cudaMemcpy(*out_dev + done, buf.data(), n, cudaMemcpyHostToDevice),
+                     ("upload section " + name).c_str());
+            done += n;
+        }
+    };
+    upload("dense", &dense_dev_, dense_size_);
+    upload("lm_head", &lmhead_dev_, lmhead_size_);
+}
+
+void GpuModel::alloc_state() {
+    const ModelConfig& cfg = W_.cfg;
+    state_dev_.resize(cfg.num_hidden_layers);
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (W_.layers[i].is_full) continue;
+        int conv_dim = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
+                       cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+        size_t conv_bytes = (size_t)conv_dim * cfg.linear_conv_kernel_dim * 2;
+        size_t gdn_bytes = (size_t)cfg.linear_num_value_heads * cfg.linear_key_head_dim *
+                           cfg.linear_value_head_dim * 2;
+        cuda_ok(cudaMalloc(&state_dev_[i].conv, conv_bytes), "cudaMalloc gdn conv state");
+        cuda_ok(cudaMalloc(&state_dev_[i].gdn, gdn_bytes), "cudaMalloc gdn recurrent state");
+        vram_bytes_ += conv_bytes + gdn_bytes;
+    }
+    if (W_.has_ple) {
+        int win = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        size_t bytes = (size_t)H_ * D_ * win * 2;
+        cuda_ok(cudaMalloc(&ple_conv_state_, bytes), "cudaMalloc ple conv state");
+        vram_bytes_ += bytes;
+    }
+}
+
+void GpuModel::reset() {
+    const ModelConfig& cfg = W_.cfg;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (state_dev_[i].conv) {
+            cuda_ok(cudaMemset(state_dev_[i].conv, 0,
+                               (size_t)(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
+                                        cfg.linear_num_value_heads * cfg.linear_value_head_dim) *
+                                   cfg.linear_conv_kernel_dim * 2),
+                     "memset conv");
+        }
+        if (state_dev_[i].gdn) {
+            cuda_ok(cudaMemset(state_dev_[i].gdn, 0,
+                               (size_t)cfg.linear_num_value_heads * cfg.linear_key_head_dim *
+                                   cfg.linear_value_head_dim * 2),
+                     "memset gdn");
+        }
+    }
+    if (ple_conv_state_) {
+        int win = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        cuda_ok(cudaMemset(ple_conv_state_, 0, (size_t)H_ * D_ * win * 2), "memset ple");
+    }
+    ple_ids_[0] = cfg.eos_token_id;
+    ple_ids_[1] = cfg.eos_token_id;
+    cache_len_ = 0;
+}
+
+float* GpuModel::alloc_f32(int n) {
+    size_t nn = (size_t)((n + 31) / 32 * 32);
+    if (arena_used_ + nn > arena_floats_) throw std::runtime_error("GPU arena exhausted");
+    float* p = arena_ + arena_used_;
+    arena_used_ += nn;
+    return p;
+}
+
+uint8_t* GpuModel::tensor_dev_ptr(const TensorRef& t) const {
+    if (!t.valid) throw std::runtime_error("invalid tensor ref");
+    const PackSection& sec = W_.pack.section(t.section);
+    uint8_t* base = nullptr;
+    if (t.section == "dense") base = dense_dev_;
+    else if (t.section == "lm_head") base = lmhead_dev_;
+    else throw std::runtime_error("section not uploaded to VRAM: " + t.section);
+    return base + (t.offset - sec.offset);
+}
+
+const uint16_t* GpuModel::tensor_dev_u16(const TensorRef& t) const {
+    return reinterpret_cast<const uint16_t*>(tensor_dev_ptr(t));
+}
+
+const uint16_t* GpuModel::exl3_ptr(const std::string& section, uint64_t abs_off) const {
+    const PackSection& sec = W_.pack.section(section);
+    uint8_t* base = nullptr;
+    if (section == "dense") base = dense_dev_;
+    else if (section == "lm_head") base = lmhead_dev_;
+    else throw std::runtime_error("section not uploaded to VRAM: " + section);
+    return reinterpret_cast<const uint16_t*>(base + (abs_off - sec.offset));
+}
+
+uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
+    int64_t key = (int64_t)layer * 100000 + expert;
+    int slot = -1;
+    for (int s = 0; s < exp_slots_; ++s) {
+        if (exp_keys_[(size_t)s] == key) { slot = s; break; }
+    }
+    if (slot >= 0) {
+        auto it = std::find(exp_lru_.begin(), exp_lru_.end(), (int64_t)slot);
+        if (it != exp_lru_.end()) exp_lru_.erase(it);
+        exp_lru_.insert(exp_lru_.begin(), slot);
+        return exp_cache_dev_ + (size_t)slot * exp_record_size_;
+    }
+    if ((int)exp_lru_.size() < exp_slots_) {
+        for (int s = 0; s < exp_slots_; ++s)
+            if (exp_keys_[(size_t)s] == -1) { slot = s; break; }
+        if (slot < 0) throw std::runtime_error("expert cache free slot bug");
+        exp_loaded_++;
+    } else {
+        slot = (int)exp_lru_.back();
+        exp_lru_.pop_back();
+        exp_keys_[(size_t)slot] = -1;
+    }
+    uint64_t off = W_.pack.expert_offset(layer, expert);
+    W_.file.pread(exp_staging_.data(), (size_t)exp_record_size_, off);
+    uint8_t* base = exp_cache_dev_ + (size_t)slot * exp_record_size_;
+    cuda_ok(cudaMemcpy(base, exp_staging_.data(), (size_t)exp_record_size_, cudaMemcpyHostToDevice),
+             "copy expert record");
+    exp_keys_[(size_t)slot] = key;
+    exp_lru_.insert(exp_lru_.begin(), slot);
+    return base;
+}
+
+void GpuModel::gemv_exl3_ptrs(const uint16_t* tr, const uint16_t* suh, const uint16_t* svh, int kt,
+                              int nt, int words16, const float* x, float* y, int round_half_out) {
+    int n_in = kt * 16, n_out = nt * 16;
+    cuda::exl3_gemv(tr, suh, svh, kt, nt, words16, x, n_in, y, n_out, 1, exl3_ws_, 0);
+    if (round_half_out) cuda::round_half_f32(y, y, n_out);
+}
+
+void GpuModel::gemv_exl3_dense(const Exl3Ref& r, const std::string& section, const float* x, float* y,
+                               int round_half_out) {
+    if (!r.valid) throw std::runtime_error("invalid EXL3 ref");
+    gemv_exl3_ptrs(exl3_ptr(section, r.trellis_off), exl3_ptr(section, r.suh_off),
+                   exl3_ptr(section, r.svh_off), r.kt, r.nt, r.words16, x, y, round_half_out);
+}
+
+void GpuModel::ple_prepare_emb(int64_t token, float* emb_dev) {
+    const ModelConfig& cfg = W_.cfg;
+    const int head_dim = 128;
+    const int num_heads = 16;
+    const int ple_dim = cfg.ple_embed_dim;
+    if (W_.pack.ple_row_bytes != 66) throw std::runtime_error("PLE row bytes changed");
+    int64_t hist[3] = {ple_ids_[0], ple_ids_[1], token};
+    std::vector<int64_t> uids;
+    ngram::compute_uids(hist, cfg.ngram_size, cfg.heads_per_ngram,
+                        W_.ple.aux.layer_multipliers.data(), W_.ple.aux.head_offsets.data(),
+                        W_.ple.aux.head_vocab_sizes.data(), cfg.eos_token_id, uids);
+    std::vector<uint16_t> words(W_.pack.ple_row_bytes / 2);
+    std::vector<float> emb((size_t)ple_dim);
+    std::vector<uint16_t> row_bits;
+    for (int h = 0; h < num_heads; ++h) {
+        int64_t uid = uids[h];
+        uint64_t shard = (uint64_t)uid / W_.pack.ple_rows_per_shard;
+        uint64_t row = (uint64_t)uid % W_.pack.ple_rows_per_shard;
+        W_.file.pread(words.data(), words.size() * 2, W_.pack.ple_row_offset((int)shard, row));
+        ngram::decode_row(words.data(), W_.ple.aux.head_bias.data() + (size_t)h * head_dim, head_dim, 4,
+                          row_bits);
+        for (int d = 0; d < head_dim; ++d) emb[(size_t)h * head_dim + d] = f16_to_f32(row_bits[d]);
+    }
+    ple_ids_[0] = ple_ids_[1];
+    ple_ids_[1] = token;
+    cuda_ok(cudaMemcpy(emb_dev, emb.data(), emb.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "copy ple emb");
+}
+
+void GpuModel::hc_mix_gpu(const HCWeights& hc, const float* streams, bool combine, float* post_dev,
+                          float* mixed_dev) {
+    const int hc_dim = H_ * D_;
+    float* normed = alloc_f32(hc_dim);
+    const uint16_t* norm_w = tensor_dev_u16(hc.hc_norm);
+    cuda::rms_norm(streams, norm_w, is_bf16(hc.hc_norm), normed, H_, D_, H_, 1.0f,
+                   (float)W_.cfg.rms_norm_eps, 1, false);
+    int rank = (int)hc.down.shape[0];
+    if ((int)hc.down.shape[1] != hc_dim) throw std::runtime_error("hc down shape");
+    float* dm = alloc_f32(rank);
+    cuda::matvec_raw(tensor_dev_u16(hc.down), is_bf16(hc.down), normed, dm, rank, hc_dim);
+    cuda::silu_div(dm, dm, rank, (float)H_);
+    float* g = alloc_f32(hc_dim);
+    cuda::matvec_raw(tensor_dev_u16(hc.up), is_bf16(hc.up), dm, g, hc_dim, rank);
+    cuda::hc_mixed(normed, g, mixed_dev, H_, D_);
+    if (combine) {
+        if (!hc.inject.valid) throw std::runtime_error("hc inject missing");
+        float* dinj = alloc_f32(H_);
+        cuda::matvec_raw(tensor_dev_u16(hc.inject), is_bf16(hc.inject), normed, dinj, H_, hc_dim);
+        cuda::hc_post(dinj, post_dev, H_);
+    }
+}
+
+void GpuModel::gdn_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, float* out) {
+    const ModelConfig& cfg = W_.cfg;
+    const int nk = cfg.linear_num_key_heads, nv = cfg.linear_num_value_heads;
+    const int kd = cfg.linear_key_head_dim, vd = cfg.linear_value_head_dim;
+    const int channels = 2 * nk * kd + nv * vd;
+    const int zn = nv * vd;
+    float* qkv = alloc_f32(channels);
+    gemv_exl3_dense(lw.gdn.in_qkv, "dense", x_half, qkv, 0);
+    float* z = alloc_f32(zn);
+    gemv_exl3_dense(lw.gdn.in_z, "dense", x_half, z, 0);
+    float* b = alloc_f32(nv);
+    cuda::matvec_raw(tensor_dev_u16(lw.gdn.in_b), is_bf16(lw.gdn.in_b), x_half, b, nv, D_);
+    float* a = alloc_f32(nv);
+    cuda::matvec_raw(tensor_dev_u16(lw.gdn.in_a), is_bf16(lw.gdn.in_a), x_half, a, nv, D_);
+    float* beta = alloc_f32(nv);
+    float* gv = alloc_f32(nv);
+    cuda::gdn_beta_g(b, a, tensor_dev_u16(lw.gdn.dt_bias), tensor_dev_u16(lw.gdn.a_log), beta, gv,
+                     nv);
+    float* conv_out = alloc_f32(channels);
+    cuda::gdn_conv_step(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out, channels,
+                        cfg.linear_conv_kernel_dim);
+    float* core = alloc_f32(zn);
+    cuda::gdn_recurrence(conv_out, gv, beta, ls.gdn, core, nk, nv, kd, vd);
+    float* norm_half = alloc_f32(zn);
+    cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, nv, vd,
+                                 (float)cfg.rms_norm_eps);
+    gemv_exl3_dense(lw.gdn.out_proj, "dense", norm_half, out, 0);
+}
+
+void GpuModel::qsa_layer_gpu(const LayerWeights& lw, const float* x_half, float* out) {
+    const ModelConfig& cfg = W_.cfg;
+    const int qh = cfg.num_attention_heads, kvh = cfg.num_key_value_heads, hd = cfg.head_dim;
+    const int qdim = qh * hd, kvdim = kvh * hd;
+    float* qg = alloc_f32(qh * 2 * hd);
+    gemv_exl3_dense(lw.qsa.q_proj, "dense", x_half, qg, 1);
+    float* kp = alloc_f32(kvdim);
+    gemv_exl3_dense(lw.qsa.k_proj, "dense", x_half, kp, 1);
+    float* vp = alloc_f32(kvdim);
+    gemv_exl3_dense(lw.qsa.v_proj, "dense", x_half, vp, 1);
+    float* qraw = alloc_f32(qdim);
+    float* gg = alloc_f32(qdim);
+    cuda::deinterleave_qg(qg, qraw, gg, qh, hd);
+    float* qrope = alloc_f32(qdim);
+    cuda::norm_rope_fused(qraw, qrope, qh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.q_norm), 1.0f,
+                          (float)cfg.rms_norm_eps, cache_len_, inv_freq_dev_);
+    float* krope = alloc_f32(kvdim);
+    cuda::norm_rope_fused(kp, krope, kvh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.k_norm), 1.0f,
+                          (float)cfg.rms_norm_eps, cache_len_, inv_freq_dev_);
+    // One-token position 0 dense attention: softmax over a single key gives probability 1.
+    if (cache_len_ != 0)
+        throw std::runtime_error("GpuModel QSA multi-token attention not implemented yet");
+    float* o_pre = alloc_f32(qdim);
+    cuda::qsa_attend_single_v(vp, o_pre, qh, kvh, hd);
+    cuda::sigmoid_gate_mul_half(o_pre, gg, qdim);
+    gemv_exl3_dense(lw.qsa.o_proj, "dense", o_pre, out, 0);
+}
+
+void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float* x_half, float* out) {
+    const ModelConfig& cfg = W_.cfg;
+    const int H = cfg.hidden_size, I = cfg.moe_intermediate_size;
+    const int E = cfg.num_experts, K = cfg.num_experts_per_tok;
+    float* logits = alloc_f32(E);
+    cuda::matvec_raw(tensor_dev_u16(lw.moe.gate), is_bf16(lw.moe.gate), x_half, logits, E, H);
+    int32_t* sel_dev = reinterpret_cast<int32_t*>(alloc_f32(K + 1));
+    float* rw_dev = alloc_f32(K);
+    cuda::moe_route(logits, E, K, sel_dev, rw_dev);
+    int32_t sel[64];
+    float rw[64];
+    cuda_ok(cudaMemcpy(sel, sel_dev, K * sizeof(int32_t), cudaMemcpyDeviceToHost), "copy route sel");
+    cuda_ok(cudaMemcpy(rw, rw_dev, K * sizeof(float), cudaMemcpyDeviceToHost), "copy route w");
+    float* routed = alloc_f32(H);
+    cuda_ok(cudaMemset(routed, 0, H * sizeof(float)), "memset routed");
+
+    const ExpertLayout& L = W_.pack.layout;
+    const int kt_gu = H / 16, nt_gu = I / 16;
+    const int kt_d = I / 16, nt_d = H / 16;
+    for (int k = 0; k < K; ++k) {
+        uint8_t* base = expert_slot_base(layer_idx, sel[k]);
+        auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+        float* gy = alloc_f32(I);
+        gemv_exl3_ptrs(u16(L.gate_trellis), u16(L.gate_suh), u16(L.gate_svh), kt_gu, nt_gu, 64, x_half,
+                       gy, 1);
+        float* uy = alloc_f32(I);
+        gemv_exl3_ptrs(u16(L.up_trellis), u16(L.up_suh), u16(L.up_svh), kt_gu, nt_gu, 64, x_half, uy, 1);
+        cuda::silu_mul_half(gy, uy, gy, I);
+        float* dy = alloc_f32(H);
+        gemv_exl3_ptrs(u16(L.down_trellis), u16(L.down_suh), u16(L.down_svh), kt_d, nt_d, 64, gy, dy,
+                       0);
+        cuda::weighted_add(routed, dy, rw[k], H);
+    }
+
+    float* sg = alloc_f32(1);
+    cuda::matvec_raw(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_half, sg, 1, H);
+    float* sgy = alloc_f32(I);
+    gemv_exl3_dense(lw.moe.shared.gate, "dense", x_half, sgy, 1);
+    float* suy = alloc_f32(I);
+    gemv_exl3_dense(lw.moe.shared.up, "dense", x_half, suy, 1);
+    cuda::silu_mul_half(sgy, suy, sgy, I);
+    float* sdown = alloc_f32(H);
+    gemv_exl3_dense(lw.moe.shared.down, "dense", sgy, sdown, 0);
+    cuda::moe_finalize(routed, sdown, sg, out, H);
+}
+
+GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
+    const ModelConfig& cfg = W_.cfg;
+    if (token < 0 || token >= cfg.vocab_size) throw std::runtime_error("token out of range");
+    if (cache_len_ != 0)
+        throw std::runtime_error("GpuModel::forward currently supports pos0 only (state caches pending)");
+    arena_used_ = 0;
+    GpuModelResult res;
+    if (opt.trace) {
+        res.trace.enabled = true;
+        res.trace.layers.resize(cfg.num_hidden_layers);
+    }
+
+    auto emb = W_.embed_row(token);
+    float* embed_dev = alloc_f32(D_);
+    cuda_ok(cudaMemcpy(embed_dev, emb.data(), emb.size() * sizeof(float), cudaMemcpyHostToDevice),
+             "copy embed");
+    if (opt.trace) res.trace.embed = emb;
+    float* streams = alloc_f32(H_ * D_);
+    cuda::expand_streams(embed_dev, streams, H_, D_);
+
+    auto cvt = [&](const float* dev, int n) {
+        std::vector<float> v((size_t)n);
+        cuda_ok(cudaMemcpy(v.data(), dev, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost), "trace copy");
+        return v;
+    };
+
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (W_.has_ple && cfg.ple_before_layer(i)) {
+            float* emb_ple = alloc_f32(cfg.ple_embed_dim);
+            ple_prepare_emb(token, emb_ple);
+            float* key = alloc_f32(H_ * D_);
+            cuda::matvec_raw(tensor_dev_u16(W_.ple.key_proj), is_bf16(W_.ple.key_proj), emb_ple, key,
+                             H_ * D_, cfg.ple_embed_dim);
+            cuda::round_half_f32(key, key, H_ * D_);
+            float* value = alloc_f32(D_);
+            cuda::matvec_raw(tensor_dev_u16(W_.ple.value_proj), is_bf16(W_.ple.value_proj), emb_ple,
+                             value, D_, cfg.ple_embed_dim);
+            cuda::round_half_f32(value, value, D_);
+            float* key_n = alloc_f32(H_ * D_);
+            cuda::rms_norm(key, tensor_dev_u16(W_.ple.norm_key), is_bf16(W_.ple.norm_key), key_n, H_, D_,
+                           H_, 1.0f, (float)cfg.rms_norm_eps, 0, false);
+            float* query_n = alloc_f32(H_ * D_);
+            cuda::rms_norm(streams, tensor_dev_u16(W_.ple.norm_query), is_bf16(W_.ple.norm_query), query_n,
+                           H_, D_, H_, 1.0f, (float)cfg.rms_norm_eps, 0, false);
+            float* gated = alloc_f32(H_ * D_);
+            cuda::ple_gate(key_n, query_n, value, gated, H_, D_, 1.0f / std::sqrt((float)D_));
+            float* normed = alloc_f32(H_ * D_);
+            cuda::rms_norm(gated, tensor_dev_u16(W_.ple.norm_conv), is_bf16(W_.ple.norm_conv), normed, H_,
+                           D_, H_, 1.0f, (float)cfg.rms_norm_eps, 0, true);
+            int win = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+            cuda::ple_conv_step(tensor_dev_u16(W_.ple.conv1d), ple_conv_state_, normed, gated, streams,
+                                H_ * D_, win, cfg.ngram_size);
+            if (opt.trace) res.trace.streams_ple = cvt(streams, H_ * D_);
+        }
+        const LayerWeights& lw = W_.layers[i];
+        GpuTraceLayer* lt = opt.trace ? &res.trace.layers[i] : nullptr;
+        float* post = alloc_f32(H_);
+        float* mixed = alloc_f32(D_);
+        hc_mix_gpu(lw.attn_hc, streams, true, post, mixed);
+        if (lt) {
+            lt->attn_in = cvt(mixed, D_);
+            lt->attn_post = cvt(post, H_);
+        }
+        float* attn_out = alloc_f32(D_);
+        if (!lw.is_full) gdn_layer_gpu(lw, state_dev_[i], mixed, attn_out);
+        else qsa_layer_gpu(lw, mixed, attn_out);
+        if (lt) lt->attn_out = cvt(attn_out, D_);
+        cuda::apply_streams(streams, post, attn_out, H_, D_);
+
+        float* post2 = alloc_f32(H_);
+        float* mixed2 = alloc_f32(D_);
+        hc_mix_gpu(lw.mlp_hc, streams, true, post2, mixed2);
+        if (lt) {
+            lt->mlp_in = cvt(mixed2, D_);
+            lt->mlp_post = cvt(post2, H_);
+        }
+        float* mlp_out = alloc_f32(D_);
+        moe_layer_gpu(lw, i, mixed2, mlp_out);
+        if (lt) lt->mlp_out = cvt(mlp_out, D_);
+        cuda::apply_streams(streams, post2, mlp_out, H_, D_);
+        if (lt) lt->streams = cvt(streams, H_ * D_);
+    }
+
+    float* mixer_post = alloc_f32(H_);
+    float* final_mixed = alloc_f32(D_);
+    hc_mix_gpu(W_.mixer, streams, false, mixer_post, final_mixed);
+    if (opt.trace) res.trace.final_mixed = cvt(final_mixed, D_);
+
+    if (opt.compute_logits) {
+        float* logits = alloc_f32(cfg.vocab_size);
+        gemv_exl3_dense(W_.lm_head, "lm_head", final_mixed, logits, 1);
+        res.logits.resize((size_t)cfg.vocab_size);
+        cuda_ok(cudaMemcpy(res.logits.data(), logits, res.logits.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost),
+                 "copy logits");
+    }
+    cache_len_ = 1;
+    return res;
+}
+
+}  // namespace xxq

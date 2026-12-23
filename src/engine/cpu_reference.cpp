@@ -1,5 +1,7 @@
 #include "cpu_reference.hpp"
 
+#include "../model/ngram.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -914,29 +916,8 @@ void hadamard_plain(float* v, int n) {
 void ngram_uids(const int64_t history[3], int ngram_size, int heads_per_ngram,
                 const int64_t* mult, const int64_t* offsets, const int64_t* sizes,
                 int64_t eos, std::vector<int64_t>& uids) {
-    int num_heads = (ngram_size - 1) * heads_per_ngram;
-    uids.assign((size_t)num_heads, 0);
-    int64_t shifted[3] = {history[2], eos, eos};
-    int prev_eos = -1;
-    if (history[1] == eos) prev_eos = 1;
-    else if (history[0] == eos) prev_eos = 0;
-    int seg_start = prev_eos + 1;
-    for (int s = 1; s < ngram_size; ++s) {
-        bool valid = (2 - seg_start >= s) && (2 - s >= 0);
-        shifted[s] = valid ? history[2 - s] : eos;
-    }
-    for (int ngram = 2; ngram <= ngram_size; ++ngram) {
-        uint64_t mixed = (uint64_t)shifted[0] * (uint64_t)mult[0];
-        for (int p = 1; p < ngram; ++p)
-            mixed ^= (uint64_t)shifted[p] * (uint64_t)mult[p];
-        int lo = (ngram - 2) * heads_per_ngram;
-        int hi = lo + heads_per_ngram;
-        for (int h = lo; h < hi; ++h) {
-            int64_t m = (int64_t)mixed % sizes[h];
-            if (m < 0) m += sizes[h];
-            uids[(size_t)h] = m + offsets[h];
-        }
-    }
+    xxq::ngram::compute_uids(history, ngram_size, heads_per_ngram, mult, offsets, sizes, eos,
+                             uids);
 }
 
 void qsa_select_tokens_bits(const std::vector<uint16_t>& q_idx_bits,
@@ -1020,22 +1001,7 @@ void gated_residual_mix_ref(const ModelWeights& W, const HCWeights& hc,
 
 void decode_ple_row(const uint16_t* words, const uint16_t* head_bias, int row_dim, int K,
                     std::vector<uint16_t>& out_bits) {
-    out_bits.resize((size_t)row_dim);
-    const float scale = fh(words[0]);
-    const uint16_t* cb = exl3::mul1_table_bits();
-    for (int i = 0; i < row_dim; ++i) {
-        uint32_t state = 0;
-        for (int m = 0; m < 16; ++m) {
-            int pos = i - m / K;
-            if (pos < 0) pos += row_dim;
-            int sb = pos * K + m % K;
-            uint32_t bit = (words[1 + (sb >> 4)] >> (sb & 15)) & 1;
-            state |= bit << m;
-        }
-        float v = f16_to_f32(cb[state]) * scale;
-        float b = fh(head_bias[i]);
-        out_bits[(size_t)i] = hbits(v + b);
-    }
+    xxq::ngram::decode_row(words, head_bias, row_dim, K, out_bits);
 }
 
 }  // namespace cpuref
@@ -1164,6 +1130,7 @@ CpuRefResult CpuReference::forward(CpuRefSession& st, int64_t token, const CpuRe
             res.logits = linear_exl3(W_, W_.lm_head, final_mixed, true, threads_);
         } else {
             res.logits = exl3_gemv_rows(W_, W_.lm_head, final_mixed, &opt.logits_subset, true, threads_);
+            res.logits_rows = opt.logits_subset;
         }
     }
     st.cache_len++;
@@ -1201,12 +1168,16 @@ void save_cpu_ref_trace(const std::string& path, int64_t token, const ModelConfi
     const int32_t H = cfg.hc_count;
     const int32_t n_logits = (int32_t)res.logits.size();
     const int32_t has_final = res.trace.enabled && !res.trace.final_mixed.empty() ? 1 : 0;
+    const int32_t has_rows = res.logits_rows.empty() ? 0 : 1;
     w_i64(token);
     w_i32(n_layers);
     w_i32(D);
     w_i32(H);
     w_i32(n_logits);
     w_i32(has_final);
+    w_i32(has_rows);
+    if (has_rows)
+        for (int32_t i = 0; i < n_logits; ++i) w_i64(res.logits_rows[(size_t)i]);
     if (res.trace.enabled) {
         w_fv(res.trace.embed);
         w_fv(res.trace.streams_ple);

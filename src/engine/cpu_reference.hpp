@@ -48,7 +48,8 @@ struct CpuRefOptions {
 };
 
 struct CpuRefResult {
-    std::vector<float> logits;  // full or subset order, half-rounded values as floats
+    std::vector<float> logits;       // full or subset order, half-rounded values as floats
+    std::vector<int64_t> logits_rows;  // empty => full vocab in natural order; else subset rows
     CpuRefTrace trace;
 };
 
@@ -129,7 +130,13 @@ void gated_residual_mix_ref(const ModelWeights& W, const HCWeights& hc,
 
 }  // namespace cpuref
 
-// Write a simple binary trace for GPU parity tests (magic XXQREF1, i32 header dims, f32 arrays).
+// Write a simple binary trace for GPU parity tests (magic XXQREF01):
+//   i64 token, i32 n_layers, D, H, n_logits, has_final, has_rows;
+//   if has_rows: n_logits * i64 logit row ids;
+//   if trace: f32 embed[D], streams_ple[H*D], per layer f32
+//     attn_in[D], attn_post[H], attn_out[D], mlp_in[D], mlp_post[H], mlp_out[D], streams[H*D],
+//     then final_mixed[D] if has_final;
+//   then logits[n_logits] f32.
 void save_cpu_ref_trace(const std::string& path, int64_t token, const ModelConfig& cfg,
                         const CpuRefResult& res);
 

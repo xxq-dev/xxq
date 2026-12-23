@@ -1,0 +1,74 @@
+// Original CUDA ops for the xxq engine (non-GEMM elementwise/reduction kernels).
+// All activations are fp32 buffers whose values are rounded to the model's half/bf16 boundary
+// where the checkpoint path does so; weights stay raw in their packed dtype in device memory.
+#pragma once
+#include <cstdint>
+#include <cuda_runtime.h>
+
+namespace xxq::cuda {
+
+void check_cuda(cudaError_t e, const char* what);
+
+void copy_f32(float* dst, const float* src, int n, cudaStream_t s = 0);
+void round_half_f32(float* dst, const float* src, int n, cudaStream_t s = 0);  // dst may alias src
+
+// Raw F16/BF16 row-major weight matrix [n_out, n_in] times fp32 vector x.
+void matvec_raw(const uint16_t* w, bool bf16, const float* x, float* y, int n_out, int n_in,
+                cudaStream_t s = 0);
+
+// RMSNorm rows (weight rows cycled by row % groups), raw F16/BF16 weight.
+// order 0: (x * (w + bias)) * rsqrt(mean+eps); order 1: (x * rsqrt) * (w + bias).
+void rms_norm(const float* x, const uint16_t* w, bool w_bf16, float* y, int rows, int dim, int groups,
+              float bias, float eps, int order, bool round_half, cudaStream_t s = 0);
+
+// Sigmoid-gated RMSNorm over rows: y = half(((x * w) * rmf) * sigmoid(gate)).
+void gated_rms_norm_sigmoid(const float* x, const uint16_t* w_bf16, const float* gate, float* y,
+                            int rows, int dim, float eps, cudaStream_t s = 0);
+
+// Partial NEOX rope on half-rounded fp32 values (rounds outputs to half values).
+void rope_apply(const float* in, float* out, int n_heads, int head_dim, int rotary_dim, int64_t pos,
+                const float* inv_freq, cudaStream_t s = 0);
+
+// Fused RMSNorm(+bias) + partial NEOX rope (rope.cu ordering x*rmf*(w+bias)).
+void norm_rope_fused(const float* raw, float* out, int n_heads, int head_dim, int rotary_dim,
+                     const uint16_t* norm_w_bf16, float bias, float eps, int64_t pos,
+                     const float* inv_freq, cudaStream_t s = 0);
+
+void deinterleave_qg(const float* qg, float* q, float* g, int heads, int head_dim, cudaStream_t s = 0);
+
+// PLE fast-path ops.
+void ple_gate(const float* key_n, const float* query_n, const float* value, float* gated, int H,
+              int D, float gate_scale, cudaStream_t s = 0);
+void ple_conv_step(const uint16_t* conv_w_f16, uint16_t* state_bits, const float* normed,
+                   const float* gated, float* streams, int channels, int win, int dilation,
+                   cudaStream_t s = 0);
+
+// GDN decode ops.
+void gdn_conv_step(const float* qkv, const uint16_t* conv_w_bf16, uint16_t* state_bits,
+                   float* conv_out, int channels, int K, cudaStream_t s = 0);
+void gdn_beta_g(const float* b, const float* a, const uint16_t* dt_bias_bf16,
+                const uint16_t* a_log_bf16, float* beta, float* g, int nv, cudaStream_t s = 0);
+void gdn_recurrence(const float* conv_out, const float* g, const float* beta, uint16_t* state_fp16,
+                    float* core_out, int nk, int nv, int kd, int vd, cudaStream_t s = 0);
+void silu_mul_half(const float* gate, const float* up, float* act, int n, cudaStream_t s = 0);
+
+// GatedResidual helpers.
+void hc_mixed(const float* normed, const float* g, float* mixed, int H, int D, cudaStream_t s = 0);
+void hc_post(const float* dinj, float* post, int H, cudaStream_t s = 0);
+void silu_div(const float* in, float* out, int n, float div, cudaStream_t s = 0);
+void apply_streams(float* streams, const float* post, const float* y, int H, int D,
+                   cudaStream_t s = 0);
+void expand_streams(const float* emb, float* streams, int H, int D, cudaStream_t s = 0);
+
+// MoE helpers.
+void moe_route(const float* logits, int E, int K, int32_t* sel, float* weights, cudaStream_t s = 0);
+void weighted_add(float* acc, const float* src, float weight, int n, cudaStream_t s = 0);
+void moe_finalize(const float* routed, const float* shared, const float* shared_logit, float* out,
+                  int H, cudaStream_t s = 0);
+
+// QSA one-token helpers.
+void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads, int head_dim,
+                         cudaStream_t s = 0);
+void sigmoid_gate_mul_half(float* o, const float* g, int n, cudaStream_t s = 0);
+
+}  // namespace xxq::cuda

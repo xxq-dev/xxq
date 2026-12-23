@@ -39,3 +39,8 @@
   - GatedResidual `_mix_ref`: fp32 normed = x * rsqrt(mean(x^2)+eps) * (raw F16 + 1), fp32 down/inject/up (F16 tables -> fp32), silu, sigmoid, mixed = half(mean_H(w*normed)), post fp32 2*sigmoid(inject/H).
 - Unavoidable near-ties: fp32 vector reduction order (AVX2 tree in CPU ref vs fixed-order/tensor-core in CUDA), libm vs device fast exp/sigmoid, half transcendentals in SwiGLU/gate kernels, flash-attention softmax/tile order, and QSA top-k block boundary ties. Oracle comparisons should use relative tolerances and report exact-mismatch counts near routing/top-k boundaries; no additional quantization is introduced.
 - Sparse threshold: dense exact through visible tokens <= 4*block_topk+3 = 2051; sparse from visible >= 2052 (top 512 complete 4-token blocks + incomplete tail tokens).
+
+## GPU kernel parity (E2)
+- Original CUDA ops mirror CPU reference rounding boundaries; GPU GEMV uses the validated rotated-domain K=4/5/6 kernel; raw F16/BF16 matvecs use fp32 accumulation.
+- Token-5 pos0 trace parity: embed exact; streams_ple rel 3.2e-4; 40-layer worst rel 3.0e-3; logits max_abs 6.8e-3 (rel 1.3e-3). Residual is reduction order/exp/sigmoid-ulp drift, not semantic mismatch.
+- Static VRAM at 512 expert slots: dense 1.558 GiB + lm_head 0.356 GiB + expert cache 0.776 GiB + arena/states 0.08 GiB = 2815.5 MiB reported (leaves ~2.8 GiB of 5.7 GiB free for MTP/vision/workspace on this laptop).

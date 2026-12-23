@@ -14,7 +14,7 @@ B := build
 
 all: tools
 
-tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info $(B)/xxq-exl3-decode $(B)/xxq-test-exl3-gemv $(B)/xxq-cpu-ref $(B)/xxq-test-cpu-ref
+tools: $(B)/bench_gpu $(B)/bench_cpu $(B)/bench_io $(B)/xxq-pack $(B)/xxq-info $(B)/xxq-exl3-decode $(B)/xxq-test-exl3-gemv $(B)/xxq-cpu-ref $(B)/xxq-test-cpu-ref $(B)/xxq-test-gpu-parity
 
 $(B):
 	mkdir -p $(B)
@@ -22,17 +22,29 @@ $(B):
 $(B)/exl3.o: src/quant/exl3.cpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 
-$(B)/cpu_reference.o: src/engine/cpu_reference.cpp src/engine/cpu_reference.hpp src/model/weights.hpp src/model/config.hpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
+$(B)/ngram.o: src/model/ngram.cpp src/model/ngram.hpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 
-$(B)/xxq-cpu-ref: tools/xxq_cpu_ref.cpp $(B)/cpu_reference.o $(B)/exl3.o | $(B)
-	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/cpu_reference.o $(B)/exl3.o -o $@ -pthread
+$(B)/cpu_reference.o: src/engine/cpu_reference.cpp src/engine/cpu_reference.hpp src/model/weights.hpp src/model/config.hpp src/model/ngram.hpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 
-$(B)/xxq-test-cpu-ref: tools/xxq_test_cpu_ref.cpp $(B)/cpu_reference.o $(B)/exl3.o | $(B)
-	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/cpu_reference.o $(B)/exl3.o -o $@ -pthread
+$(B)/xxq-cpu-ref: tools/xxq_cpu_ref.cpp $(B)/cpu_reference.o $(B)/ngram.o $(B)/exl3.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/cpu_reference.o $(B)/ngram.o $(B)/exl3.o -o $@ -pthread
+
+$(B)/xxq-test-cpu-ref: tools/xxq_test_cpu_ref.cpp $(B)/cpu_reference.o $(B)/ngram.o $(B)/exl3.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/cpu_reference.o $(B)/ngram.o $(B)/exl3.o -o $@ -pthread
 
 $(B)/exl3_gemv.o: src/cuda/exl3_gemv.cu src/cuda/exl3_gemv.hpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) -Xcompiler -fPIC -c $< -o $@
+
+$(B)/ops.o: src/cuda/ops.cu src/cuda/ops.hpp | $(B)
+	$(NVCC) $(CUDAFLAGS) $(INC) -Xcompiler -fPIC -c $< -o $@
+
+$(B)/gpu_model.o: src/engine/gpu_model.cpp src/engine/gpu_model.hpp src/model/weights.hpp src/model/ngram.hpp src/cuda/ops.hpp src/cuda/exl3_gemv.hpp | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
+
+$(B)/xxq-test-gpu-parity: tools/xxq_test_gpu_parity.cpp $(B)/gpu_model.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
 
 $(B)/xxq-test-exl3-gemv: tools/xxq_test_exl3_gemv.cu $(B)/exl3_gemv.o $(B)/exl3.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o -o $@ $(CUDALDG) -lcudart -lcublas
