@@ -28,3 +28,14 @@
 - At 1M total ~7.9 GFLOP/token avg → **~1,660 tok/s** practical ideal if perfect MFU; 1M prefill compute floor ~10.1 min (plus I/O). Realistic plan estimate 12–20 min cold TTFT.
 - Generic ceiling.py output for reference: 4K 2502 tok/s, 32K 1727, 128K 838; its 200K–1M numbers ignore QSA sparsity and KV-dependent terms, so use the QSA-aware numbers above for long context.
 - Startup floor: 29.1 GiB weights from NVMe at ~3 GB/s = ~10.4 s cold; less with page cache/NVMe1; pack loading TODO.
+
+## CPU reference semantics / unavoidable rounding boundaries (E1)
+- Oracle is `src/engine/cpu_reference.cpp` (original, single-token incremental). Weight multiplication is evaluated in the EXL3 rotated domain exactly like the planned CUDA GEMV (`xh` half after `H_k(x*suh)/sqrt(128)`, inner fp16 mul1 dot in fp32, output `H_n/sqrt(128)*svh`), so no reconstructed full-weight matrix is stored.
+- Rounding boundaries modelled from the device paths:
+  - activations between modules are half values; GDN conv state/updates/outputs are bf16 (input x is fp32 qkv straight into conv; state stores bf16), beta bf16 RN, recurrent output bf16 RZ, recurrent state pool fp16 RN load once/store once per token pass; GDN norm output half.
+  - PLE n-gram row decode: fp16 mul1 codebook * fp16 scale, head bias fp16 add, half RN; PLE key/value projections half; grouped RMS weights BF16+1 in fp32; normed conv half; conv state/output accumulation fp32 with fp32 silu added to fp32 streams.
+  - QSA q/k fused RMSNorm+rope and q_layernorm/k_layernorm/pool mean/norm/rope each round to half at their documented points; attention output half; interleaved gate `half(o * sigmoid(g))`; o_proj fp32.
+  - MoE router logits fp32 from F16 weights × half x; selection ties lowest index; softmax uses global max then selected exp sum+1e-20 and half RN weights; expert/shared SwiGLU half (silu in half steps); down fp32; weighted sum selection order fp32.
+  - GatedResidual `_mix_ref`: fp32 normed = x * rsqrt(mean(x^2)+eps) * (raw F16 + 1), fp32 down/inject/up (F16 tables -> fp32), silu, sigmoid, mixed = half(mean_H(w*normed)), post fp32 2*sigmoid(inject/H).
+- Unavoidable near-ties: fp32 vector reduction order (AVX2 tree in CPU ref vs fixed-order/tensor-core in CUDA), libm vs device fast exp/sigmoid, half transcendentals in SwiGLU/gate kernels, flash-attention softmax/tile order, and QSA top-k block boundary ties. Oracle comparisons should use relative tolerances and report exact-mismatch counts near routing/top-k boundaries; no additional quantization is introduced.
+- Sparse threshold: dense exact through visible tokens <= 4*block_topk+3 = 2051; sparse from visible >= 2052 (top 512 complete 4-token blocks + incomplete tail tokens).

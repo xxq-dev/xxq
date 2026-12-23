@@ -122,9 +122,9 @@ struct PleAux {
 };
 
 struct PleWeights {
-    Exl3Ref key_proj;   // [ple_dim, H*hc]
-    Exl3Ref value_proj; // [ple_dim, H]
-    TensorRef conv1d;   // [H*hc, 1, 4] F16
+    TensorRef key_proj;    // [H*hc, ple_dim] F16 (checkpoint storage, out/in)
+    TensorRef value_proj;  // [H, ple_dim] F16
+    TensorRef conv1d;      // [H*hc, 1, 4] F16
     TensorRef norm_key, norm_query, norm_conv; // [H*hc] / [H] BF16
     PleAux aux;
 };
@@ -167,8 +167,8 @@ public:
         if (cfg.has_ple) {
             has_ple = true;
             std::string p = "model.language_model.layers.1.ple";
-            ple.key_proj = load_exl3("dense", p + ".key_proj");
-            ple.value_proj = load_exl3("dense", p + ".value_proj");
+            ple.key_proj = resolve("dense", p + ".key_proj.weight");
+            ple.value_proj = resolve("dense", p + ".value_proj.weight");
             ple.conv1d = resolve("dense", p + ".conv1d.weight");
             ple.norm_key = resolve("dense", p + ".norm_key.weight");
             ple.norm_query = resolve("dense", p + ".norm_query.weight");
