@@ -548,6 +548,65 @@ void qsa_block_scores_kernel(const float* __restrict__ q_idx, const uint16_t* __
     }
 }
 
+
+__global__ __launch_bounds__(256)
+void qsa_block_scores_batch_kernel(const float* __restrict__ q_idx_base, int q_stride,
+                                   const uint16_t* __restrict__ pooled, float* __restrict__ scores,
+                                   int64_t pos_base, int score_stride, int ih, int id, int cr,
+                                   float scale) {
+    constexpr int KPB = 32;
+    const int row = (int)blockIdx.y;
+    const int nb = (int)((pos_base + row + 1) / cr);
+    const int base = (int)blockIdx.x * KPB;
+    if (base >= nb) return;
+    const float* q_idx = q_idx_base + (size_t)row * q_stride;
+    float* score_row = scores + (size_t)row * score_stride;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    __shared__ float sh_q[4 * 128];
+    __shared__ uint16_t sh_pt[KPB * 128];
+    const int qn = ih * id;
+    for (int i = tid; i < qn; i += 256) sh_q[i] = q_idx[i];
+    const int nk = (nb - base < KPB) ? (nb - base) : KPB;
+    const int nvec = (nk * id) / 8;
+    const uint4* src = reinterpret_cast<const uint4*>(pooled + (size_t)base * id);
+    uint4* dst = reinterpret_cast<uint4*>(sh_pt);
+    for (int i = tid; i < nvec; i += 256) dst[i] = src[i];
+    __syncthreads();
+    const int d0 = lane * 4;
+    for (int k = warp; k < nk; k += 8) {
+        const uint2 pv = *reinterpret_cast<const uint2*>(sh_pt + k * 128 + d0);
+        const __half2 h0 = *reinterpret_cast<const __half2*>(&pv.x);
+        const __half2 h1 = *reinterpret_cast<const __half2*>(&pv.y);
+        const float p0 = __low2float(h0), p1 = __high2float(h0);
+        const float p2 = __low2float(h1), p3 = __high2float(h1);
+        float loc[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) loc[h] = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (h < ih) {
+                const float* qr = sh_q + h * 128 + d0;
+                loc[h] = fmaf(qr[0], p0, fmaf(qr[1], p1, fmaf(qr[2], p2, qr[3] * p3)));
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float v = loc[h];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            loc[h] = v;
+        }
+        if (lane == 0) {
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+                if (h < ih) s += fmaxf(loc[h], 0.0f);
+            score_row[base + k] = s * scale;
+        }
+    }
+}
+
 __global__ void qsa_block_scores_generic_kernel(const float* __restrict__ q_idx,
                                                const uint16_t* __restrict__ pooled, int nb, int ih,
                                                int id, float scale, float* __restrict__ scores) {
@@ -697,6 +756,143 @@ void qsa_topk_blocks_kernel(const float* __restrict__ scores, int nb, int K,
         }
     }
     if (tid < K) sel_out[tid] = sh_sel[tid];
+}
+
+
+__global__ __launch_bounds__(512)
+void qsa_topk_blocks_batch_kernel(const float* __restrict__ scores_base, int score_stride,
+                                  int64_t pos_base, int K, int cr,
+                                  int32_t* __restrict__ sel_base) {
+    constexpr int NT = 512;
+    constexpr int NW = NT / 32;
+    __shared__ uint32_t whist[NW * 256];
+    __shared__ uint32_t whtot[256];
+    __shared__ uint32_t sh_warp_off[NW + 1];
+    __shared__ uint32_t sh_prefix, sh_digit, sh_rank, sh_cnt;
+    __shared__ int32_t sh_sel[512];
+    const int row = (int)blockIdx.x;
+    const int nb = (int)((pos_base + row + 1) / cr);
+    const float* scores = scores_base + (size_t)row * score_stride;
+    int32_t* sel_out = sel_base + (size_t)row * K;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    auto ukey = [&](int i) -> uint32_t {
+        const float v = scores[i];
+        if (v <= 0.0f) return 0u;
+        return __float_as_uint(v);
+    };
+    uint32_t prefix = 0;
+    int rank = K;
+    for (int pass = 3; pass >= 0; --pass) {
+        const int shift = pass * 8;
+        for (int i = tid; i < NW * 256; i += NT) whist[i] = 0;
+        for (int i = tid; i < 256; i += NT) whtot[i] = 0;
+        __syncthreads();
+        const uint32_t hi_mask = (shift == 24) ? 0u : ~((1u << (shift + 8)) - 1u);
+        uint32_t* myhist = whist + warp * 256;
+        for (int i = tid; i < nb; i += NT) {
+            const uint32_t u = ukey(i);
+            if ((u & hi_mask) == prefix) {
+                const uint32_t dg = (u >> shift) & 255u;
+                atomicAdd(&myhist[dg], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid < 256) {
+            uint32_t s = 0;
+            for (int w = 0; w < NW; ++w) s += whist[w * 256 + tid];
+            whtot[tid] = s;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = rank;
+            int chosen = 0;
+            for (int dg = 255; dg >= 0; --dg) {
+                const int c = (int)whtot[dg];
+                if (rem > c) rem -= c;
+                else { chosen = dg; break; }
+            }
+            sh_digit = (uint32_t)chosen;
+            sh_rank = (uint32_t)rem;
+        }
+        __syncthreads();
+        prefix |= sh_digit << shift;
+        rank = (int)sh_rank;
+    }
+    const uint32_t T = prefix;
+    if (tid == 0) sh_cnt = 0;
+    __syncthreads();
+    for (int i = tid; i < nb; i += NT) {
+        if (ukey(i) > T) {
+            const uint32_t pos = atomicAdd(&sh_cnt, 1u);
+            sh_sel[pos] = i;
+        }
+    }
+    __syncthreads();
+    int filled = (int)sh_cnt;
+    int remaining = K - filled;
+    for (int base = 0; base < nb && remaining > 0; base += NT) {
+        const int idx = base + tid;
+        const bool take = (idx < nb) && (ukey(idx) == T);
+        const unsigned ballot = __ballot_sync(0xffffffffu, take);
+        const int rank_w = __popc(ballot & ((lane == 0) ? 0u : ((1u << lane) - 1u)));
+        if (lane == 0) sh_warp_off[warp] = __popc(ballot);
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = 0;
+            for (int w = 0; w < NW; ++w) {
+                const uint32_t c = sh_warp_off[w];
+                sh_warp_off[w] = acc;
+                acc += c;
+            }
+            sh_warp_off[NW] = acc;
+        }
+        __syncthreads();
+        if (take) {
+            const int pos = (int)(sh_warp_off[warp] + (uint32_t)rank_w);
+            if (pos < remaining) sh_sel[filled + pos] = idx;
+        }
+        const int total = (int)sh_warp_off[NW];
+        const int add = (total < remaining) ? total : remaining;
+        filled += add;
+        remaining -= add;
+        __syncthreads();
+    }
+    for (int i = K + tid; i < 512; i += NT) sh_sel[i] = 0x7fffffff;
+    __syncthreads();
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if ((tid & j) == 0) {
+                const int i = tid, ixj = tid | j;
+                const bool asc = ((tid & k) == 0);
+                const int32_t a = sh_sel[i], b = sh_sel[ixj];
+                if ((a > b) == asc) { sh_sel[i] = b; sh_sel[ixj] = a; }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < K) sel_out[tid] = sh_sel[tid];
+}
+
+__global__ void qsa_expand_indices_batch_kernel(const int32_t* __restrict__ sel_base, int K,
+                                                int32_t* __restrict__ idx_base, int64_t pos_base,
+                                                int cr, int nmax) {
+    const int row = (int)blockIdx.x;
+    const int visible = (int)(pos_base + row + 1);
+    const int nb = visible / cr;
+    const int tail = visible - nb * cr;
+    const int kt = K * cr;
+    const int nsel = kt + tail;
+    const int32_t* sel = sel_base + (size_t)row * K;
+    int32_t* out = idx_base + (size_t)row * nmax;
+    for (int i = threadIdx.x; i < nsel; i += blockDim.x) {
+        if (i < kt) {
+            const int b = sel[i / cr];
+            out[i] = b * cr + (i % cr);
+        } else {
+            out[i] = nb * cr + (i - kt);
+        }
+    }
 }
 
 __global__ void qsa_expand_indices_kernel(const int32_t* __restrict__ sel_blocks, int k, int nb,
@@ -942,11 +1138,40 @@ void qsa_block_scores(const float* q_idx, const uint16_t* pooled, int nb, int ih
     }
     check_cuda(cudaGetLastError(), "qsa_block_scores");
 }
+void qsa_block_scores_batch(const float* q_idx_base, int q_stride, const uint16_t* pooled,
+                            float* scores, int64_t pos_base, int rows, int score_stride, int ih,
+                            int id, float scale, int cr, cudaStream_t s) {
+    if (rows <= 0) return;
+    if (ih != 4 || id != 128) throw std::runtime_error("qsa_block_scores_batch expects ih=4 id=128");
+    const int max_nb = (int)((pos_base + rows) / cr);
+    if (max_nb <= 0) return;
+    dim3 grid((max_nb + 31) / 32, (unsigned)rows, 1);
+    qsa_block_scores_batch_kernel<<<grid, 256, 0, s>>>(q_idx_base, q_stride, pooled, scores,
+                                                       pos_base, score_stride, ih, id, cr, scale);
+    check_cuda(cudaGetLastError(), "qsa_block_scores_batch");
+}
+
 void qsa_topk_blocks(const float* scores, int nb, int K, int32_t* sel_out, cudaStream_t s) {
     if (K < 1 || K > 512) throw std::runtime_error("qsa_topk_blocks: K out of range 1..512");
     qsa_topk_blocks_kernel<<<1, 512, 0, s>>>(scores, nb, K, sel_out);
     check_cuda(cudaGetLastError(), "qsa_topk_blocks");
 }
+void qsa_topk_blocks_batch(const float* scores, int32_t* sel_out, int64_t pos_base, int rows,
+                           int score_stride, int K, int cr, cudaStream_t s) {
+    if (rows <= 0) return;
+    if (K < 1 || K > 512) throw std::runtime_error("qsa_topk_blocks_batch: K out of range");
+    qsa_topk_blocks_batch_kernel<<<rows, 512, 0, s>>>(scores, score_stride, pos_base, K, cr, sel_out);
+    check_cuda(cudaGetLastError(), "qsa_topk_blocks_batch");
+}
+
+void qsa_expand_indices_batch(const int32_t* sel_blocks, int32_t* indices_out, int64_t pos_base,
+                              int rows, int cr, int K, int nmax, cudaStream_t s) {
+    if (rows <= 0) return;
+    qsa_expand_indices_batch_kernel<<<rows, 256, 0, s>>>(sel_blocks, K, indices_out, pos_base, cr,
+                                                        nmax);
+    check_cuda(cudaGetLastError(), "qsa_expand_indices_batch");
+}
+
 void qsa_expand_indices(const int32_t* sel_blocks, int k, int nb, int visible, int cr,
                         int32_t* indices_out, int nsel, cudaStream_t s) {
     qsa_expand_indices_kernel<<<grid1(nsel, 256), 256, 0, s>>>(sel_blocks, k, nb, visible, cr,

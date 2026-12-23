@@ -723,19 +723,14 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
     }
 
     float* o_pre = alloc_f32(qdim);
-    if (sparse) {
-        // Fused batched-style two-pass attention for the 2,048 selected tokens: far fewer launches
-        // and one K/V read per kv-head instead of 32,768 tiny blocks.
+    if (n_tokens > 2060) throw std::runtime_error("qsa decode attention token budget exceeded");
+    {
+        // Fused two-pass attention for both dense (<=2051 visible) and sparse (<=2051 selected)
+        // queries: one K/V read per kv-head instead of tens of thousands of tiny blocks. Dense
+        // queries pass indices=nullptr so token index is directly ti.
         float* tmp_probs = alloc_f32((size_t)qh * 2060);
         cuda::qsa_batch_attention_decode(qrope, k_src, v_src, attn_indices, n_tokens, o_pre,
                                          tmp_probs, kvdim, ntok_dev_, 0);
-    } else {
-        float* asc = alloc_f32(qh * n_tokens);
-        float* aprobs = alloc_f32(qh * n_tokens);
-        cuda::attn_scores(qrope, k_src, attn_indices, n_tokens, kvdim, qh, kvh, hd,
-                          1.0f / std::sqrt((float)hd), asc);
-        cuda::attn_softmax(asc, aprobs, n_tokens, qh);
-        cuda::attn_pv(aprobs, v_src, attn_indices, n_tokens, kvdim, qh, kvh, hd, o_pre);
     }
     cuda::sigmoid_gate_mul_half(o_pre, gg, qdim);
     gemv_exl3_dense(lw.qsa.o_proj, "dense", o_pre, out, 0);
@@ -1086,6 +1081,9 @@ void GpuModel::free_prefill_kv() {
 void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                                  const float* mixed_batch, int m, int64_t pos0, float* out_batch,
                                  bool load_prior_kv) {
+    static const bool qprof = std::getenv("XXQ_PREFILL_QSA_DETAIL") != nullptr;
+    auto qnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double qt0 = qnow(), qt_proj = 0, qt_loop = 0, qt_attn_batch = 0, qt_out = 0, qt_disk_sync = 0, qt_disk_append = 0;
     const ModelConfig& cfg = W_.cfg;
     const int qh = cfg.num_attention_heads, kvh = cfg.num_key_value_heads, hd = cfg.head_dim;
     const int qdim = qh * hd, kvdim = kvh * hd;
@@ -1095,6 +1093,7 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     const int layer_idx = (int)(&ls - state_dev_.data());
     const int slot = qsa_slot_.at(layer_idx);
     const bool long_ctx = (pos0 + m > gpu_kv_cap_);
+    if (qprof) cudaStreamSynchronize(0);
     if (long_ctx) {
         ensure_prefill_kv(pos0 + m);
         if (load_prior_kv && pos0 > 0) {
@@ -1115,10 +1114,12 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
             cuda_ok(cudaStreamSynchronize(0), "prefill ctx sync");
         }
     }
-    // Batched two-pass sparse attention is used for long-context chunks (all sparse); short chunks
-    // and the synthetic non-sparse forced-cap test keep the per-token kernel path.
+    // Batched two-pass attention is used for all prefill chunks. Each query attends to at most
+    // 2051 tokens (dense visible <=2051 or sparse top-512 blocks*4 + tail<=3), fitting nmax=2060.
     const int nmax = 2060;
-    const bool batch_attn = long_ctx && (pos0 + 1 > cfg.indexer_sparse_threshold) && m >= 8;
+    const bool batch_attn = (m >= 1);
+    const bool chunk_may_sparse = (pos0 + (int64_t)m > (int64_t)cfg.indexer_sparse_threshold);
+    if (qprof) cudaStreamSynchronize(0);
 
     float* qk_all = alloc_f32(m * (ih + 1) * id);
     gemv_exl3_dense_rows(lw.qsa.index_qk, "dense", mixed_batch, m, qk_all, true);
@@ -1128,6 +1129,8 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     gemv_exl3_dense_rows(lw.qsa.k_proj, "dense", mixed_batch, m, kp_all, true);
     float* vp_all = alloc_f32(m * kvdim);
     gemv_exl3_dense_rows(lw.qsa.v_proj, "dense", mixed_batch, m, vp_all, true);
+    if (qprof) { cudaStreamSynchronize(0); qt_proj = qnow() - qt0; }
+    double ql0 = qnow();
     float* o_pre_all = alloc_f32(m * qdim);
     int32_t* idx_all = nullptr;
     float* qrope_all = nullptr;
@@ -1135,8 +1138,12 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     float* attn_probs = nullptr;
     int32_t* ntok_dev = nullptr;
     std::vector<int32_t> ntok_host;
+    float* qidx_all = nullptr;
     if (batch_attn) {
-        idx_all = reinterpret_cast<int32_t*>(alloc_f32((size_t)m * nmax));
+        if (chunk_may_sparse) {
+            idx_all = reinterpret_cast<int32_t*>(alloc_f32((size_t)m * nmax));
+            qidx_all = alloc_f32((size_t)m * ih * id);
+        }
         qrope_all = alloc_f32((size_t)m * qdim);
         gg_all = alloc_f32((size_t)m * qdim);
         attn_probs = alloc_f32((size_t)m * qh * nmax);
@@ -1148,13 +1155,18 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     for (int t = 0; t < m; ++t) {
         arena_used_ = base;
         const int64_t pos = pos0 + t;
+        const int64_t visible = pos + 1;
+        const bool token_sparse = visible > cfg.indexer_sparse_threshold;
         float* qk = qk_all + (size_t)t * (ih + 1) * id;
         cuda::store_half_bits(qk + (size_t)ih * id, ls.raw_block + (size_t)(pos % cr) * id, id);
-        float* qln = alloc_f32((size_t)ih * id);
-        cuda::rms_norm(qk, tensor_dev_u16(lw.qsa.q_layernorm), is_bf16(lw.qsa.q_layernorm), qln, ih,
-                       id, 1, 1.0f, eps, 0, true);
-        float* qidx = alloc_f32((size_t)ih * id);
-        cuda::rope_apply(qln, qidx, ih, id, cfg.rotary_dim, pos, inv_freq_dev_);
+        float* qidx = nullptr;
+        if (token_sparse) {
+            float* qln = alloc_f32((size_t)ih * id);
+            cuda::rms_norm(qk, tensor_dev_u16(lw.qsa.q_layernorm), is_bf16(lw.qsa.q_layernorm), qln, ih,
+                           id, 1, 1.0f, eps, 0, true);
+            qidx = qidx_all + (size_t)t * ih * id;
+            cuda::rope_apply(qln, qidx, ih, id, cfg.rotary_dim, pos, inv_freq_dev_);
+        }
         if ((pos + 1) % cr == 0) {
             const int64_t block_idx = pos / cr;
             if ((uint64_t)block_idx >= pooled_blocks_cap_)
@@ -1189,24 +1201,18 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         cuda::store_half_bits(krope, k_dst, kvdim);
         cuda::store_half_bits(vp_row, v_dst, kvdim);
 
-        const int64_t visible = pos + 1;
-        const bool sparse = visible > cfg.indexer_sparse_threshold;
+        const bool sparse = token_sparse;
         if (batch_attn) {
-            // Sparse selection; write expanded indices directly into this query's batch row.
-            int64_t nb = visible / cr;
-            if ((uint64_t)nb > pooled_blocks_cap_)
-                throw std::runtime_error("QSA pooled nb capacity");
-            float* bscores = alloc_f32((int)nb);
-            cuda::qsa_block_scores(qidx, ls.pooled, (int)nb, ih, id, 1.0f / std::sqrt((float)id),
-                                   bscores);
-            int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
-            int32_t* sel_dev = reinterpret_cast<int32_t*>(alloc_f32(ksel));
-            cuda::qsa_topk_blocks(bscores, (int)nb, ksel, sel_dev);
-            int64_t tail = visible - nb * cr;
-            const int n_tokens = (int)((int64_t)ksel * cr + tail);
-            int32_t* idx_row = idx_all + (size_t)t * nmax;
-            cuda::qsa_expand_indices(sel_dev, ksel, (int)nb, (int)visible, cr, idx_row, n_tokens);
-            ntok_host[(size_t)t] = (int32_t)n_tokens;
+            if (sparse) {
+                int64_t nb = visible / cr;
+                if ((uint64_t)nb > pooled_blocks_cap_)
+                    throw std::runtime_error("QSA pooled nb capacity");
+                int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
+                int64_t tail = visible - nb * cr;
+                ntok_host[(size_t)t] = (int32_t)((int64_t)ksel * cr + tail);
+            } else {
+                ntok_host[(size_t)t] = (int32_t)visible;
+            }
         } else {
             int n_tokens = 0;
             const int32_t* indices_dev = nullptr;
@@ -1242,15 +1248,58 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         }
     }
     if (batch_attn) {
+        int nd = 0;
+        while (nd < m && (pos0 + nd + 1) <= cfg.indexer_sparse_threshold) ++nd;
+        if (nd < m) {
+            if (!idx_all || !qidx_all) throw std::runtime_error("qsa sparse buffers missing");
+            const int K = cfg.indexer_block_topk;
+            const int64_t max_nb_all = (pos0 + (int64_t)m) / cr;
+            const size_t score_budget = 8ull << 20;
+            int r0 = nd;
+            while (r0 < m) {
+                int mb = (int)std::max<int64_t>(1, std::min<int64_t>(
+                    m - r0, (int64_t)(score_budget / (4 * (size_t)max_nb_all + 1))));
+                const int64_t nb_max = (pos0 + r0 + mb) / cr;
+                arena_used_ = base;
+                float* scores = alloc_f32((size_t)mb * (size_t)nb_max);
+                int32_t* sel_buf = reinterpret_cast<int32_t*>(alloc_f32((size_t)mb * K));
+                cuda::qsa_block_scores_batch(qidx_all + (size_t)r0 * ih * id, ih * id, ls.pooled,
+                                             scores, pos0 + r0, mb, (int)nb_max, ih, id,
+                                             1.0f / std::sqrt((float)id), cr, 0);
+                cuda::qsa_topk_blocks_batch(scores, sel_buf, pos0 + r0, mb, (int)nb_max, K, cr, 0);
+                cuda::qsa_expand_indices_batch(sel_buf, idx_all + (size_t)r0 * nmax, pos0 + r0, mb,
+                                               cr, K, nmax, 0);
+                r0 += mb;
+            }
+            arena_used_ = base;
+        }
+        if (qprof) cudaStreamSynchronize(0);
+        double qa0 = qnow(); qt_loop = qa0 - ql0;
         cuda_ok(cudaMemcpyAsync(ntok_dev, ntok_host.data(), (size_t)m * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, 0),
                  "qsa ntok h2d");
-        cuda::qsa_batch_attention(qrope_all, pref_k_, pref_v_, idx_all, ntok_dev, m, nmax,
-                                  o_pre_all, attn_probs, kvdim, 0);
+        const uint16_t* k_src_b = long_ctx ? pref_k_ : ls.k_cache;
+        const uint16_t* v_src_b = long_ctx ? pref_v_ : ls.v_cache;
+        if (nd > 0) {
+            cuda::qsa_batch_attention(qrope_all, k_src_b, v_src_b, nullptr, ntok_dev, nd, nmax,
+                                      o_pre_all, attn_probs, kvdim, 0);
+        }
+        if (nd < m) {
+            if (!idx_all) throw std::runtime_error("qsa sparse indices buffer missing");
+            cuda::qsa_batch_attention(qrope_all + (size_t)nd * qdim, k_src_b, v_src_b,
+                                      idx_all + (size_t)nd * nmax, ntok_dev + nd, m - nd, nmax,
+                                      o_pre_all + (size_t)nd * qdim, attn_probs, kvdim, 0);
+        }
         cuda::sigmoid_gate_mul_half(o_pre_all, gg_all, m * qdim, 0);
+        if (qprof) { cudaStreamSynchronize(0); qt_attn_batch = qnow() - qa0; }
+    } else if (qprof) {
+        cudaStreamSynchronize(0); qt_loop = qnow() - ql0;
     }
+    if (qprof) cudaStreamSynchronize(0);
+    double qo0 = qnow();
     arena_used_ = base;
     gemv_exl3_dense_rows(lw.qsa.o_proj, "dense", o_pre_all, m, out_batch, false);
+    if (qprof) { cudaStreamSynchronize(0); qt_out = qnow() - qo0; }
 
     // Authoritative disk writeback for this chunk's K/V and completed pooled blocks.
     {
@@ -1272,12 +1321,20 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                                     hp.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, 0),
                      "prefill pooled d2h");
         }
+        double qd0 = qnow();
         cuda_ok(cudaStreamSynchronize(0), "prefill qsa sync");
+        double qd1 = qnow(); qt_disk_sync = qd1 - qd0;
         for (int t = 0; t < m; ++t)
             kv_.append_token(slot, pos0 + t, hk.data() + (size_t)t * kvdim,
                              hv.data() + (size_t)t * kvdim);
         for (int64_t b = 0; b < nb_blocks; ++b)
             kv_.write_pooled(slot, blk_first + b, hp.data() + (size_t)b * id);
+        qt_disk_append = qnow() - qd1;
+    }
+    if (qprof) {
+        std::fprintf(stderr, "qsapf[layer? m=%d pos0=%lld long=%d batch=%d]: proj=%.4f loop=%.4f attn_batch=%.4f out=%.4f disk_sync=%.4f disk_append=%.4f total=%.4f\n",
+                     m, (long long)pos0, (int)long_ctx, (int)batch_attn, qt_proj, qt_loop, qt_attn_batch, qt_out, qt_disk_sync, qt_disk_append, qnow() - qt0);
+        std::fflush(stderr);
     }
 }
 

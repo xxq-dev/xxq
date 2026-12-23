@@ -78,6 +78,14 @@ void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s = 0)
 void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s = 0);
 void qsa_block_scores(const float* q_idx, const uint16_t* pooled, int nb, int ih, int id, float scale,
                       float* scores, cudaStream_t s = 0);
+// Batched prefill variants: process a contiguous range of query tokens (row -> pos_base+row).
+void qsa_block_scores_batch(const float* q_idx_base, int q_stride, const uint16_t* pooled,
+                            float* scores, int64_t pos_base, int rows, int score_stride, int ih,
+                            int id, float scale, int cr, cudaStream_t s = 0);
+void qsa_topk_blocks_batch(const float* scores, int32_t* sel_out, int64_t pos_base, int rows,
+                           int score_stride, int K, int cr, cudaStream_t s = 0);
+void qsa_expand_indices_batch(const int32_t* sel_blocks, int32_t* indices_out, int64_t pos_base,
+                              int rows, int cr, int K, int nmax, cudaStream_t s = 0);
 void qsa_topk_blocks(const float* scores, int nb, int K, int32_t* sel_out, cudaStream_t s = 0);
 void qsa_expand_indices(const int32_t* sel_blocks, int k, int nb, int visible, int cr,
                         int32_t* indices_out, int nsel, cudaStream_t s = 0);
