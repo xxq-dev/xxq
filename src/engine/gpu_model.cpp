@@ -1154,6 +1154,10 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
 
 void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const float* x_batch,
                                  int m, float* out_batch) {
+    static const bool mprof = std::getenv("XXQ_PREFILL_PROFILE_DETAIL") != nullptr;
+    auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double p_t0 = pnow();
+    double p_route = 0, p_tasks = 0, p_shared = 0, p_load = 0;
     const ModelConfig& cfg = W_.cfg;
     const int H = cfg.hidden_size, I = cfg.moe_intermediate_size;
     const int E = cfg.num_experts, K = cfg.num_experts_per_tok;
@@ -1170,6 +1174,8 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     cuda_ok(cudaMemcpyAsync(hrw.data(), rw_dev, (size_t)m * K * 4, cudaMemcpyDeviceToHost, 0),
              "moe chunk rw d2h");
     cuda_ok(cudaStreamSynchronize(0), "moe chunk route sync");
+    double p_t1 = pnow(); p_route = p_t1 - p_t0;
+    double load0 = exp_load_s_;
     std::vector<int> cnt((size_t)E, 0), off((size_t)E + 1, 0), cur((size_t)E, 0);
     for (int i = 0; i < total_assign; ++i) cnt[(size_t)hsel[(size_t)i]]++;
     for (int e = 0; e < E; ++e) off[(size_t)e + 1] = off[(size_t)e] + cnt[(size_t)e];
@@ -1196,7 +1202,8 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     float* gate_rows = alloc_f32((size_t)total_assign * I);
     float* up_rows = alloc_f32((size_t)total_assign * I);
     std::vector<cuda::MoeGemmTask> gu_tasks;
-    gu_tasks.reserve((size_t)2 * (E + total_assign / 8 + 1));
+    const int task_rows = 32;
+    gu_tasks.reserve((size_t)2 * (E + total_assign / task_rows + 1));
     for (int e = 0; e < E; ++e) {
         if (cnt[(size_t)e] == 0) continue;
         uint8_t* base = expert_slot_base(layer_idx, e);
@@ -1206,7 +1213,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
             const void* suh = (proj == 0) ? u16(L.gate_suh) : u16(L.up_suh);
             const void* svh = (proj == 0) ? u16(L.gate_svh) : u16(L.up_svh);
             float* outbuf = (proj == 0) ? gate_rows : up_rows;
-            for (int rs = 0; rs < cnt[(size_t)e]; rs += 8) {
+            for (int rs = 0; rs < cnt[(size_t)e]; rs += task_rows) {
                 cuda::MoeGemmTask task{};
                 task.trellis = tr;
                 task.suh = suh;
@@ -1214,11 +1221,12 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                 const int r0 = off[(size_t)e] + rs;
                 task.out = outbuf + (size_t)r0 * I;
                 task.row_start = r0;
-                task.rows = std::min(8, cnt[(size_t)e] - rs);
+                task.rows = std::min(task_rows, cnt[(size_t)e] - rs);
                 gu_tasks.push_back(task);
             }
         }
     }
+    double p_t2 = pnow(); p_load += p_t2 - p_t1;
     size_t gu_bytes = gu_tasks.size() * sizeof(cuda::MoeGemmTask);
     void* gu_task_dev = alloc_f32((int)((gu_bytes + 3) / 4));
     cuda::moe_expert_gemm_tasks(gu_tasks.data(), (int)gu_tasks.size(), kt_gu, nt_gu, D_, I,
@@ -1227,12 +1235,12 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
 
     float* dy_all = alloc_f32((size_t)total_assign * H);
     std::vector<cuda::MoeGemmTask> dn_tasks;
-    dn_tasks.reserve((size_t)(E + total_assign / 8 + 1));
+    dn_tasks.reserve((size_t)(E + total_assign / task_rows + 1));
     for (int e = 0; e < E; ++e) {
         if (cnt[(size_t)e] == 0) continue;
         uint8_t* base = expert_slot_base(layer_idx, e);
         auto u16 = [&](uint64_t o) { return reinterpret_cast<const uint16_t*>(base + o); };
-        for (int rs = 0; rs < cnt[(size_t)e]; rs += 8) {
+        for (int rs = 0; rs < cnt[(size_t)e]; rs += task_rows) {
             cuda::MoeGemmTask task{};
             task.trellis = u16(L.down_trellis);
             task.suh = u16(L.down_suh);
@@ -1240,7 +1248,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
             const int r0 = off[(size_t)e] + rs;
             task.out = dy_all + (size_t)r0 * H;
             task.row_start = r0;
-            task.rows = std::min(8, cnt[(size_t)e] - rs);
+            task.rows = std::min(task_rows, cnt[(size_t)e] - rs);
             dn_tasks.push_back(task);
         }
     }
@@ -1249,6 +1257,8 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     cuda::moe_expert_gemm_tasks(dn_tasks.data(), (int)dn_tasks.size(), kt_d, nt_d, I, H,
                                 gate_rows, nullptr, false, dn_task_dev, 0);
 
+    if (mprof) cuda_ok(cudaStreamSynchronize(0), "moepf detail sync");
+    double p_t3 = pnow(); p_tasks += p_t3 - p_t2;
     float* sg = alloc_f32(m);
     cuda::raw_gemm(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_batch, m, D_,
                    sg, 1, 0);
@@ -1261,6 +1271,15 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy, m, sdown, false);
     cuda::moe_weighted_finalize_chunk(dy_all, sel_assign_dev, rw_dev, sdown, sg, out_batch, m, H,
                                       K, 0);
+    if (mprof) {
+        cuda_ok(cudaStreamSynchronize(0), "moepf detail sync2");
+        double p_t4 = pnow();
+        p_shared = p_t4 - p_t3;
+        std::fprintf(stderr, "moepf_det[layer %d m=%d]: route=%.4f load=%.4f gu=%.4f dn+shared=%.4f total=%.4f tasks=%zu\n",
+                     layer_idx, m, p_route, p_load, p_tasks, p_shared, p_t4 - p_t0, gu_tasks.size());
+        std::fflush(stderr);
+    }
+    p_load += exp_load_s_ - load0;
 }
 
 void GpuModel::resize_expert_cache(int new_slots) {
@@ -1485,7 +1504,29 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
     const int64_t pos = cache_len_;
     arena_used_ = 0;
     static const bool prof = std::getenv("XXQ_PROFILE") != nullptr;
+    static const bool evprof = std::getenv("XXQ_PROFILE_EVENTS") != nullptr;
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double host_t0 = pnow();
+    std::vector<cudaEvent_t> evs;
+    std::vector<const char*> evlbl;
+    size_t evn = 0;
+    auto ev_ensure = [&]() {
+        if (!evs.empty()) return;
+        const size_t cap = (size_t)cfg.num_hidden_layers * 16 + 64;
+        evs.resize(cap);
+        for (auto& e : evs) cudaEventCreate(&e);
+        evlbl.reserve(cap);
+    };
+    auto ev_mark = [&](const char* lbl) {
+        if (!evprof) return;
+        ev_ensure();
+        if (evn < evs.size()) {
+            cudaEventRecord(evs[evn], 0);
+            if (evn > 0) evlbl.push_back(lbl);
+            evn++;
+        }
+    };
+    ev_mark("start");
     double t_ple = 0, t_hc = 0, t_gdn = 0, t_qsa = 0, t_moe = 0, t_apply = 0, t_head = 0;
     auto sync_if_prof = [&]() { if (prof) cudaStreamSynchronize(0); };
     GpuModelResult res;
@@ -1501,6 +1542,7 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
     if (opt.trace) res.trace.embed = emb;
     float* streams = alloc_f32(H_ * D_);
     cuda::expand_streams(embed_dev, streams, H_, D_);
+    ev_mark("embed");
     if (!W_.has_ple && opt.trace) {
         // CPU trace captures expanded streams when no PLE layer exists.
     }
@@ -1514,6 +1556,7 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
     for (int i = 0; i < cfg.num_hidden_layers; ++i) {
         if (W_.has_ple && cfg.ple_before_layer(i)) {
             sync_if_prof(); double tp0 = pnow();
+            ev_mark("ple");
             float* emb_ple = alloc_f32(cfg.ple_embed_dim);
             ple_prepare_emb(token, emb_ple);
             float* key = alloc_f32(H_ * D_);
@@ -1539,6 +1582,7 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
             cuda::ple_conv_step(tensor_dev_u16(W_.ple.conv1d), ple_conv_state_, normed, gated, streams,
                                 H_ * D_, win, cfg.ngram_size);
             sync_if_prof(); t_ple += pnow() - tp0;
+            ev_mark("ple");
             if (opt.trace) res.trace.streams_ple = cvt(streams, H_ * D_);
         }
         const LayerWeights& lw = W_.layers[i];
@@ -1546,8 +1590,10 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
         float* post = alloc_f32(H_);
         float* mixed = alloc_f32(D_);
         sync_if_prof(); double thc0 = pnow();
+        ev_mark("hc");
         hc_mix_gpu(lw.attn_hc, streams, true, post, mixed);
         sync_if_prof(); t_hc += pnow() - thc0;
+        ev_mark("hc");
         if (lt) {
             lt->attn_in = cvt(mixed, D_);
             lt->attn_post = cvt(post, H_);
@@ -1556,38 +1602,51 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
         float* attn_out_dummy = attn_out;
         (void)attn_out_dummy;
         sync_if_prof(); double ta0 = pnow();
+        ev_mark(lw.is_full ? "qsa" : "gdn");
         if (!lw.is_full) gdn_layer_gpu(lw, state_dev_[i], mixed, attn_out);
         else qsa_layer_gpu(lw, state_dev_[i], mixed, pos, attn_out);
         sync_if_prof(); if (!lw.is_full) t_gdn += pnow() - ta0; else t_qsa += pnow() - ta0;
+        ev_mark(lw.is_full ? "qsa" : "gdn");
         if (lt) lt->attn_out = cvt(attn_out, D_);
         sync_if_prof(); double tap0 = pnow();
+        ev_mark("apply");
         cuda::apply_streams(streams, post, attn_out, H_, D_);
         sync_if_prof(); t_apply += pnow() - tap0;
+        ev_mark("apply");
 
         float* post2 = alloc_f32(H_);
         float* mixed2 = alloc_f32(D_);
         sync_if_prof(); thc0 = pnow();
+        ev_mark("hc");
         hc_mix_gpu(lw.mlp_hc, streams, true, post2, mixed2);
         sync_if_prof(); t_hc += pnow() - thc0;
+        ev_mark("hc");
         if (lt) {
             lt->mlp_in = cvt(mixed2, D_);
             lt->mlp_post = cvt(post2, H_);
         }
         float* mlp_out = alloc_f32(D_);
         sync_if_prof(); double tm0 = pnow();
+        ev_mark("moe");
         moe_layer_gpu(lw, i, mixed2, mlp_out, lt ? &lt->moe_sel : nullptr);
         sync_if_prof(); t_moe += pnow() - tm0;
+        ev_mark("moe");
         if (lt) lt->mlp_out = cvt(mlp_out, D_);
         sync_if_prof(); tap0 = pnow();
+        ev_mark("apply");
         cuda::apply_streams(streams, post2, mlp_out, H_, D_);
         sync_if_prof(); t_apply += pnow() - tap0;
+        ev_mark("apply");
         if (lt) lt->streams = cvt(streams, H_ * D_);
     }
 
     sync_if_prof(); double th0 = pnow();
+    ev_mark("hc");
     float* mixer_post = alloc_f32(H_);
     float* final_mixed = alloc_f32(D_);
     hc_mix_gpu(W_.mixer, streams, false, mixer_post, final_mixed);
+    ev_mark("hc");
+    ev_mark("head");
     if (opt.trace) res.trace.final_mixed = cvt(final_mixed, D_);
 
     if (opt.compute_logits) {
@@ -1598,7 +1657,41 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
                            cudaMemcpyDeviceToHost),
                  "copy logits");
     }
+    ev_mark("head");
     sync_if_prof(); t_head = pnow() - th0;
+    if (evprof && evn > 1) {
+        cudaStreamSynchronize(0);
+        double acc_embed = 0, acc_ple = 0, acc_hc = 0, acc_gdn = 0, acc_qsa = 0, acc_apply = 0, acc_moe = 0, acc_head = 0, acc_other = 0;
+        for (size_t k = 1; k < evn; ++k) {
+            float ms = 0;
+            cudaEventElapsedTime(&ms, evs[k - 1], evs[k]);
+            const char* lbl = (k - 1 < evlbl.size()) ? evlbl[k - 1] : "x";
+            if (!strcmp(lbl, "embed")) acc_embed += ms;
+            else if (!strcmp(lbl, "ple")) acc_ple += ms;
+            else if (!strcmp(lbl, "hc")) acc_hc += ms;
+            else if (!strcmp(lbl, "gdn")) acc_gdn += ms;
+            else if (!strcmp(lbl, "qsa")) acc_qsa += ms;
+            else if (!strcmp(lbl, "apply")) acc_apply += ms;
+            else if (!strcmp(lbl, "moe")) acc_moe += ms;
+            else if (!strcmp(lbl, "head")) acc_head += ms;
+            else acc_other += ms;
+        }
+        const double host_ms = (pnow() - host_t0) * 1000.0;
+        if (std::getenv("XXQ_PROFILE_EVENTS_DETAIL")) {
+            std::vector<std::pair<float, std::pair<int, const char*>>> iv;
+            for (size_t k = 1; k < evn; ++k) {
+                float ms2 = 0; cudaEventElapsedTime(&ms2, evs[k - 1], evs[k]);
+                iv.push_back({ms2, {(int)k, (k - 1 < evlbl.size()) ? evlbl[k - 1] : "x"}});
+            }
+            std::sort(iv.begin(), iv.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            for (size_t q = 0; q < iv.size() && q < 14; ++q)
+                std::fprintf(stderr, "  evtop idx=%d lbl=%s ms=%.3f\n", iv[q].second.first, iv[q].second.second, iv[q].first);
+        }
+        const double sum = acc_embed + acc_ple + acc_hc + acc_gdn + acc_qsa + acc_apply + acc_moe + acc_head + acc_other;
+        std::fprintf(stderr, "evprof[%lld]: sum=%.2f host=%.2f embed=%.2f ple=%.2f hc=%.2f gdn=%.2f qsa=%.2f moe=%.2f apply=%.2f head=%.2f other=%.2f ms\n",
+                     (long long)pos, sum, host_ms, acc_embed, acc_ple, acc_hc, acc_gdn, acc_qsa, acc_moe, acc_apply, acc_head, acc_other);
+        for (auto& e : evs) cudaEventDestroy(e);
+    }
     if (prof) {
         std::fprintf(stderr, "prof[%lld]: ple=%.4f hc=%.4f gdn=%.4f qsa=%.4f moe=%.4f apply=%.4f head=%.4f exp_load=%.4f\n",
                      (long long)pos, t_ple, t_hc, t_gdn, t_qsa, t_moe, t_apply, t_head, exp_load_s_);

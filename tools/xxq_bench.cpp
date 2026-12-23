@@ -17,7 +17,7 @@ static double now_s() {
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s <pack_dir> [--experts N] [--max-context N] [--steps N] [--no-logits]\n", argv[0]); return 2; }
     std::string pack = argv[1];
-    int experts = 512, max_ctx = 8192, steps = 16, ram_experts = 4096;
+    int experts = 512, max_ctx = 8192, steps = 16, ram_experts = 4096, warm = 1;
     bool compute_logits = true;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-context" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
         else if (a == "--steps" && i + 1 < argc) steps = std::atoi(argv[++i]);
         else if (a == "--ram-experts" && i + 1 < argc) ram_experts = std::atoi(argv[++i]);
+        else if (a == "--warm" && i + 1 < argc) warm = std::atoi(argv[++i]);
         else if (a == "--no-logits") compute_logits = false;
     }
     try {
@@ -39,13 +40,13 @@ int main(int argc, char** argv) {
         GpuModelOptions o;
         o.compute_logits = compute_logits;
         o.trace = false;
-        // warm one token (fills selected experts)
+        // warm tokens (fills selected experts / caches)
         auto w0 = now_s();
-        g.forward(5, o);
-        double warm_s = now_s() - w0;
+        int tok = 5;
+        for (int w = 0; w < warm; ++w) g.forward(tok++, o);
+        double warm_s = (now_s() - w0) / std::max(1, warm);
         g.reset_expert_stats();
         std::vector<double> times;
-        int tok = 6;
         for (int s = 0; s < steps; ++s) {
             auto a = now_s();
             auto r = g.forward(tok++, o);

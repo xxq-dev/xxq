@@ -19,6 +19,7 @@
 #include "exl3_gemv.hpp"
 #include "../quant/exl3.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <stdexcept>
 #include <string>
@@ -55,6 +56,20 @@ __device__ __forceinline__ float2 mul1_weights2(uint32_t s0, uint32_t s1) {
     const __half2 h = half2_bits((uint16_t)a0, (uint16_t)a1);
     const __half2 w = __hfma2(h, kinv2, kbias2);
     return make_float2(__low2float(w), __high2float(w));
+}
+
+// Raw half2 bits of the exact mul1 codebook values for two 16-bit trellis states.
+__device__ __forceinline__ uint32_t mul1_half2_bits(uint32_t s0, uint32_t s1) {
+    uint32_t p0 = s0 * exl3::kMul1;
+    uint32_t p1 = s1 * exl3::kMul1;
+    uint32_t a0, a1;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(a0) : "r"(p0), "r"(0x01010101u), "r"(0x6400u));
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(a1) : "r"(p1), "r"(0x01010101u), "r"(0x6400u));
+    const __half2 kinv2 = half2_bits(exl3::kKInvBits, exl3::kKInvBits);
+    const __half2 kbias2 = half2_bits(exl3::kKBiasBits, exl3::kKBiasBits);
+    const __half2 h = half2_bits((uint16_t)a0, (uint16_t)a1);
+    const __half2 w = __hfma2(h, kinv2, kbias2);
+    return *reinterpret_cast<const uint32_t*>(&w);
 }
 
 // The trellis states are overlapping 16-bit windows of a big-endian bitstream: each word's bits
@@ -497,6 +512,183 @@ void moe_down_kernel(MoeDownArgs a, float* partials, int* counters) {
 }
 
 
+
+// ---------------------------------------------------------------------------------------------
+// Tensor-core batched EXL3 GEMM v2 (sm_80+): register-decoded B fragments (per-lane 8-state
+// windows), m16n8k16 fp32 accumulation, no per-k shared B staging or block barriers.
+constexpr int kTc2BM = 32;
+constexpr int kTc2BN = 128;
+
+template <int K>
+__device__ __forceinline__ void tc_extract8(const uint32_t* __restrict__ blk, int lane, uint32_t s[8]) {
+    constexpr int W = 8 * K;  // words per 16x16 trellis block
+    if constexpr (K == 4) {
+        const uint32_t cur = blk[lane];
+        const uint32_t prev = blk[(lane + 31) & 31];
+        const uint64_t v = ((uint64_t)prev << 32) | (uint64_t)cur;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int sh = 32 - 4 * (j + 1);
+            s[j] = (uint32_t)((v >> sh) & 0xffffull);
+        }
+    } else {
+        const int l8 = lane * 8;
+        const int e0 = (l8 + 1) * K;
+        const int base_hi = (e0 - 1) >> 5;
+        auto wrap = [W](int i) { if (i < 0) i += W; else if (i >= W) i -= W; return i; };
+        int i = wrap(base_hi - 1);
+        uint32_t u0 = blk[i];
+        i = wrap(i + 1); uint32_t u1 = blk[i];
+        i = wrap(i + 1); uint32_t u2 = blk[i];
+        i = wrap(i + 1); uint32_t u3 = blk[i];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = e0 + j * K;
+            const int hi = (e - 1) >> 5;
+            const int delta = hi - base_hi;
+            const int sh = (hi + 1) * 32 - e;
+            uint32_t prev, cur;
+            if (delta == 0) { prev = u0; cur = u1; }
+            else if (delta == 1) { prev = u1; cur = u2; }
+            else { prev = u2; cur = u3; }
+            s[j] = __funnelshift_r(cur, prev, (uint32_t)sh) & 0xffffu;
+        }
+    }
+}
+
+template <int K, bool ROUND_OUT>
+__global__ __launch_bounds__(256)
+void exl3_gemm_tc_kernel(const uint32_t* __restrict__ trellis,
+                             const __half* __restrict__ suh,
+                             const __half* __restrict__ svh,
+                             int kt, int nt, const float* __restrict__ x, int ldx,
+                             float* __restrict__ y, int ldy, int m) {
+    constexpr int W = 8 * K;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, tlane = lane & 3;
+    const int nb = blockIdx.x, mblk = blockIdx.y;
+    const int row_base = mblk * kTc2BM;
+    const int col_base = nb * kTc2BN;
+    const int tile_col_base = nb * 8;
+    const int tile_n = tile_col_base + warp;
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    __half* sh_a = reinterpret_cast<__half*>(smem);   // [32][128] half
+    float* sh_out = reinterpret_cast<float*>(smem);   // [32][128] f32 (post-loop overlay)
+
+    float c[2][2][4];  // [m16][n8][4]
+#pragma unroll
+    for (int mm = 0; mm < 2; ++mm)
+#pragma unroll
+        for (int nn = 0; nn < 2; ++nn)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) c[mm][nn][q] = 0.0f;
+
+    const int chunks = kt / 8;
+    for (int ch = 0; ch < chunks; ++ch) {
+        // Stage half-rounded H128(x * suh) for this 128-input chunk (4 rows per warp).
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int r = warp * 4 + it;
+            const int tok = row_base + r;
+            uint2 out{0u, 0u};
+            if (tok < m) {
+                const int base_i = lane * 4;
+                const float* xr = x + (size_t)tok * ldx + ch * 128 + base_i;
+                const __half* sr = suh + ch * 128 + base_i;
+                float v0 = xr[0] * __half2float(sr[0]);
+                float v1 = xr[1] * __half2float(sr[1]);
+                float v2 = xr[2] * __half2float(sr[2]);
+                float v3 = xr[3] * __half2float(sr[3]);
+                hadamard128_warp(v0, v1, v2, v3, lane);
+                const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+                const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+                const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+                const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+                out.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                out.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+            }
+            *reinterpret_cast<uint2*>(sh_a + r * 128 + lane * 4) = out;
+        }
+        __syncthreads();
+
+        for (int kl = 0; kl < 8; ++kl) {
+            const int kg = ch * 8 + kl;
+            const int kin = kl * 16;
+            const uint32_t* blk = trellis + ((size_t)kg * nt + tile_n) * W;
+            uint32_t st[8];
+            tc_extract8<K>(blk, lane, st);
+            const uint32_t b0 = mul1_half2_bits(st[0], st[1]);
+            const uint32_t b1 = mul1_half2_bits(st[2], st[3]);
+            const uint32_t b2 = mul1_half2_bits(st[4], st[5]);
+            const uint32_t b3 = mul1_half2_bits(st[6], st[7]);
+#pragma unroll
+            for (int mm = 0; mm < 2; ++mm) {
+                const int r0 = mm * 16 + gid;
+                const int r1 = r0 + 8;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 2 * tlane);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 2 * tlane);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 8 + 2 * tlane);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 8 + 2 * tlane);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c[mm][0][0]), "+f"(c[mm][0][1]), "+f"(c[mm][0][2]), "+f"(c[mm][0][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c[mm][1][0]), "+f"(c[mm][1][1]), "+f"(c[mm][1][2]), "+f"(c[mm][1][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+            }
+        }
+        __syncthreads();
+    }
+
+    // Output: dump C [32 rows x 128 cols] to shared, then each warp applies H128 * svh to 4 rows.
+#pragma unroll
+    for (int mm = 0; mm < 2; ++mm) {
+        const int r0 = mm * 16 + gid;
+        const int r1 = r0 + 8;
+        const int cbase = warp * 16;
+#pragma unroll
+        for (int nn = 0; nn < 2; ++nn) {
+            const int c0 = cbase + nn * 8 + 2 * tlane;
+            sh_out[r0 * 128 + c0] = c[mm][nn][0];
+            sh_out[r0 * 128 + c0 + 1] = c[mm][nn][1];
+            sh_out[r1 * 128 + c0] = c[mm][nn][2];
+            sh_out[r1 * 128 + c0 + 1] = c[mm][nn][3];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int r = warp * 4 + it;
+        const int tok = row_base + r;
+        if (tok >= m) continue;
+        float4 v = *reinterpret_cast<const float4*>(sh_out + r * 128 + lane * 4);
+        hadamard128_warp(v.x, v.y, v.z, v.w, lane);
+        const int cglob = col_base + lane * 4;
+        const uint32_t lo = *reinterpret_cast<const uint32_t*>(svh + cglob);
+        const uint32_t hi = *reinterpret_cast<const uint32_t*>(svh + cglob + 2);
+        const __half2 sh0 = *reinterpret_cast<const __half2*>(&lo);
+        const __half2 sh1 = *reinterpret_cast<const __half2*>(&hi);
+        float o0 = v.x * __low2float(sh0);
+        float o1 = v.y * __high2float(sh0);
+        float o2 = v.z * __low2float(sh1);
+        float o3 = v.w * __high2float(sh1);
+        if constexpr (ROUND_OUT) {
+            o0 = __half2float(__float2half_rn(o0));
+            o1 = __half2float(__float2half_rn(o1));
+            o2 = __half2float(__float2half_rn(o2));
+            o3 = __half2float(__float2half_rn(o3));
+        }
+        float* dst = y + (size_t)tok * ldy + cglob;
+        dst[0] = o0; dst[1] = o1; dst[2] = o2; dst[3] = o3;
+    }
+}
+
 constexpr int kBatchRows = 8;
 
 template <int K, int M_T, int G, int J>
@@ -676,6 +868,7 @@ void exl3_gemm_batched_kernel(const uint32_t* __restrict__ trellis,
 }
 
 
+
 struct MoeGemmTaskDev {
     const uint32_t* tr;
     const __half* suh;
@@ -684,6 +877,145 @@ struct MoeGemmTaskDev {
     int row_start;
     int rows;
 };
+
+// Tensor-core grouped MoE prefill task kernel (K=4 experts): one block handles one
+// expert/projection task chunk of up to 32 assignment rows and 128 output columns.
+constexpr int kMoeTcBM = 32;
+constexpr int kMoeTcBN = 128;
+
+template <bool ROUND_OUT, bool INDIRECT>
+__global__ __launch_bounds__(256)
+void moe_expert_gemm_tc_kernel(const MoeGemmTaskDev* __restrict__ tasks,
+                               const float* __restrict__ x, int ldx,
+                               const int32_t* __restrict__ row_src, int kt, int nt,
+                               int out_stride) {
+    constexpr int K = 4;
+    constexpr int W = 8 * K;  // 32 words per 16x16 trellis block
+    const MoeGemmTaskDev task = tasks[blockIdx.y];
+    if (task.rows <= 0) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, tlane = lane & 3;
+    const int nb = blockIdx.x;
+    const int row_base = task.row_start;
+    const int col_base = nb * kMoeTcBN;
+    const int tile_col_base = nb * 8;
+    const int tile_n = tile_col_base + warp;
+    const int rows_valid = min(kMoeTcBM, task.rows);
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    __half* sh_a = reinterpret_cast<__half*>(smem);   // [32][128] half = 8 KiB
+    float* sh_out = reinterpret_cast<float*>(smem);   // [32][128] f32 = 16 KiB overlay
+
+    float c[2][2][4];
+#pragma unroll
+    for (int mm = 0; mm < 2; ++mm)
+#pragma unroll
+        for (int nn = 0; nn < 2; ++nn)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) c[mm][nn][q] = 0.0f;
+
+    const int chunks = kt / 8;
+    for (int ch = 0; ch < chunks; ++ch) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int r = warp * 4 + it;
+            uint2 out{0u, 0u};
+            if (r < rows_valid) {
+                const int src_row = INDIRECT ? row_src[row_base + r] : (row_base + r);
+                const int base_i = ch * 128 + lane * 4;
+                const float* xr = x + (size_t)src_row * ldx + base_i;
+                const __half* sr = task.suh + base_i;
+                float v0 = xr[0] * __half2float(sr[0]);
+                float v1 = xr[1] * __half2float(sr[1]);
+                float v2 = xr[2] * __half2float(sr[2]);
+                float v3 = xr[3] * __half2float(sr[3]);
+                hadamard128_warp(v0, v1, v2, v3, lane);
+                const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+                const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+                const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+                const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+                out.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                out.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+            }
+            *reinterpret_cast<uint2*>(sh_a + r * 128 + lane * 4) = out;
+        }
+        __syncthreads();
+
+        for (int kl = 0; kl < 8; ++kl) {
+            const int kg = ch * 8 + kl;
+            const int kin = kl * 16;
+            const uint32_t* blk = task.tr + ((size_t)kg * nt + tile_n) * W;
+            uint32_t st[8];
+            tc_extract8<K>(blk, lane, st);
+            const uint32_t b0 = mul1_half2_bits(st[0], st[1]);
+            const uint32_t b1 = mul1_half2_bits(st[2], st[3]);
+            const uint32_t b2 = mul1_half2_bits(st[4], st[5]);
+            const uint32_t b3 = mul1_half2_bits(st[6], st[7]);
+#pragma unroll
+            for (int mm = 0; mm < 2; ++mm) {
+                const int r0 = mm * 16 + gid;
+                const int r1 = r0 + 8;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 2 * tlane);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 2 * tlane);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sh_a + r0 * 128 + kin + 8 + 2 * tlane);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sh_a + r1 * 128 + kin + 8 + 2 * tlane);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c[mm][0][0]), "+f"(c[mm][0][1]), "+f"(c[mm][0][2]), "+f"(c[mm][0][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c[mm][1][0]), "+f"(c[mm][1][1]), "+f"(c[mm][1][2]), "+f"(c[mm][1][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mm = 0; mm < 2; ++mm) {
+        const int r0 = mm * 16 + gid;
+        const int r1 = r0 + 8;
+        const int cbase = warp * 16;
+#pragma unroll
+        for (int nn = 0; nn < 2; ++nn) {
+            const int c0 = cbase + nn * 8 + 2 * tlane;
+            sh_out[r0 * 128 + c0] = c[mm][nn][0];
+            sh_out[r0 * 128 + c0 + 1] = c[mm][nn][1];
+            sh_out[r1 * 128 + c0] = c[mm][nn][2];
+            sh_out[r1 * 128 + c0 + 1] = c[mm][nn][3];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int r = warp * 4 + it;
+        if (r >= rows_valid) continue;
+        float4 v = *reinterpret_cast<const float4*>(sh_out + r * 128 + lane * 4);
+        hadamard128_warp(v.x, v.y, v.z, v.w, lane);
+        const int c0 = col_base + lane * 4;
+        const uint32_t lo = *reinterpret_cast<const uint32_t*>(task.svh + c0);
+        const uint32_t hi = *reinterpret_cast<const uint32_t*>(task.svh + c0 + 2);
+        const __half2 h0 = *reinterpret_cast<const __half2*>(&lo);
+        const __half2 h1 = *reinterpret_cast<const __half2*>(&hi);
+        float o0 = v.x * __low2float(h0);
+        float o1 = v.y * __high2float(h0);
+        float o2 = v.z * __low2float(h1);
+        float o3 = v.w * __high2float(h1);
+        if constexpr (ROUND_OUT) {
+            o0 = __half2float(__float2half_rn(o0));
+            o1 = __half2float(__float2half_rn(o1));
+            o2 = __half2float(__float2half_rn(o2));
+            o3 = __half2float(__float2half_rn(o3));
+        }
+        float* dst = task.out + (size_t)r * out_stride + c0;
+        dst[0] = o0; dst[1] = o1; dst[2] = o2; dst[3] = o3;
+    }
+}
+
 
 template <bool ROUND_OUT, bool INDIRECT>
 __global__ __launch_bounds__(128)
@@ -901,6 +1233,28 @@ void exl3_gemv_rows(const uint16_t* trellis, const void* suh_half, const void* s
         if (round_out) throw std::runtime_error("exl3_gemv_rows: round_out fallback unsupported");
         return;
     }
+    static const int tc_mode = []() {
+        const char* e = std::getenv("XXQ_EXL3_TC");
+        return e ? std::atoi(e) : 1;
+    }();
+    if (tc_mode && m >= 16 && nt % 8 == 0 && kt % 8 == 0) {
+        const int blocks_n = nt / 8;
+        const int blocks_m = (m + kTc2BM - 1) / kTc2BM;
+        const size_t smem = (size_t)kTc2BM * 128 * sizeof(float);
+        dim3 grid(blocks_n, blocks_m, 1);
+        const __half* suh = reinterpret_cast<const __half*>(suh_half);
+        const __half* svh = reinterpret_cast<const __half*>(svh_half);
+#define XXQ_LAUNCH_TC(KK, RR) \
+        exl3_gemm_tc_kernel<KK, RR><<<grid, 256, smem, stream>>>( \
+            reinterpret_cast<const uint32_t*>(trellis), suh, svh, kt, nt, x, ldx, y, ldy, m)
+        if (k2 == 8) { if (round_out) XXQ_LAUNCH_TC(4, true); else XXQ_LAUNCH_TC(4, false); }
+        else if (k2 == 10) { if (round_out) XXQ_LAUNCH_TC(5, true); else XXQ_LAUNCH_TC(5, false); }
+        else { if (round_out) XXQ_LAUNCH_TC(6, true); else XXQ_LAUNCH_TC(6, false); }
+#undef XXQ_LAUNCH_TC
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("exl3_gemv_rows tc launch: ") + cudaGetErrorString(e));
+        return;
+    }
     const bool g2 = (nt % 16 == 0);
     const int groups = g2 ? 2 : 1;
     const int threads = kThreadsPerGroup * groups;
@@ -955,6 +1309,31 @@ void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt
         dev[i].rows = tasks[i].rows;
     }
     cudaMemcpy(task_dev, dev.data(), (size_t)n_tasks * sizeof(MoeGemmTaskDev), cudaMemcpyHostToDevice);
+    static const bool tc_disable_moe = std::getenv("XXQ_MOE_TC") != nullptr && std::atoi(std::getenv("XXQ_MOE_TC")) == 0;
+    if (!tc_disable_moe && nt % 8 == 0 && kt % 8 == 0) {
+        const int blocks_n = nt / 8;
+        const size_t smem = kMoeTcBM * kMoeTcBN * sizeof(float) + 16;
+        dim3 grid(blocks_n, n_tasks, 1);
+        if (row_src) {
+            if (round_out)
+                moe_expert_gemm_tc_kernel<true, true><<<grid, 256, smem, stream>>>(
+                    reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, row_src, kt, nt, out_stride);
+            else
+                moe_expert_gemm_tc_kernel<false, true><<<grid, 256, smem, stream>>>(
+                    reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, row_src, kt, nt, out_stride);
+        } else {
+            if (round_out)
+                moe_expert_gemm_tc_kernel<true, false><<<grid, 256, smem, stream>>>(
+                    reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, nullptr, kt, nt, out_stride);
+            else
+                moe_expert_gemm_tc_kernel<false, false><<<grid, 256, smem, stream>>>(
+                    reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, nullptr, kt, nt, out_stride);
+        }
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string("moe_expert_gemm_tasks tc launch: ") + cudaGetErrorString(e));
+        return;
+    }
     const int blocks_n = nt / 16;
     const size_t smem = 8 * 2 * 128 * sizeof(float) + 16;  // max(sact 4K, sh_out 8K)
     dim3 grid(blocks_n, n_tasks, 1);
