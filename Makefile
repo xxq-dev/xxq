@@ -49,6 +49,9 @@ $(B)/xxq-test-gpu-parity: tools/xxq_test_gpu_parity.cpp $(B)/gpu_model.o $(B)/op
 $(B)/xxq-test-gpu-ops: tools/xxq_test_gpu_ops.cpp $(B)/ops.o $(B)/cpu_reference.o $(B)/exl3.o $(B)/ngram.o | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/ops.o $(B)/cpu_reference.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64 -pthread
 
+$(B)/xxq: tools/xxq_server.cpp $(B)/gpu_model.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/gpu_model.o $(B)/ops.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o -o $@ $(CUDALDG) -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
+
 $(B)/xxq-test-exl3-gemv: tools/xxq_test_exl3_gemv.cu $(B)/exl3_gemv.o $(B)/exl3.o src/model/weights.hpp src/model/config.hpp src/loader/xxq_model.hpp | $(B)
 	$(NVCC) $(CUDAFLAGS) $(INC) $< $(B)/exl3_gemv.o $(B)/exl3.o -o $@ $(CUDALDG) -lcudart -lcublas
 

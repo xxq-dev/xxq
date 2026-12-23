@@ -1,0 +1,11 @@
+{
+  "exe": "/home/e0u/Projects/xxq-dev/xxq/build/xxq",
+  "args": ["--pack", "/home/e0u/Projects/xxq-dev/xxq/experiments/raw/qwen4_pack", "--max-context", "4096", "--experts", "512"],
+  "cwd": "/home/e0u/Projects/xxq-dev/xxq",
+  "tokenizer": "/home/e0u/Projects/xxq-dev/xxq/tokenizer_qwen4",
+  "model_name": "qwen4-35b-a3b-xxq",
+  "arch": "qwen4",
+  "host": "127.0.0.1",
+  "port": 8097,
+  "mtp": false
+}

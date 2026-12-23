@@ -1,0 +1,395 @@
+// xxq engine daemon / Strata external engine protocol server.
+// usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N] [--seed N]
+// Protocol: prints READY <max_context> stop; reads GEN <max_new> [key=value ...] <ids,ids,...>
+// and STOP / QUIT; streams T <id> lines then DONE <...>.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <iostream>
+#include <mutex>
+#include <numeric>
+#include <random>
+#include <set>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "../src/engine/gpu_model.hpp"
+
+using namespace xxq;
+
+namespace {
+
+struct Sampling {
+    double temperature = 0.0;
+    double top_p = 1.0;
+    int top_k = 0;
+    double min_p = 0.0;
+    double penalty_repeat = 1.0;
+    double penalty_freq = 0.0;
+    double penalty_present = 0.0;
+    int penalty_last_n = 64;
+    uint64_t seed = 0;
+    bool seed_set = false;
+    bool ignore_eos = false;
+    bool cache_prompt = true;
+};
+
+static double now_ms() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+static std::vector<std::string> split_ws(const std::string& line) {
+    std::vector<std::string> out;
+    size_t i = 0, n = line.size();
+    while (i < n) {
+        while (i < n && std::isspace((unsigned char)line[i])) ++i;
+        if (i >= n) break;
+        size_t j = i;
+        while (j < n && !std::isspace((unsigned char)line[j])) ++j;
+        out.push_back(line.substr(i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+static std::vector<int> parse_ids(const std::string& s) {
+    std::vector<int> ids;
+    size_t p = 0;
+    while (p < s.size()) {
+        size_t c = s.find(',', p);
+        std::string part = s.substr(p, c == std::string::npos ? std::string::npos : c - p);
+        if (!part.empty()) ids.push_back(std::stoi(part));
+        if (c == std::string::npos) break;
+        p = c + 1;
+    }
+    return ids;
+}
+
+static double to_double(const std::string& v) { return std::strtod(v.c_str(), nullptr); }
+static int to_int(const std::string& v) { return (int)std::strtol(v.c_str(), nullptr, 10); }
+
+static Sampling parse_sampling(const std::vector<std::string>& kv) {
+    Sampling s;
+    for (const auto& tok : kv) {
+        size_t eq = tok.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
+        if (k == "temperature") s.temperature = to_double(v);
+        else if (k == "top_p") s.top_p = to_double(v);
+        else if (k == "top_k") s.top_k = to_int(v);
+        else if (k == "min_p") s.min_p = to_double(v);
+        else if (k == "penalty_repeat") s.penalty_repeat = to_double(v);
+        else if (k == "penalty_freq") s.penalty_freq = to_double(v);
+        else if (k == "penalty_present") s.penalty_present = to_double(v);
+        else if (k == "penalty_last_n") s.penalty_last_n = std::max(0, to_int(v));
+        else if (k == "seed") { s.seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10); s.seed_set = true; }
+        else if (k == "ignore_eos") s.ignore_eos = to_int(v) != 0;
+        else if (k == "cache_prompt") s.cache_prompt = to_int(v) != 0;
+        // unknown keys (hold, cvec, loop_*, logprobs, ...) are ignored for now
+    }
+    return s;
+}
+
+static int sample_token(std::vector<float>& logits, const Sampling& st, const std::vector<int>& history,
+                        std::mt19937_64& rng) {
+    const int V = (int)logits.size();
+    if (st.temperature <= 0.0) {
+        int best = 0;
+        float bv = logits[0];
+        for (int i = 1; i < V; ++i) if (logits[i] > bv) { bv = logits[i]; best = i; }
+        return best;
+    }
+    // penalties over the recent window
+    int start = history.empty() ? 0 : std::max<int>(0, (int)history.size() - st.penalty_last_n);
+    if (st.penalty_repeat != 1.0 || st.penalty_freq != 0.0 || st.penalty_present != 0.0) {
+        std::unordered_map<int, int> counts;
+        for (int i = start; i < (int)history.size(); ++i) counts[history[(size_t)i]]++;
+        for (auto& kv : counts) {
+            int id = kv.first, c = kv.second;
+            if (id < 0 || id >= V) continue;
+            float l = logits[(size_t)id];
+            if (st.penalty_repeat != 1.0) l = l > 0.0f ? (float)(l / st.penalty_repeat) : (float)(l * st.penalty_repeat);
+            if (st.penalty_freq != 0.0) l = (float)(l - st.penalty_freq * c);
+            if (st.penalty_present != 0.0) l = (float)(l - st.penalty_present);
+            logits[(size_t)id] = l;
+        }
+    }
+    const float invT = (float)(1.0 / st.temperature);
+    for (float& v : logits) v *= invT;
+
+    // Build candidate list (top_k if set, else all)
+    int k = st.top_k > 0 ? std::min(st.top_k, V) : V;
+    std::vector<int> cand;
+    if (k < V) {
+        cand.resize((size_t)V);
+        std::iota(cand.begin(), cand.end(), 0);
+        std::partial_sort(cand.begin(), cand.begin() + k, cand.end(),
+                          [&](int a, int b) {
+                              if (logits[(size_t)a] != logits[(size_t)b]) return logits[(size_t)a] > logits[(size_t)b];
+                              return a < b;
+                          });
+        cand.resize((size_t)k);
+    } else {
+        cand.resize((size_t)V);
+        std::iota(cand.begin(), cand.end(), 0);
+        std::sort(cand.begin(), cand.end(), [&](int a, int b) {
+            if (logits[(size_t)a] != logits[(size_t)b]) return logits[(size_t)a] > logits[(size_t)b];
+            return a < b;
+        });
+    }
+    // Softmax over candidates
+    float mx = logits[(size_t)cand[0]];
+    double sum = 0.0;
+    std::vector<double> probs(cand.size());
+    for (size_t i = 0; i < cand.size(); ++i) {
+        probs[i] = std::exp((double)logits[(size_t)cand[i]] - mx);
+        sum += probs[i];
+    }
+    for (double& p : probs) p /= sum;
+    // top_p + min_p filtering (cand sorted descending)
+    if (st.min_p > 0.0) {
+        double pmax = probs[0] * st.min_p;
+        for (size_t i = 0; i < cand.size(); ++i) if (probs[i] < pmax) probs[i] = 0.0;
+    }
+    if (st.top_p < 1.0) {
+        double cum = 0.0;
+        size_t keep = 0;
+        for (size_t i = 0; i < cand.size(); ++i) {
+            cum += probs[i];
+            keep = i + 1;
+            if (cum >= st.top_p) break;
+        }
+        for (size_t i = keep; i < cand.size(); ++i) probs[i] = 0.0;
+    }
+    double total = 0.0;
+    for (double p : probs) total += p;
+    if (!(total > 0.0)) return cand[0];
+    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * total;
+    double cum = 0.0;
+    for (size_t i = 0; i < cand.size(); ++i) {
+        cum += probs[i];
+        if (u <= cum) return cand[i];
+    }
+    return cand.back();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool serve = false;
+    std::string pack_dir;
+    int64_t max_context = 4096;
+    int experts = 512;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--serve") serve = true;
+        else if (a == "--pack" && i + 1 < argc) pack_dir = argv[++i];
+        else if (a == "--max-context" && i + 1 < argc) max_context = std::atoll(argv[++i]);
+        else if (a == "--experts" && i + 1 < argc) experts = std::atoi(argv[++i]);
+        else {
+            std::fprintf(stderr, "xxq: unknown argument %s\n", a.c_str());
+            return 2;
+        }
+    }
+    if (!serve || pack_dir.empty()) {
+        std::fprintf(stderr, "usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N]\n");
+        return 2;
+    }
+    try {
+        ModelWeights W;
+        W.open(pack_dir);
+        GpuModel model(W, experts, max_context);
+        model.reset();
+
+        std::atomic<bool> stop_requested{false};
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> cmds;
+        std::atomic<bool> eof{false};
+        std::thread reader([&]() {
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+                if (line.empty()) continue;
+                if (line == "STOP") { stop_requested.store(true); continue; }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    cmds.push_back(line);
+                }
+                cv.notify_one();
+            }
+            eof.store(true);
+            cv.notify_one();
+        });
+
+        std::printf("INFO engine=xxq-0.1\n");
+        std::printf("READY %lld stop\n", (long long)max_context);
+        std::fflush(stdout);
+
+        std::vector<int> processed_tokens;  // tokens whose state is in the model
+        std::vector<int> chat_history;      // prompt + generated for penalty window
+        const std::set<int> eos_ids = {(int)W.cfg.eos_token_id, 248046};
+        std::mt19937_64 fallback_rng((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        bool quit = false;
+        while (!quit) {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return !cmds.empty() || eof.load(); });
+                if (cmds.empty()) break;
+                line = cmds.front();
+                cmds.pop_front();
+            }
+            auto f = split_ws(line);
+            if (f.empty()) continue;
+            if (f[0] == "QUIT") break;
+            if (f[0] != "GEN") {
+                if (f[0] == "VRAM") {
+                    std::printf("VRAM expert_slots=%d vram_free_mib=0\n", model.expert_cache_slots());
+                    std::fflush(stdout);
+                }
+                continue;
+            }
+            stop_requested.store(false);
+            if (f.size() < 2) {
+                std::printf("ERR malformed GEN\n");
+                std::fflush(stdout);
+                continue;
+            }
+            int max_new = to_int(f[1]);
+            std::vector<std::string> kv;
+            std::string ids_str;
+            for (size_t i = 2; i < f.size(); ++i) {
+                if (f[i].find('=') != std::string::npos) kv.push_back(f[i]);
+                else ids_str = f[i];
+            }
+            Sampling st = parse_sampling(kv);
+            bool prefill_only = false;
+            for (const auto& tok : kv)
+                if (tok == "prefill=1") prefill_only = true;
+            std::vector<int> prompt;
+            if (!ids_str.empty()) prompt = parse_ids(ids_str);
+            if (prompt.empty()) {
+                std::printf("ERR empty prompt\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if ((int64_t)prompt.size() >= max_context) {
+                std::printf("ERR prompt does not fit (%zu >= %lld)\n", prompt.size(), (long long)max_context);
+                std::fflush(stdout);
+                continue;
+            }
+            int left = max_new;
+            if ((int64_t)prompt.size() + left > max_context)
+                left = (int)std::max<int64_t>(0, max_context - (int64_t)prompt.size());
+
+            // Prefix reuse: keep state when the new prompt starts with all processed tokens; otherwise
+            // replay the prompt from token 0 (state reset).  (Checkpointed partial rewind is future work.)
+            int reused = 0;
+            int common = 0;
+            if (st.cache_prompt) {
+                size_t lim = std::min(prompt.size(), processed_tokens.size());
+                while ((size_t)common < lim && prompt[(size_t)common] == processed_tokens[(size_t)common]) ++common;
+            }
+            if (common > 0 && common == (int)processed_tokens.size() &&
+                (common < (int)prompt.size() || prefill_only || max_new <= 0)) {
+                reused = common;
+            } else {
+                reused = 0;
+                model.reset();
+                processed_tokens.clear();
+            }
+
+            auto t_start = now_ms();
+            double t_prefill0 = now_ms();
+            std::vector<float> logits;
+            bool cancelled = false;
+            int prompt_read = reused;
+            if (reused > 0) {
+                std::printf("RESUME %d\n", reused);
+                std::fflush(stdout);
+            }
+            for (int i = reused; i < (int)prompt.size(); ++i) {
+                if (stop_requested.load()) { cancelled = true; break; }
+                GpuModelOptions o;
+                o.compute_logits = (i + 1 == (int)prompt.size());
+                o.trace = false;
+                auto res = model.forward(prompt[(size_t)i], o);
+                if (o.compute_logits) logits = std::move(res.logits);
+                processed_tokens.push_back(prompt[(size_t)i]);
+                prompt_read = i + 1;
+                if ((i + 1) % 16 == 0 || i + 1 == (int)prompt.size()) {
+                    double el = (now_ms() - t_prefill0) / 1000.0;
+                    double rate = el > 0 ? (double)(i + 1 - reused) / el : 0.0;
+                    std::printf("PP %d %zu %.3f %.2f\n", i + 1, prompt.size(), el * 1000.0, rate);
+                    std::fflush(stdout);
+                }
+            }
+            double prompt_ms = now_ms() - t_prefill0;
+            chat_history.clear();
+            chat_history.reserve(prompt.size() + 64);
+            for (int id : prompt) chat_history.push_back(id);
+
+            auto emit_done = [&](int generated, const char* finish, double decode_ms, int pread) {
+                std::printf("DONE %d %zu %.3f %.3f %s 0 0 %d 0 0 0 0 0.0 %d 0\n", generated,
+                            prompt.size(), prompt_ms, decode_ms, finish, reused, pread);
+                std::fflush(stdout);
+            };
+
+            if (cancelled) {
+                emit_done(0, "stopped", 0.0, prompt_read);
+                continue;
+            }
+            if (prefill_only || left <= 0) {
+                emit_done(0, "length", 0.0, (int)prompt.size());
+                continue;
+            }
+
+            std::mt19937_64 rng;
+            uint64_t seed = st.seed_set ? st.seed : fallback_rng();
+            if (seed == 0) seed = 1;
+            rng.seed(seed);
+            auto t_gen0 = now_ms();
+            int generated = 0;
+            const char* finish = "length";
+            bool stop_now = false;
+            for (int g = 0; g < left; ++g) {
+                if (stop_requested.load()) { finish = "stopped"; break; }
+                int tok = sample_token(logits, st, chat_history, rng);
+                std::printf("T %d\n", tok);
+                std::fflush(stdout);
+                generated++;
+                chat_history.push_back(tok);
+                if (!st.ignore_eos && eos_ids.count(tok)) { finish = "stop"; break; }
+                if (g + 1 >= left) { finish = "length"; break; }
+                // Advance state by the generated token to get the next logits.
+                if (stop_requested.load()) { finish = "stopped"; break; }
+                GpuModelOptions o;
+                o.compute_logits = true;
+                o.trace = false;
+                auto res = model.forward(tok, o);
+                processed_tokens.push_back(tok);
+                logits = std::move(res.logits);
+            }
+            (void)stop_now;
+            double decode_ms = now_ms() - t_gen0;
+            emit_done(generated, finish, decode_ms, (int)prompt.size());
+            (void)t_start;
+        }
+        reader.detach();
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "xxq fatal: %s\n", e.what());
+        try { std::printf("ERR fatal: %s\n", e.what()); std::fflush(stdout); } catch (...) {}
+        return 1;
+    }
+}
