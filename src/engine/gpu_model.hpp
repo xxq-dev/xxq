@@ -63,6 +63,7 @@ public:
     size_t vram_bytes_used() const { return vram_bytes_; }
     int expert_cache_slots() const { return exp_slots_; }
     int ram_cache_slots() const { return ram_slots_; }
+    bool kv_q8_enabled() const { return kv_q8_; }
     bool mtp_probe_enabled() const { return mtp_probe_; }
     bool mtp_spec_enabled() const { return mtp_spec_; }
     int64_t mtp_length() const { return mtp_len_; }
@@ -112,6 +113,10 @@ private:
         // QSA planes (GPU-resident for now; disk-authoritative KV comes later)
         uint16_t* k_cache = nullptr;   // GPU mirror [gpu_kv_cap][kv_dim] fp16 (cache, disk is authoritative)
         uint16_t* v_cache = nullptr;   // GPU mirror [gpu_kv_cap][kv_dim] fp16
+        int8_t* kq_cache = nullptr;    // opt-in q8 mirror [gpu_kv_cap][kv_dim] int8
+        int8_t* vq_cache = nullptr;
+        uint16_t* kq_scale = nullptr;  // opt-in q8 scales [gpu_kv_cap][kv_heads*8] f16
+        uint16_t* vq_scale = nullptr;
         uint16_t* pooled = nullptr;    // [pooled_blocks_cap][indexer_head_dim] fp16
         uint16_t* raw_block = nullptr; // [4][indexer_head_dim] fp16 (current incomplete block)
     };
@@ -125,6 +130,10 @@ private:
     int gpu_kv_cap_ = 8192;
     uint64_t pooled_blocks_cap_ = 0;
     int kv_dim_ = 512;
+    int kv_heads_ = 2;
+    int kv_scale_count_ = 16;  // q8: kv_heads * 8 f32 scales per token per tensor
+    bool kv_q8_ = false;
+    bool hc_tc_ = false;
     int n_qsa_ = 0;
     std::vector<int> qsa_slot_;  // layer index -> QSA store slot (or -1)
     int exp_loaded_ = 0;
@@ -153,6 +162,8 @@ private:
     uint16_t* mtp_kv_dev_ = nullptr;       // UVA device pointer (equals host ptr after registration)
     int64_t mtp_kv_max_blocks_ = 0;
     int64_t mtp_kv_reg_blocks_ = 0;
+    int64_t mtp_kv_block_bytes_ = 8192;
+    int64_t mtp_kv_chunk_blocks_ = 2048;
     size_t mtp_kv_bytes_ = 0;
     bool mtp_kv_uva_ok_ = false;
     float* target_last_hidden_dev_ = nullptr;  // [hc_dim] half-rounded trunk stack of last processed token
@@ -197,6 +208,11 @@ private:
     int inv_freq_len_ = 0;
 
     uint16_t* ple_conv_state_ = nullptr;
+    // Tensor-core HC scratch (fixed H=4,D=2048,rank=256; m_sub<=640).
+    uint16_t* hc_normed16_ = nullptr;  // [640][8192] f16
+    uint16_t* hc_dm16_ = nullptr;      // [640][256] f16
+    uint16_t* hc_down16_ = nullptr;    // [256][8192] f16 scratch weights
+    uint16_t* hc_up16_ = nullptr;      // [8192][256] f16 scratch weights
 
     std::vector<LayerStateDev> state_dev_;
 
@@ -258,8 +274,10 @@ private:
 
     // Disk-authoritative QSA KV store + host gather/upload staging.
     KvDiskStore kv_;
-    std::vector<uint16_t*> kv_tmp_dev_;    // per QSA slot [2*kv_dim] halfs (K then V)
+    std::vector<uint16_t*> kv_tmp_dev_;    // per QSA slot [2*kv_dim] halfs (K then V) or q8 K/V bytes
     std::vector<uint16_t*> kv_tmp_pin_;    // pinned mirror of kv_tmp_dev_
+    std::vector<uint16_t*> kv_tmp_scale_dev_; // q8 per-slot [2*kv_heads*8] f16 scales (K then V)
+    std::vector<uint16_t*> kv_tmp_scale_pin_;
     std::vector<uint16_t*> pooled_tmp_dev_;
     std::vector<uint16_t*> pooled_tmp_pin_;
     std::vector<int64_t> pooled_pending_block_;
@@ -269,11 +287,23 @@ private:
     uint16_t* gather_v_dev_ = nullptr;
     uint16_t* gather_k_pin_ = nullptr;
     uint16_t* gather_v_pin_ = nullptr;
+    int8_t* gather_kq_dev_ = nullptr;
+    int8_t* gather_vq_dev_ = nullptr;
+    int8_t* gather_kq_pin_ = nullptr;
+    int8_t* gather_vq_pin_ = nullptr;
+    uint16_t* gather_ks_dev_ = nullptr;
+    uint16_t* gather_vs_dev_ = nullptr;
+    uint16_t* gather_ks_pin_ = nullptr;
+    uint16_t* gather_vs_pin_ = nullptr;
     int32_t* indices_pin_ = nullptr;       // pinned int32 staging for sparse indices
     int32_t* ntok_dev_ = nullptr;          // 1-int device scratch for batched decode attention
     // Long-context prefill layer KV staging (one full-attention layer at a time; freed after prefill).
     uint16_t* pref_k_ = nullptr;
     uint16_t* pref_v_ = nullptr;
+    int8_t* pref_kq_ = nullptr;
+    int8_t* pref_vq_ = nullptr;
+    uint16_t* pref_kqs_ = nullptr;
+    uint16_t* pref_vqs_ = nullptr;
     int64_t pref_kv_cap_ = 0;
 
     void upload_sections();
@@ -326,6 +356,13 @@ private:
     void qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, int64_t pos,
                        float* out);
     void gather_qsa_kv_to_device(int slot, const int32_t* tokens, int n_tokens);
+    void gather_qsa_q8_kv_to_device(int slot, const int32_t* tokens, int n_tokens);
+    size_t kv_token_bytes() const {
+        return kv_q8_ ? (size_t)(2 * kv_dim_ + 4 * kv_scale_count_) : (size_t)(4 * kv_dim_);
+    }
+    int64_t kv_block_bytes() const {
+        return kv_q8_ ? (int64_t)(8 * kv_dim_ + 16 * kv_scale_count_) : (int64_t)(16 * kv_dim_);
+    }
     void flush_kv_disk();
     void moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float* x_half, float* out,
                        std::vector<int32_t>* sel_out);

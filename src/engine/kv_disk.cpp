@@ -32,13 +32,21 @@ void KvDiskStore::close() {
 
 void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
                        int64_t max_context_tokens, int pooled_dim, int cache_blocks,
-                       const std::string& backend) {
+                       const std::string& backend, bool q8, int kv_heads) {
     close();
     n_slots_ = n_slots;
     kv_dim_ = kv_dim;
     pooled_dim_ = pooled_dim;
+    q8_ = q8;
+    kv_heads_ = kv_heads;
+    if (q8_ && (kv_heads_ <= 0 || kv_dim != kv_heads_ * 256))
+        throw std::runtime_error("KvDiskStore q8: expected kv_dim = kv_heads * 256");
     max_blocks_ = (max_context_tokens + 3) / 4 + 1;
-    token_bytes_ = (int64_t)kv_dim * 2 * 2;  // K halfs + V halfs
+    if (q8_) max_blocks_ = (max_blocks_ + 63) & ~(int64_t)63;  // page-aligned per-slot stride
+    if (q8_)
+        token_bytes_ = (int64_t)kv_dim * 2 + (int64_t)kv_heads * 8 * 4;  // int8 K/V + f16 scales
+    else
+        token_bytes_ = (int64_t)kv_dim * 2 * 2;  // K halfs + V halfs
     block_bytes_ = token_bytes_ * 4;
     cache_blocks_ = cache_blocks;
     if (cache_blocks_ <= 0) cache_blocks_ = 1;
@@ -58,8 +66,8 @@ void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
         map_ = reinterpret_cast<uint8_t*>(p);
         map_bytes_ = total;
         ::madvise(map_, map_bytes_, MADV_HUGEPAGE);
-        std::fprintf(stderr, "[xxq] KV backend=ram bytes=%.0f MiB (no disk I/O)\n",
-                     (double)map_bytes_ / (1024.0 * 1024.0));
+        std::fprintf(stderr, "[xxq] KV backend=ram bytes=%.0f MiB (no disk I/O) kv=%s\n",
+                     (double)map_bytes_ / (1024.0 * 1024.0), q8_ ? "int8" : "fp16");
         return;
     }
     if (b == "mmap") {
@@ -75,8 +83,8 @@ void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
         if (p == MAP_FAILED) throw std::runtime_error("KV mmap failed");
         map_ = reinterpret_cast<uint8_t*>(p);
         map_bytes_ = total;
-        std::fprintf(stderr, "[xxq] KV backend=mmap file=%s bytes=%.0f MiB\n", kv_path.c_str(),
-                     (double)map_bytes_ / (1024.0 * 1024.0));
+        std::fprintf(stderr, "[xxq] KV backend=mmap file=%s bytes=%.0f MiB kv=%s\n", kv_path.c_str(),
+                     (double)map_bytes_ / (1024.0 * 1024.0), q8_ ? "int8" : "fp16");
         return;
     }
     backend_ = Backend::Disk;
@@ -85,8 +93,9 @@ void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
     pending_buf_.assign((size_t)n_slots_ * (size_t)block_bytes_, 0);
     fd_kv_ = open_rw(kv_path);
     if (::ftruncate(fd_kv_, 0) != 0) throw std::runtime_error("truncate kv file failed");
-    std::fprintf(stderr, "[xxq] KV backend=disk file=%s cache=%.0f MiB\n", kv_path.c_str(),
-                 (double)cache_blocks_ * (double)block_bytes_ / (1024.0 * 1024.0));
+    std::fprintf(stderr, "[xxq] KV backend=disk file=%s cache=%.0f MiB kv=%s\n", kv_path.c_str(),
+                 (double)cache_blocks_ * (double)block_bytes_ / (1024.0 * 1024.0),
+                 q8_ ? "int8" : "fp16");
 }
 
 void KvDiskStore::reset_session() {
@@ -227,6 +236,264 @@ void KvDiskStore::append_range(int slot, int64_t pos0, int n, const uint16_t* k_
         std::memcpy(blk + (size_t)local * hb, k_bits + (size_t)t * kv_dim_, hb);
         std::memcpy(blk + plane_b + (size_t)local * hb, v_bits + (size_t)t * kv_dim_, hb);
         if (local == 3) block_writes_++;
+    }
+}
+
+void KvDiskStore::append_token_q8(int slot, int64_t token_pos, const int8_t* k_q,
+                                  const int8_t* v_q, const uint16_t* k_scale,
+                                  const uint16_t* v_scale) {
+    if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv append_q8: bad slot");
+    if (!q8_) throw std::runtime_error("kv append_q8: store not in q8 mode");
+    const int64_t block = token_pos / 4;
+    const int local = (int)(token_pos % 4);
+    if (block >= max_blocks_) throw std::runtime_error("kv append_q8: context exceeds max_blocks");
+    const size_t hb = (size_t)kv_dim_;
+    const size_t plane = (size_t)4 * kv_dim_;
+    const size_t sc = (size_t)kv_heads_ * 8;
+    const size_t sb = sc * sizeof(uint16_t);
+    const size_t sbase = (size_t)8 * kv_dim_ + (size_t)local * 2 * sb;
+    const size_t blk_b = (size_t)block_bytes_;
+    auto copy_token = [&](uint8_t* blk) {
+        std::memcpy(blk + (size_t)local * hb, k_q, hb);
+        std::memcpy(blk + plane + (size_t)local * hb, v_q, hb);
+        std::memcpy(blk + sbase, k_scale, sb);
+        std::memcpy(blk + sbase + sb, v_scale, sb);
+    };
+    if (backend_ != Backend::Disk) {
+        const size_t key = (size_t)slot * (size_t)max_blocks_ + (size_t)block;
+        uint8_t* blk = map_ + key * blk_b;
+        copy_token(blk);
+        if (local == 3) block_writes_++;
+        return;
+    }
+    pending_block_[(size_t)slot] = block;
+    uint8_t* base = pending_buf_.data() + (size_t)slot * blk_b;
+    copy_token(base);
+    if (local == 3) {
+        const uint64_t key = (uint64_t)slot * (uint64_t)max_blocks_ + (uint64_t)block;
+        const uint64_t off = key * (uint64_t)blk_b;
+        size_t done = 0;
+        while (done < blk_b) {
+            ssize_t w = ::pwrite(fd_kv_, base + done, blk_b - done, (off_t)(off + done));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("kv block pwrite failed: ") + strerror(errno));
+            }
+            done += (size_t)w;
+        }
+        const uint64_t h = key * 0x9E3779B97F4A7C15ull;
+        const size_t idx = (size_t)((h >> 32) ^ h) & (size_t)(cache_blocks_ - 1);
+        if (cache_key_[idx] != key) {
+            std::memcpy(cache_buf_.data() + idx * blk_b, base, blk_b);
+            cache_key_[idx] = key;
+        }
+        block_writes_++;
+        pending_block_[(size_t)slot] = -1;
+    }
+}
+
+void KvDiskStore::append_range_q8(int slot, int64_t pos0, int n, const int8_t* k_q,
+                                  const int8_t* v_q, const uint16_t* k_scale,
+                                  const uint16_t* v_scale) {
+    if (n <= 0) return;
+    if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv append_range_q8: bad slot");
+    if (!q8_) throw std::runtime_error("kv append_range_q8: store not in q8 mode");
+    if (pos0 < 0 || pos0 + n > (int64_t)max_blocks_ * 4)
+        throw std::runtime_error("kv append_range_q8: context exceeds max_blocks");
+    if (backend_ == Backend::Disk) {
+        for (int t = 0; t < n; ++t)
+            append_token_q8(slot, pos0 + t, k_q + (size_t)t * kv_dim_,
+                            v_q + (size_t)t * kv_dim_, k_scale + (size_t)t * kv_heads_ * 8,
+                            v_scale + (size_t)t * kv_heads_ * 8);
+        return;
+    }
+    const size_t hb = (size_t)kv_dim_;
+    const size_t plane = (size_t)4 * kv_dim_;
+    const size_t sc = (size_t)kv_heads_ * 8;
+    const size_t sb = sc * sizeof(uint16_t);
+    const size_t blk_b = (size_t)block_bytes_;
+    for (int t = 0; t < n; ++t) {
+        const int64_t pos = pos0 + t;
+        const int64_t block = pos / 4;
+        const int local = (int)(pos % 4);
+        const size_t key = (size_t)slot * (size_t)max_blocks_ + (size_t)block;
+        uint8_t* blk = map_ + key * blk_b;
+        std::memcpy(blk + (size_t)local * hb, k_q + (size_t)t * kv_dim_, hb);
+        std::memcpy(blk + plane + (size_t)local * hb, v_q + (size_t)t * kv_dim_, hb);
+        const size_t sbase = (size_t)8 * kv_dim_ + (size_t)local * 2 * sb;
+        std::memcpy(blk + sbase, k_scale + (size_t)t * sc, sb);
+        std::memcpy(blk + sbase + sb, v_scale + (size_t)t * sc, sb);
+        if (local == 3) block_writes_++;
+    }
+}
+
+void KvDiskStore::read_sequential_q8(int slot, int64_t first, int n, int8_t* k_out,
+                                     int8_t* v_out, uint16_t* k_scale_out,
+                                     uint16_t* v_scale_out) {
+    if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv read_seq_q8: bad slot");
+    if (!q8_) throw std::runtime_error("kv read_seq_q8: store not in q8 mode");
+    const size_t hb = (size_t)kv_dim_;
+    const size_t plane = (size_t)4 * kv_dim_;
+    const size_t sc = (size_t)kv_heads_ * 8;
+    const size_t sb = sc * sizeof(uint16_t);
+    const size_t blk_b = (size_t)block_bytes_;
+    auto copy_tok = [&](const uint8_t* blk, int local, int i) {
+        std::memcpy(k_out + (size_t)i * kv_dim_, blk + (size_t)local * hb, hb);
+        std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane + (size_t)local * hb, hb);
+        const size_t sbase = (size_t)8 * kv_dim_ + (size_t)local * 2 * sb;
+        std::memcpy(k_scale_out + (size_t)i * sc, blk + sbase, sb);
+        std::memcpy(v_scale_out + (size_t)i * sc, blk + sbase + sb, sb);
+    };
+    if (backend_ != Backend::Disk) {
+        const size_t slot_base = (size_t)slot * (size_t)max_blocks_;
+        for (int i = 0; i < n; ++i) {
+            const int64_t t = first + i;
+            if (t < 0 || t / 4 >= max_blocks_)
+                throw std::runtime_error("kv read_seq_q8: out of range");
+            const uint8_t* blk = map_ + (slot_base + (size_t)(t / 4)) * blk_b;
+            copy_tok(blk, (int)(t % 4), i);
+        }
+        return;
+    }
+    int64_t loaded_block = -1;
+    const uint8_t* block_ptr = nullptr;
+    for (int i = 0; i < n; ++i) {
+        const int64_t t = first + i;
+        if (t < 0 || t / 4 >= max_blocks_)
+            throw std::runtime_error("kv read_seq_q8: out of range");
+        const int64_t block = t / 4;
+        if (block != loaded_block) {
+            if (pending_block_[(size_t)slot] == block)
+                block_ptr = pending_buf_.data() + (size_t)slot * blk_b;
+            else
+                block_ptr = load_block(slot, block);
+            loaded_block = block;
+        }
+        copy_tok(block_ptr, (int)(t % 4), i);
+    }
+}
+
+void KvDiskStore::gather_q8(int slot, const int32_t* tokens, int n, int8_t* k_out,
+                            int8_t* v_out, uint16_t* k_scale_out, uint16_t* v_scale_out) {
+    if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv gather_q8: bad slot");
+    if (!q8_) throw std::runtime_error("kv gather_q8: store not in q8 mode");
+    const size_t hb = (size_t)kv_dim_;
+    const size_t plane = (size_t)4 * kv_dim_;
+    const size_t sc = (size_t)kv_heads_ * 8;
+    const size_t sb = sc * sizeof(uint16_t);
+    const size_t blk_b = (size_t)block_bytes_;
+    const int64_t key_base = (uint64_t)slot * (uint64_t)max_blocks_;
+    auto copy_tok = [&](const uint8_t* blk, int local, int i) {
+        std::memcpy(k_out + (size_t)i * kv_dim_, blk + (size_t)local * hb, hb);
+        std::memcpy(v_out + (size_t)i * kv_dim_, blk + plane + (size_t)local * hb, hb);
+        const size_t sbase = (size_t)8 * kv_dim_ + (size_t)local * 2 * sb;
+        std::memcpy(k_scale_out + (size_t)i * sc, blk + sbase, sb);
+        std::memcpy(v_scale_out + (size_t)i * sc, blk + sbase + sb, sb);
+    };
+    if (backend_ != Backend::Disk) {
+        const int64_t slot_base = (size_t)slot * (size_t)max_blocks_;
+        for (int i = 0; i < n; ++i) {
+            const int64_t t = tokens[i];
+            if (t < 0) throw std::runtime_error("kv gather_q8: negative token index");
+            const int64_t block = t / 4;
+            if (block >= max_blocks_) throw std::runtime_error("kv gather_q8: token out of range");
+            const uint8_t* blk = map_ + (size_t)(slot_base + block) * blk_b;
+            copy_tok(blk, (int)(t % 4), i);
+        }
+        cache_hits_ += (uint64_t)n;
+        return;
+    }
+    const uint64_t kub = (uint64_t)key_base;
+    const size_t mask = (size_t)(cache_blocks_ - 1);
+    auto cache_idx = [&](uint64_t key) -> size_t {
+        const uint64_t h = key * 0x9E3779B97F4A7C15ull;
+        return (size_t)((h >> 32) ^ h) & mask;
+    };
+    struct Src { uint64_t key; int local; bool hit; const uint8_t* ptr; };
+    std::vector<Src> src((size_t)n);
+    std::vector<uint64_t> misses;
+    for (int i = 0; i < n; ++i) {
+        const int64_t t = tokens[i];
+        if (t < 0) throw std::runtime_error("kv gather_q8: negative token index");
+        const int64_t block = t / 4;
+        if (block >= max_blocks_) throw std::runtime_error("kv gather_q8: token out of range");
+        const uint64_t key = kub + (uint64_t)block;
+        const int local = (int)(t % 4);
+        if (pending_block_[(size_t)slot] == block) {
+            src[(size_t)i] = {key, local, true,
+                              pending_buf_.data() + (size_t)slot * blk_b};
+        } else {
+            const size_t ci = cache_idx(key);
+            if (cache_key_[ci] == key) {
+                cache_hits_++;
+                src[(size_t)i] = {key, local, true, cache_buf_.data() + ci * blk_b};
+            } else {
+                src[(size_t)i] = {key, local, false, nullptr};
+                misses.push_back(key);
+            }
+        }
+    }
+    if (!misses.empty()) {
+        std::sort(misses.begin(), misses.end());
+        misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
+        const int nm = (int)misses.size();
+        cache_misses_ += (uint64_t)nm;
+        file_reads_ += (uint64_t)nm;
+        std::vector<uint8_t> tmp((size_t)nm * blk_b);
+        bool ok = false;
+        if (nm >= 8) {
+            struct io_uring ring;
+            constexpr unsigned kQ = 128;
+            if (io_uring_queue_init(kQ, &ring, 0) == 0) {
+                int submitted = 0, completed = 0;
+                bool failed = false;
+                while (completed < nm && !failed) {
+                    while (submitted < nm && submitted - completed < (int)kQ) {
+                        struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+                        if (!sqe) break;
+                        io_uring_prep_read(sqe, fd_kv_,
+                                           tmp.data() + (size_t)submitted * blk_b,
+                                           (unsigned)blk_b,
+                                           (off_t)(misses[(size_t)submitted] * (uint64_t)blk_b));
+                        io_uring_sqe_set_data64(sqe, (uint64_t)submitted);
+                        submitted++;
+                    }
+                    if (io_uring_submit(&ring) < 0) { failed = true; break; }
+                    struct io_uring_cqe* cqe = nullptr;
+                    if (io_uring_wait_cqe(&ring, &cqe) < 0) { failed = true; break; }
+                    if (cqe->res != (int)blk_b) failed = true;
+                    io_uring_cqe_seen(&ring, cqe);
+                    completed++;
+                }
+                io_uring_queue_exit(&ring);
+                ok = !failed;
+            }
+        }
+        if (!ok) {
+            for (int b = 0; b < nm; ++b)
+                pread_exact(fd_kv_, tmp.data() + (size_t)b * blk_b, blk_b,
+                            misses[(size_t)b] * (uint64_t)blk_b);
+        }
+        for (int i = 0; i < n; ++i) {
+            const Src& sref = src[(size_t)i];
+            const uint8_t* blk = sref.ptr;
+            if (!sref.hit) {
+                const int b = (int)(std::lower_bound(misses.begin(), misses.end(), sref.key) -
+                                    misses.begin());
+                blk = tmp.data() + (size_t)b * blk_b;
+            }
+            copy_tok(blk, sref.local, i);
+        }
+        for (int b = 0; b < nm; ++b) {
+            const size_t ci = cache_idx(misses[(size_t)b]);
+            if (cache_key_[ci] != misses[(size_t)b]) {
+                std::memcpy(cache_buf_.data() + ci * blk_b,
+                            tmp.data() + (size_t)b * blk_b, blk_b);
+                cache_key_[ci] = misses[(size_t)b];
+            }
+        }
+    } else {
+        for (int i = 0; i < n; ++i) copy_tok(src[(size_t)i].ptr, src[(size_t)i].local, i);
     }
 }
 

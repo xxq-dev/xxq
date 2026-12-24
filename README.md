@@ -4,9 +4,10 @@ A native C++/CUDA inference engine for **Qwen4-35B-A3B-EXL3** (Mia-AiLab `Qwen4-
 
 ## Features
 
-- **Original checkpoint, exact EXL3 math**: reads the Hugging Face `model-*.safetensors` shards and `ngram_embedding.safetensors` in place; fp16 KV cache, no extra weight/KV quantization.
+- **Original checkpoint, exact EXL3 math**: reads the Hugging Face `model-*.safetensors` shards and `ngram_embedding.safetensors` in place; no extra weight quantization.
+- **8-bit KV cache by default (opt-in FP16 exact)**: per-(token, KV-head, 32-dim block) symmetric INT8 K/V with FP16 scales (Q8_0-style), roughly half the KV footprint/bandwidth with near-lossless quality. Set `XXQ_KV_Q8=0` (or `XXQ_KV_FP16=1`) for the original FP16 KV exact-parity path.
 - **Low-VRAM operation**: experts are tiered across VRAM, pinned host RAM and the checkpoint files, so a ~29 GiB model runs on a 6 GiB GPU (tested on RTX 4050 Laptop 6 GB).
-- **Long context**: QSA sparse attention with RAM or disk KV, up to 1M context capacity (200K is the practical default).
+- **Long context**: QSA sparse attention with RAM or disk KV, up to 1M context capacity (200K is the practical default); default Q8 KV needs ~2.0 GiB at 200K.
 - **Exact greedy MTP speculative decoding**: opt-in with `--mtp 1`; byte-identical output to normal greedy decoding, with adaptive pause when acceptance is low.
 - **OpenAI / Anthropic compatible HTTP server**: `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, streaming, tools, prefix reuse, and a small built-in chat page at `/`. Text only; the vision tower in the checkpoint is not used.
 

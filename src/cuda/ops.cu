@@ -566,6 +566,210 @@ void store_half_planar_kv_kernel(const float* __restrict__ ksrc, const float* __
     __threadfence_system();
 }
 
+// --- opt-in int8 KV helpers ---
+template <bool SRC_HALF>
+__global__ __launch_bounds__(128)
+void quantize_kv_head_kernel(const void* __restrict__ k_src, const void* __restrict__ v_src,
+                             int8_t* __restrict__ kq, int8_t* __restrict__ vq,
+                             uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
+                             int m, int kv_dim, int kv_heads) {
+    const int t = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    if (t >= m || h >= kv_heads) return;
+    const int tid = (int)threadIdx.x;
+    const size_t base = (size_t)t * (size_t)kv_dim + (size_t)h * 256;
+    float kv[2], vv[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int d = tid + j * 128;
+        float k, v;
+        if constexpr (SRC_HALF) {
+            k = f16v(reinterpret_cast<const uint16_t*>(k_src)[base + (size_t)d]);
+            v = f16v(reinterpret_cast<const uint16_t*>(v_src)[base + (size_t)d]);
+        } else {
+            k = hval(reinterpret_cast<const float*>(k_src)[base + (size_t)d]);
+            v = hval(reinterpret_cast<const float*>(v_src)[base + (size_t)d]);
+        }
+        kv[j] = k;
+        vv[j] = v;
+    }
+    const int warp = tid >> 5, lane = tid & 31;
+    float mk0 = fabsf(kv[0]), mk1 = fabsf(kv[1]);
+    float mv0 = fabsf(vv[0]), mv1 = fabsf(vv[1]);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mk0 = fmaxf(mk0, __shfl_down_sync(0xffffffffu, mk0, off));
+        mk1 = fmaxf(mk1, __shfl_down_sync(0xffffffffu, mk1, off));
+        mv0 = fmaxf(mv0, __shfl_down_sync(0xffffffffu, mv0, off));
+        mv1 = fmaxf(mv1, __shfl_down_sync(0xffffffffu, mv1, off));
+    }
+    __shared__ float redk[8], redv[8];
+    __shared__ uint16_t sh_sk[8], sh_sv[8];
+    if (lane == 0) {
+        redk[warp] = mk0;
+        redk[warp + 4] = mk1;
+        redv[warp] = mv0;
+        redv[warp + 4] = mv1;
+    }
+    __syncthreads();
+    if (tid < 8) {
+        const float ak = redk[tid], av = redv[tid];
+        sh_sk[tid] = f16b((ak > 0.0f) ? (ak / 127.0f) : 0.0f);
+        sh_sv[tid] = f16b((av > 0.0f) ? (av / 127.0f) : 0.0f);
+        const size_t sbase = ((size_t)t * (size_t)kv_heads + (size_t)h) * 8;
+        k_scale[sbase + (size_t)tid] = sh_sk[tid];
+        v_scale[sbase + (size_t)tid] = sh_sv[tid];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int d = tid + j * 128;
+        const int bidx = warp + j * 4;
+        const float sk = f16v(sh_sk[bidx]), sv = f16v(sh_sv[bidx]);
+        int qk = 0, qv = 0;
+        if (sk > 0.0f) {
+            qk = (int)rintf(kv[j] * (1.0f / sk));
+            qk = max(-127, min(127, qk));
+        }
+        if (sv > 0.0f) {
+            qv = (int)rintf(vv[j] * (1.0f / sv));
+            qv = max(-127, min(127, qv));
+        }
+        kq[base + (size_t)d] = (int8_t)qk;
+        vq[base + (size_t)d] = (int8_t)qv;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void store_q8_planar_token_kernel(const int8_t* __restrict__ k_row,
+                                  const int8_t* __restrict__ v_row,
+                                  const uint16_t* __restrict__ k_scale,
+                                  const uint16_t* __restrict__ v_scale,
+                                  uint8_t* __restrict__ blk, int loc, int kv_dim,
+                                  int kv_heads) {
+    const int tid = (int)threadIdx.x;
+    const int nvec = kv_dim / 4;
+    const uint32_t* ks32 = reinterpret_cast<const uint32_t*>(k_row);
+    const uint32_t* vs32 = reinterpret_cast<const uint32_t*>(v_row);
+    uint32_t* kd = reinterpret_cast<uint32_t*>(blk + (size_t)loc * kv_dim);
+    uint32_t* vd = reinterpret_cast<uint32_t*>(blk + (size_t)4 * kv_dim + (size_t)loc * kv_dim);
+    if (tid < nvec) kd[tid] = ks32[tid];
+    if (tid < nvec) vd[tid] = vs32[tid];
+    const int sc = kv_heads * 8;
+    const size_t sbase = (size_t)8 * kv_dim + (size_t)loc * (size_t)sc * 4;
+    if (tid < sc) {
+        reinterpret_cast<uint16_t*>(blk + sbase)[tid] = k_scale[tid];
+        reinterpret_cast<uint16_t*>(blk + sbase + (size_t)sc * 2)[tid] = v_scale[tid];
+    }
+    __threadfence_system();
+}
+
+__global__ __launch_bounds__(64)
+void kv_gather_planar_q8_kernel(const uint8_t* __restrict__ kv_map, int64_t slot_block_base,
+                                const int32_t* __restrict__ indices, int n_tokens,
+                                int8_t* __restrict__ k_out, int8_t* __restrict__ v_out,
+                                uint16_t* __restrict__ k_scale_out,
+                                uint16_t* __restrict__ v_scale_out, int kv_dim, int kv_heads) {
+    const int ti = (int)blockIdx.x;
+    if (ti >= n_tokens) return;
+    const int t = indices ? indices[ti] : ti;
+    const int block = t >> 2;
+    const int loc = t & 3;
+    const int sc = kv_heads * 8;
+    const size_t block_bytes = (size_t)8 * kv_dim + (size_t)16 * sc;
+    const uint8_t* blk = kv_map + (size_t)(slot_block_base + (int64_t)block) * block_bytes;
+    const uint4* ksrc = reinterpret_cast<const uint4*>(blk + (size_t)loc * kv_dim);
+    const uint4* vsrc = reinterpret_cast<const uint4*>(blk + (size_t)4 * kv_dim + (size_t)loc * kv_dim);
+    uint4* kdst = reinterpret_cast<uint4*>(k_out + (size_t)ti * kv_dim);
+    uint4* vdst = reinterpret_cast<uint4*>(v_out + (size_t)ti * kv_dim);
+    const int nvec = kv_dim / 16;
+    const int tid = (int)threadIdx.x;
+    if (tid < nvec) kdst[tid] = ksrc[tid];
+    else if (tid < 2 * nvec) vdst[tid - nvec] = vsrc[tid - nvec];
+    const size_t sbase = (size_t)8 * kv_dim + (size_t)loc * (size_t)sc * 4;
+    if (tid < sc) {
+        k_scale_out[(size_t)ti * sc + tid] = reinterpret_cast<const uint16_t*>(blk + sbase)[tid];
+        v_scale_out[(size_t)ti * sc + tid] =
+            reinterpret_cast<const uint16_t*>(blk + sbase + (size_t)sc * 2)[tid];
+    }
+}
+
+__global__ __launch_bounds__(256)
+void attn_scores_q8_gqa_kernel(const float* __restrict__ q, const int8_t* __restrict__ kq_cache,
+                               const uint16_t* __restrict__ k_scale,
+                               const int32_t* __restrict__ indices, int n_tokens, int kv_dim,
+                               int n_q_heads, int n_kv_heads, int head_dim, float scale,
+                               float* __restrict__ scores) {
+    const int ti = (int)blockIdx.x;
+    const int kvh = (int)blockIdx.y;
+    if (ti >= n_tokens) return;
+    const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+    const int group = n_q_heads / n_kv_heads;
+    if (warp >= group || head_dim != 256 || group != 8) return;
+    const int t = indices ? indices[ti] : ti;
+    __shared__ int8_t sh_k[256];
+    __shared__ float sh_sk[8];
+    const int8_t* kr = kq_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+    sh_k[threadIdx.x] = kr[threadIdx.x];
+    if (threadIdx.x < 8)
+        sh_sk[threadIdx.x] = f16v(k_scale[((size_t)t * n_kv_heads + kvh) * 8 + threadIdx.x]);
+    __syncthreads();
+    const int h = kvh * group + warp;
+    const float* qr = q + (size_t)h * head_dim;
+    float dot = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        const int d = lane + i * 32;
+        dot = fmaf((float)sh_k[d] * qr[d], sh_sk[i], dot);
+    }
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+    if (lane == 0) scores[(size_t)h * n_tokens + ti] = dot * scale;
+}
+
+__global__ void attn_scores_q8_kernel(const float* __restrict__ q,
+                                      const int8_t* __restrict__ kq_cache,
+                                      const uint16_t* __restrict__ k_scale,
+                                      const int32_t* __restrict__ indices, int n_tokens,
+                                      int kv_dim, int n_q_heads, int n_kv_heads, int head_dim,
+                                      float scale, float* __restrict__ scores) {
+    int ti = (int)blockIdx.x;
+    int h = (int)blockIdx.y;
+    if (ti >= n_tokens) return;
+    int t = indices ? indices[ti] : ti;
+    int group = n_q_heads / n_kv_heads;
+    int kvh = h / group;
+    const float* qr = q + (size_t)h * head_dim;
+    const int8_t* kr = kq_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+    const uint16_t* ks = k_scale + ((size_t)t * n_kv_heads + kvh) * 8;
+    float dot = 0.0f;
+    for (int d = (int)threadIdx.x; d < head_dim; d += (int)blockDim.x)
+        dot = fmaf(qr[d] * (float)kr[d], f16v(ks[d >> 5]), dot);
+    for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+    if (threadIdx.x == 0) scores[(size_t)h * n_tokens + ti] = dot * scale;
+}
+
+__global__ void attn_pv_q8_kernel(const float* __restrict__ probs,
+                                  const int8_t* __restrict__ vq_cache,
+                                  const uint16_t* __restrict__ v_scale,
+                                  const int32_t* __restrict__ indices, int n_tokens,
+                                  int kv_dim, int n_q_heads, int n_kv_heads, int head_dim,
+                                  float* __restrict__ out_pre) {
+    int h = (int)blockIdx.x;
+    int d = (int)blockIdx.y * (int)blockDim.x + (int)threadIdx.x;
+    if (h >= n_q_heads || d >= head_dim) return;
+    int group = n_q_heads / n_kv_heads;
+    int kvh = h / group;
+    const int bidx = d >> 5;
+    const float* pr = probs + (size_t)h * n_tokens;
+    float sum = 0.0f;
+    for (int i = 0; i < n_tokens; ++i) {
+        int t = indices ? indices[i] : i;
+        const int8_t* vr = vq_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+        const float vs = f16v(v_scale[((size_t)t * n_kv_heads + kvh) * 8 + bidx]);
+        sum = fmaf(pr[i], (float)vr[d] * vs, sum);
+    }
+    out_pre[(size_t)h * head_dim + d] = hval(sum);
+}
+
 // Copy selected KV rows straight from a host-mapped planar KV store into contiguous device
 // gather buffers. One CTA per selected token; threads 0..63 move each 1 KiB half-row as uint4.
 __global__ __launch_bounds__(128)
@@ -1440,6 +1644,75 @@ void kv_gather_planar(const uint16_t* kv_map, int64_t slot_block_base, const int
     kv_gather_planar_kernel<<<n_tokens, 128, 0, s>>>(kv_map, slot_block_base, indices, n_tokens,
                                                       k_out, v_out, kv_dim);
     check_cuda(cudaGetLastError(), "kv_gather_planar");
+}
+void quantize_kv_half_to_q8(const uint16_t* k_rows, const uint16_t* v_rows, int8_t* kq,
+                            int8_t* vq, uint16_t* k_scale, uint16_t* v_scale, int m, int kv_dim,
+                            int kv_heads, cudaStream_t s) {
+    if (m <= 0) return;
+    if (kv_dim != kv_heads * 256)
+        throw std::runtime_error("quantize_kv_half_to_q8: bad kv shape");
+    quantize_kv_head_kernel<true><<<dim3((unsigned)m, (unsigned)kv_heads, 1), 128, 0, s>>>(
+        k_rows, v_rows, kq, vq, k_scale, v_scale, m, kv_dim, kv_heads);
+    check_cuda(cudaGetLastError(), "quantize_kv_half_to_q8");
+}
+
+void quantize_kv_f32_to_q8(const float* k_rows, const float* v_rows, int8_t* kq, int8_t* vq,
+                           uint16_t* k_scale, uint16_t* v_scale, int m, int kv_dim, int kv_heads,
+                           cudaStream_t s) {
+    if (m <= 0) return;
+    if (kv_dim != kv_heads * 256)
+        throw std::runtime_error("quantize_kv_f32_to_q8: bad kv shape");
+    quantize_kv_head_kernel<false><<<dim3((unsigned)m, (unsigned)kv_heads, 1), 128, 0, s>>>(
+        k_rows, v_rows, kq, vq, k_scale, v_scale, m, kv_dim, kv_heads);
+    check_cuda(cudaGetLastError(), "quantize_kv_f32_to_q8");
+}
+
+void store_q8_planar_token(const int8_t* k_row, const int8_t* v_row, const uint16_t* k_scale,
+                           const uint16_t* v_scale, void* kv_block, int loc, int kv_dim,
+                           int kv_heads, cudaStream_t s) {
+    if (kv_dim != kv_heads * 256)
+        throw std::runtime_error("store_q8_planar_token: bad kv shape");
+    store_q8_planar_token_kernel<<<1, 128, 0, s>>>(
+        k_row, v_row, k_scale, v_scale, reinterpret_cast<uint8_t*>(kv_block), loc, kv_dim,
+        kv_heads);
+    check_cuda(cudaGetLastError(), "store_q8_planar_token");
+}
+
+void kv_gather_planar_q8(const void* kv_map, int64_t slot_block_base, const int32_t* indices,
+                         int n_tokens, int8_t* k_out, int8_t* v_out, uint16_t* k_scale_out,
+                         uint16_t* v_scale_out, int kv_dim, int kv_heads, cudaStream_t s) {
+    if (n_tokens <= 0) return;
+    if (kv_dim != kv_heads * 256)
+        throw std::runtime_error("kv_gather_planar_q8: bad kv shape");
+    kv_gather_planar_q8_kernel<<<n_tokens, 64, 0, s>>>(
+        reinterpret_cast<const uint8_t*>(kv_map), slot_block_base, indices, n_tokens, k_out, v_out,
+        k_scale_out, v_scale_out, kv_dim, kv_heads);
+    check_cuda(cudaGetLastError(), "kv_gather_planar_q8");
+}
+
+void attn_scores_q8(const float* q, const int8_t* kq_cache, const uint16_t* k_scale,
+                    const int32_t* indices, int n_tokens, int kv_dim, int n_q_heads,
+                    int n_kv_heads, int head_dim, float scale, float* scores, cudaStream_t s) {
+    if (head_dim == 256 && n_q_heads == 16 && n_kv_heads == 2) {
+        dim3 grid((unsigned)n_tokens, (unsigned)n_kv_heads);
+        attn_scores_q8_gqa_kernel<<<grid, 256, 0, s>>>(q, kq_cache, k_scale, indices, n_tokens,
+                                                       kv_dim, n_q_heads, n_kv_heads, head_dim,
+                                                       scale, scores);
+    } else {
+        dim3 grid((unsigned)n_tokens, (unsigned)n_q_heads);
+        attn_scores_q8_kernel<<<grid, 32, 0, s>>>(q, kq_cache, k_scale, indices, n_tokens, kv_dim,
+                                                  n_q_heads, n_kv_heads, head_dim, scale, scores);
+    }
+    check_cuda(cudaGetLastError(), "attn_scores_q8");
+}
+
+void attn_pv_q8(const float* probs, const int8_t* vq_cache, const uint16_t* v_scale,
+                const int32_t* indices, int n_tokens, int kv_dim, int n_q_heads, int n_kv_heads,
+                int head_dim, float* out_pre_half, cudaStream_t s) {
+    dim3 grid((unsigned)n_q_heads, (unsigned)((head_dim + 255) / 256));
+    attn_pv_q8_kernel<<<grid, 256, 0, s>>>(probs, vq_cache, v_scale, indices, n_tokens, kv_dim,
+                                           n_q_heads, n_kv_heads, head_dim, out_pre_half);
+    check_cuda(cudaGetLastError(), "attn_pv_q8");
 }
 void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s) {
     pool_mean4_kernel<<<1, 128, 0, s>>>(raw_block, mean_rounded, dim);

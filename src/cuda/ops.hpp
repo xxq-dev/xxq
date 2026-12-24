@@ -91,6 +91,27 @@ void store_half_planar_kv(const float* k_src, const float* v_src, uint16_t* k_ds
                           uint16_t* v_dst, int kv_dim, cudaStream_t s = 0);
 void kv_gather_planar(const uint16_t* kv_map, int64_t slot_block_base, const int32_t* indices,
                       int n_tokens, uint16_t* k_out, uint16_t* v_out, int kv_dim, cudaStream_t s = 0);
+// Opt-in int8 KV helpers (per token, per kv-head: symmetric absmax scale, K/V round from half).
+// kv_dim must be kv_heads * 256; token-major rows are kv_dim bytes for K/V and kv_heads floats
+// for scales. Planar blocks are [4xK int8][4xV int8][4x(K f32 scales, V f32 scales)].
+void quantize_kv_half_to_q8(const uint16_t* k_rows, const uint16_t* v_rows, int8_t* kq,
+                            int8_t* vq, uint16_t* k_scale, uint16_t* v_scale, int m, int kv_dim,
+                            int kv_heads, cudaStream_t s = 0);
+void quantize_kv_f32_to_q8(const float* k_rows, const float* v_rows, int8_t* kq, int8_t* vq,
+                           uint16_t* k_scale, uint16_t* v_scale, int m, int kv_dim, int kv_heads,
+                           cudaStream_t s = 0);
+void store_q8_planar_token(const int8_t* k_row, const int8_t* v_row, const uint16_t* k_scale,
+                           const uint16_t* v_scale, void* kv_block, int loc, int kv_dim,
+                           int kv_heads, cudaStream_t s = 0);
+void kv_gather_planar_q8(const void* kv_map, int64_t slot_block_base, const int32_t* indices,
+                         int n_tokens, int8_t* k_out, int8_t* v_out, uint16_t* k_scale_out,
+                         uint16_t* v_scale_out, int kv_dim, int kv_heads, cudaStream_t s = 0);
+void attn_scores_q8(const float* q, const int8_t* kq_cache, const uint16_t* k_scale,
+                    const int32_t* indices, int n_tokens, int kv_dim, int n_q_heads,
+                    int n_kv_heads, int head_dim, float scale, float* scores, cudaStream_t s = 0);
+void attn_pv_q8(const float* probs, const int8_t* vq_cache, const uint16_t* v_scale,
+                const int32_t* indices, int n_tokens, int kv_dim, int n_q_heads, int n_kv_heads,
+                int head_dim, float* out_pre_half, cudaStream_t s = 0);
 void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s = 0);
 void qsa_block_scores(const float* q_idx, const uint16_t* pooled, int nb, int ih, int id, float scale,
                       float* scores, cudaStream_t s = 0);

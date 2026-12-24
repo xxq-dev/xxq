@@ -54,10 +54,10 @@ The server handles one generation at a time (later requests wait in a queue). Fo
 The checkpoint is about 29 GiB, so experts are cached/streamed across VRAM, pinned host RAM and the checkpoint files:
 
 - **Chat / short context**: `--experts 0 --ram-experts 0` auto-sizes both caches from free VRAM and available RAM.
-- **200K context**: fp16 KV uses roughly 3.8 GiB. On a 14–16 GiB RAM machine, keep the default `--max-context 200000` with auto caches.
-- **Longer context**: up to 1M tokens fits a disk/mmap KV file (roughly 20 GiB at 1M). `XXQ_KV_MODE=disk` forces a disk KV file; the default `auto` picks RAM when it fits. Long prefills on a 6 GiB GPU are slow and read a lot of expert data from disk; 200K is the practical target.
+- **200K context**: default INT8 KV uses roughly 2.1 GiB; opt-in FP16 KV uses roughly 3.8 GiB. On a 14–16 GiB RAM machine, keep the default `--max-context 200000` with auto caches.
+- **Longer context**: up to 1M tokens fits a disk/mmap KV file (roughly 11 GiB at 1M with default INT8 KV, ~20 GiB with FP16 KV). `XXQ_KV_MODE=disk` forces a disk KV file; the default `auto` picks RAM when it fits. Long prefills on a 6 GiB GPU are slow and read a lot of expert data from disk; 200K is the practical target.
 
-KV is fp16 with no extra quantization. Useful environment overrides: `XXQ_KV_MODE=ram|disk|mmap|auto`, `XXQ_KV_FILE=/path/kv.bin`, `XXQ_RAM_RESERVE_MB=N`, `XXQ_EXPERT_NO_ODIRECT=1` (buffered reads everywhere), `XXQ_EXPERT_ODIRECT_ALWAYS=1` (O_DIRECT also for short prefills). The launcher also preserves other `XXQ_*` engine/server settings.
+KV is INT8 (symmetric per-token, per-KV-head, per-32-dim block with FP16 scales) by default: it halves KV memory/bandwidth and is statistically near-lossless, but it is not bit-exact. `XXQ_KV_Q8=0` or `XXQ_KV_FP16=1` restores the original FP16 KV path with exact greedy parity. Other useful environment overrides: `XXQ_KV_MODE=ram|disk|mmap|auto`, `XXQ_KV_FILE=/path/kv.bin`, `XXQ_RAM_RESERVE_MB=N`, `XXQ_EXPERT_NO_ODIRECT=1` (buffered reads everywhere), `XXQ_EXPERT_ODIRECT_ALWAYS=1` (O_DIRECT also for short prefills), `XXQ_HC_TC=0` (disable tensor-core HC fast path in INT8 KV mode), `XXQ_HC_FP16_ACC=1` (K-blocked FP16 accumulation in HC), and `XXQ_QSA_ATTN_PROFILE=1` (attention kernel timing). The launcher also preserves other `XXQ_*` engine/server settings.
 
 ## 4. MTP speculative decoding
 

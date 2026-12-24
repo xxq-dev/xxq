@@ -16,6 +16,17 @@ void raw_gemm_up_mixed(const uint16_t* w, bool bf16, const float* x, const float
 void hc_rmsnorm_inject_fused(const float* streams, const void* wnorm, bool wn_bf16,
                              const void* winj, bool wi_bf16, float* normed, float* dinj,
                              int m, float eps, cudaStream_t s = 0);
+// Tensor-core HC path helpers (fixed H=4, D=2048, rank=256). Weight conversion BF16->F16
+// into caller scratch, RMSNorm+inject writing half normed scratch, down+silu, fused up+mixed.
+void hc_tc_convert_weight(const void* src, bool src_bf16, void* dst, int num_elems,
+                          cudaStream_t s = 0);
+void hc_tc_rmsnorm_inject_half(const float* streams, int m, const void* wnorm, bool wn_bf16,
+                               const void* winj, bool wi_bf16, void* normed16, float* dinj,
+                               float eps, cudaStream_t s = 0);
+void hc_tc_down_silu(const void* normed16, const void* down16, void* dm16, int m,
+                     bool fp16_accum, cudaStream_t s = 0);
+void hc_tc_up_mixed(const void* dm16, const void* up16, const void* normed16, float* mixed,
+                    int m, bool fp16_accum, cudaStream_t s = 0);
 
 // Single-row raw F16/BF16 row-major matvec (decode path): one warp per output row, vectorized
 // 8-element uint4 weight loads, fp32 accumulation. Requires n_in % 8 == 0 and 16B-aligned w/x.
@@ -70,6 +81,11 @@ void mtp_add_broadcast_batch(const float* h, const float* emb, float* out, int m
 // Store m fp16 K/V rows (row-major [m][kv_dim]) into a planar host-mapped block KV map at pos0.
 void store_kv_planar_batch(const void* k_rows, const void* v_rows, void* kv_map, int64_t pos0,
                            int m, int kv_dim, cudaStream_t s = 0);
+// Store m int8 K/V rows + per-(token,kv-head) f32 scales into a planar q8 block KV map at pos0.
+void store_kv_planar_batch_q8(const int8_t* k_rows, const int8_t* v_rows,
+                              const uint16_t* k_scales, const uint16_t* v_scales, void* kv_map,
+                              int64_t pos0, int m, int kv_dim, int kv_heads,
+                              cudaStream_t s = 0);
 // Advance PLE conv state only (no stream/gated output) using a token's normed vector.
 void ple_conv_push(uint16_t* state, const float* normed, int channels, int win, cudaStream_t s = 0);
 // Capture half-rounded raw indexer rows from qk_all (stride qk_stride, offset ih*id) for verify replay.
@@ -112,6 +128,20 @@ void ple_conv_chunk(const uint16_t* conv_w, uint16_t* state, const float* normed
 void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16_t* v_buf,
                          const int32_t* indices, const int32_t* ntok, int m, int nmax,
                          float* o_pre, float* tmp_probs, int kv_dim, cudaStream_t s = 0);
+// Opt-in int8 KV variant: token-major int8 K/V buffers + f16 per-(token,kv-head,32-dim-block) scales.
+void qsa_batch_attention_q8(const float* qrope, const int8_t* kq_buf, const uint16_t* k_scale,
+                            const int8_t* vq_buf, const uint16_t* v_scale, const int32_t* indices,
+                            const int32_t* ntok, int m, int nmax, float* o_pre, float* tmp_probs,
+                            int kv_dim, int kv_heads, cudaStream_t s = 0);
+// Tensor-core q8 QK^T score kernel (transposed m16n8k16: 16 keys x 8 q heads per warp tile).
+void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const float* k_scale,
+                            const int32_t* indices, const int32_t* ntok, int m, int nmax,
+                            float* scores, int kv_dim, float scale, int split, int kv_heads,
+                            cudaStream_t s = 0);
+void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const uint16_t* k_scale_bits,
+                            const int32_t* indices, const int32_t* ntok, int m, int nmax,
+                            float* scores, int kv_dim, float scale, int split, int kv_heads,
+                            cudaStream_t s = 0);
 
 // Single-query (decode) variant of qsa_batch_attention; indices may be null (token index = ti), and
 // n_tokens is a host scalar written to a device scratch int so kernels can read it. tmp_probs must

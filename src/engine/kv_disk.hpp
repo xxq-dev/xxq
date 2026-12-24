@@ -20,7 +20,8 @@ public:
 
     enum class Backend { Disk, Ram, Mmap };
     void open(const std::string& kv_path, int n_slots, int kv_dim, int64_t max_context_tokens,
-              int pooled_dim, int cache_blocks = 8192, const std::string& backend = "disk");
+              int pooled_dim, int cache_blocks = 8192, const std::string& backend = "disk",
+              bool q8 = false, int kv_heads = 0);
     void close();
     // Clear logical session state and truncate backing files; clears pending/cached blocks.
     void reset_session();
@@ -30,7 +31,9 @@ public:
     int64_t max_blocks() const { return max_blocks_; }
     int64_t block_bytes() const { return block_bytes_; }
     int kv_dim() const { return kv_dim_; }
+    int kv_heads() const { return kv_heads_; }
     int slot_count() const { return n_slots_; }
+    bool q8() const { return q8_; }
     Backend backend() const { return backend_; }
     const char* backend_name() const {
         return backend_ == Backend::Ram ? "ram" : (backend_ == Backend::Mmap ? "mmap" : "disk");
@@ -44,6 +47,16 @@ public:
     // Append a contiguous token range [pos0, pos0+n) from host token-major K/V buffers. RAM/mmap
     // backends write straight into the mapped store without per-token syscall or block churn.
     void append_range(int slot, int64_t pos0, int n, const uint16_t* k_bits, const uint16_t* v_bits);
+    // Optional 8-bit KV mode (opt-in, per-token/per-kv-head/32-dim-block int8 + fp16 scales):
+    // block layout [4 x K(int8 kv_dim)][4 x V(int8 kv_dim)][4 x (K scales kv_heads*8 f16, V scales kv_heads*8 f16)].
+    void append_token_q8(int slot, int64_t token_pos, const int8_t* k_q, const int8_t* v_q,
+                         const uint16_t* k_scale, const uint16_t* v_scale);
+    void append_range_q8(int slot, int64_t pos0, int n, const int8_t* k_q, const int8_t* v_q,
+                         const uint16_t* k_scale, const uint16_t* v_scale);
+    void gather_q8(int slot, const int32_t* tokens, int n, int8_t* k_out, int8_t* v_out,
+                   uint16_t* k_scale_out, uint16_t* v_scale_out);
+    void read_sequential_q8(int slot, int64_t first, int n, int8_t* k_out, int8_t* v_out,
+                            uint16_t* k_scale_out, uint16_t* v_scale_out);
     // Write one completed block's pooled indexer key.
     void write_pooled(int slot, int64_t block, const uint16_t* pooled_bits);
     // Gather K/V rows for the given token indices into contiguous [n][kv_dim] buffers (row-major).
@@ -61,7 +74,8 @@ private:
     Backend backend_ = Backend::Disk;
     uint8_t* map_ = nullptr;
     size_t map_bytes_ = 0;
-    int n_slots_ = 0, kv_dim_ = 0, pooled_dim_ = 0;
+    int n_slots_ = 0, kv_dim_ = 0, pooled_dim_ = 0, kv_heads_ = 0;
+    bool q8_ = false;
     int64_t max_blocks_ = 0, block_bytes_ = 0, token_bytes_ = 0;
     std::vector<int64_t> pending_block_;
     std::vector<uint8_t> pending_buf_;
