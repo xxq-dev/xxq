@@ -1,4 +1,4 @@
-// xxq engine daemon / Strata external engine protocol server.
+// xxq engine daemon / xxq external engine protocol server.
 // usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N] [--mtp W] [--seed N]
 // Protocol: prints READY <max_context> stop; reads GEN <max_new> [key=value ...] <ids,ids,...>
 // and STOP / QUIT; streams T <id> lines then DONE <...>.

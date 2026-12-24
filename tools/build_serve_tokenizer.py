@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Build a Strata-compatible serve tokenizer directory from the Qwen4 HF tokenizer.json.
+"""Build an xxq-compatible serve tokenizer directory from the Qwen4 HF tokenizer.json.
 
 The HF tokenizer.json carries 248,044 base ranks plus 33 added special tokens; the model's vocab_size
 is 248,320, so ids 248,077..248,319 are reserved slots filled with unique placeholder strings here.
-Writes vocab.json, merges.txt, token_type.json, tokenizer.json (Strata pre= tokenizer metadata) and
+Writes vocab.json, merges.txt, token_type.json, tokenizer.json (xxq serve tokenizer metadata) and
 copies the chat template given with --template.
 
 usage: build_serve_tokenizer.py --model-dir DIR --template chat_template.jinja --out DIR
