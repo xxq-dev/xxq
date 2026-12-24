@@ -364,6 +364,18 @@ __global__ void silu_mul_half_kernel(const float* __restrict__ gate, const float
     float silu = hval(g * r);
     act[i] = hval(silu * u);
 }
+__global__ void silu_mul_half_h2h_kernel(const uint16_t* __restrict__ gate,
+                                        const uint16_t* __restrict__ up,
+                                        uint16_t* __restrict__ act, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = f16v(gate[i]), u = f16v(up[i]);
+    float e = hval(expf(-g));
+    float s = hval(1.0f + e);
+    float r = hval(1.0f / s);
+    float silu = hval(g * r);
+    act[i] = f16b(hval(silu * u));
+}
 
 __global__ void hc_mixed_kernel(const float* __restrict__ normed, const float* __restrict__ g,
                                 float* __restrict__ mixed, int H, int D) {
@@ -1562,6 +1574,11 @@ void gdn_recurrence(const float* conv_out, const float* g, const float* beta, ui
 void silu_mul_half(const float* gate, const float* up, float* act, int n, cudaStream_t s) {
     silu_mul_half_kernel<<<grid1(n, 256), 256, 0, s>>>(gate, up, act, n);
     check_cuda(cudaGetLastError(), "silu_mul_half");
+}
+void silu_mul_half_h2h(const uint16_t* gate, const uint16_t* up, uint16_t* act, int n,
+                       cudaStream_t s) {
+    silu_mul_half_h2h_kernel<<<grid1(n, 256), 256, 0, s>>>(gate, up, act, n);
+    check_cuda(cudaGetLastError(), "silu_mul_half_h2h");
 }
 void hc_mixed(const float* normed, const float* g, float* mixed, int H, int D, cudaStream_t s) {
     hc_mixed_kernel<<<grid1(D, 256), 256, 0, s>>>(normed, g, mixed, H, D);

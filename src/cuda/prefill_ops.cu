@@ -1138,9 +1138,9 @@ void gdn_recurrence_chunk_v3_kernel(const float* __restrict__ conv_out,
     const int kdim = nk * kd;
     const int channels = 2 * kdim + nv * vd;
     const int zn = nv * vd;
-    __shared__ float sh_q[8][128];
-    __shared__ float sh_k[8][128];
-    __shared__ float sh_v[8][128];
+    __shared__ alignas(16) float sh_q[8][128];
+    __shared__ alignas(16) float sh_k[8][128];
+    __shared__ alignas(16) float sh_v[8][128];
     __shared__ float sh_gh[8], sh_b[8];
     uint16_t* stg = state + (size_t)vh * 128 * 128;
     float s[128];
@@ -1166,19 +1166,36 @@ void gdn_recurrence_chunk_v3_kernel(const float* __restrict__ conv_out,
             const float gh = sh_gh[t];
             const float bh = sh_b[t];
             const float v_val = sh_v[t][tid];
+            const float* kp = sh_k[t];
+            const float* qp = sh_q[t];
             float dot = 0.0f;
 #pragma unroll
-            for (int k = 0; k < 128; ++k)
-                dot = __fmaf_rn(sh_k[t][k], s[k], dot);
+            for (int k = 0; k < 128; k += 4) {
+                const float4 kv = *reinterpret_cast<const float4*>(kp + k);
+                dot = __fmaf_rn(kv.x, s[k], dot);
+                dot = __fmaf_rn(kv.y, s[k + 1], dot);
+                dot = __fmaf_rn(kv.z, s[k + 2], dot);
+                dot = __fmaf_rn(kv.w, s[k + 3], dot);
+            }
             const float veff = v_val - dot * gh;
             float y = 0.0f;
 #pragma unroll
-            for (int k = 0; k < 128; ++k) {
-                const float kv = sh_k[t][k];
-                const float qv = sh_q[t][k];
-                const float ns = __fmaf_rn(s[k], gh, (kv * veff) * bh);
-                y = __fmaf_rn(qv, ns, y);
-                s[k] = f16v(f16b(ns));
+            for (int k = 0; k < 128; k += 4) {
+                const float4 kv = *reinterpret_cast<const float4*>(kp + k);
+                const float4 qv = *reinterpret_cast<const float4*>(qp + k);
+                const float n0 = __fmaf_rn(s[k], gh, (kv.x * veff) * bh);
+                const float n1 = __fmaf_rn(s[k + 1], gh, (kv.y * veff) * bh);
+                const float n2 = __fmaf_rn(s[k + 2], gh, (kv.z * veff) * bh);
+                const float n3 = __fmaf_rn(s[k + 3], gh, (kv.w * veff) * bh);
+                y = __fmaf_rn(qv.x, n0, y);
+                y = __fmaf_rn(qv.y, n1, y);
+                y = __fmaf_rn(qv.z, n2, y);
+                y = __fmaf_rn(qv.w, n3, y);
+                const __half2 h01 = __floats2half2_rn(n0, n1);
+                const __half2 h23 = __floats2half2_rn(n2, n3);
+                const float2 f01 = __half22float2(h01);
+                const float2 f23 = __half22float2(h23);
+                s[k] = f01.x; s[k + 1] = f01.y; s[k + 2] = f23.x; s[k + 3] = f23.y;
             }
             const float o = y * scale;
             core_out[(size_t)tg * zn + (size_t)vh * 128 + tid] =
@@ -3066,6 +3083,115 @@ void hc_rmsnorm_inject_half_kernel(const float* __restrict__ streams,
     }
 }
 
+__global__ __launch_bounds__(256)
+void hc_apply_rmsnorm_inject_half_kernel(float* __restrict__ streams,
+                                         const float* __restrict__ post,
+                                         const float* __restrict__ y,
+                                         const uint16_t* __restrict__ wnorm, int wn_bf16,
+                                         const uint16_t* __restrict__ winj, int wi_bf16,
+                                         half* __restrict__ normed16, float* __restrict__ dinj,
+                                         int m, float eps) {
+    constexpr int H = 4, D = 2048, HD = H * D;
+    const int tok = (int)blockIdx.x;
+    if (tok >= m) return;
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float sx[HD];
+    __shared__ float red[8][H];
+    __shared__ float sh_rmf[H];
+    __shared__ float injred[4][4];
+    float* srow = streams + (size_t)tok * HD;
+    const float* yr = y + (size_t)tok * D;
+    const float* pr = post + (size_t)tok * H;
+    for (int i = tid * 4; i < HD; i += 256 * 4) {
+        const int h = i / D;
+        const int d = i - h * D;
+        const float4 yv = *reinterpret_cast<const float4*>(yr + d);
+        const float4 sv = *reinterpret_cast<const float4*>(srow + i);
+        const float p = pr[h];
+        const float4 out = make_float4(__fmaf_rn(p, yv.x, sv.x), __fmaf_rn(p, yv.y, sv.y),
+                                       __fmaf_rn(p, yv.z, sv.z), __fmaf_rn(p, yv.w, sv.w));
+        *reinterpret_cast<float4*>(srow + i) = out;
+        *reinterpret_cast<float4*>(&sx[i]) = out;
+    }
+    __syncthreads();
+    float ss[H];
+#pragma unroll
+    for (int h = 0; h < H; ++h) ss[h] = 0.0f;
+    for (int d = tid; d < D; d += 256) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const float xv = sx[h * D + d];
+            ss[h] = fmaf(xv, xv, ss[h]);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            ss[h] += __shfl_down_sync(0xffffffffu, ss[h], off);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) red[warp][h] = ss[h];
+    }
+    __syncthreads();
+    if (tid == 0) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            float s = 0.0f;
+            for (int w = 0; w < 8; ++w) s += red[w][h];
+            sh_rmf[h] = rsqrt_mean(s, (float)D, eps);
+        }
+    }
+    __syncthreads();
+    uint16_t* nr = reinterpret_cast<uint16_t*>(normed16) + (size_t)tok * HD;
+    for (int d = tid; d < D; d += 256) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const int k = h * D + d;
+            const float wv = (wn_bf16 ? bf16v(wnorm[k]) : f16v(wnorm[k])) + 1.0f;
+            const float v = (sx[k] * sh_rmf[h]) * wv;
+            nr[k] = f16b(v);
+        }
+    }
+    if (winj != nullptr) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        if (tid < 128) {
+            const uint16_t* w0 = winj;
+            const uint16_t* w1 = winj + HD;
+            const uint16_t* w2 = winj + 2 * HD;
+            const uint16_t* w3 = winj + 3 * HD;
+            for (int j = 0; j < 64; ++j) {
+                const int k = tid + 128 * j;
+                const int h = k >> 11;
+                const float wv = (wn_bf16 ? bf16v(wnorm[k]) : f16v(wnorm[k])) + 1.0f;
+                const float xv = (sx[k] * sh_rmf[h]) * wv;
+                a0 = __fmaf_rn(wi_bf16 ? bf16v(w0[k]) : f16v(w0[k]), xv, a0);
+                a1 = __fmaf_rn(wi_bf16 ? bf16v(w1[k]) : f16v(w1[k]), xv, a1);
+                a2 = __fmaf_rn(wi_bf16 ? bf16v(w2[k]) : f16v(w2[k]), xv, a2);
+                a3 = __fmaf_rn(wi_bf16 ? bf16v(w3[k]) : f16v(w3[k]), xv, a3);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                a0 += __shfl_down_sync(0xffffffffu, a0, off);
+                a1 += __shfl_down_sync(0xffffffffu, a1, off);
+                a2 += __shfl_down_sync(0xffffffffu, a2, off);
+                a3 += __shfl_down_sync(0xffffffffu, a3, off);
+            }
+            if (lane == 0) {
+                injred[warp][0] = a0; injred[warp][1] = a1;
+                injred[warp][2] = a2; injred[warp][3] = a3;
+            }
+        }
+        __syncthreads();
+        if (tid < 4) {
+            float s = 0.0f;
+            for (int w = 0; w < 4; ++w) s += injred[w][tid];
+            dinj[(size_t)tok * 4 + tid] = s;
+        }
+    }
+}
+
 inline void set_attr(const void* fn, int dyn_smem) {
     ck(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100),
        "hc carveout");
@@ -3111,6 +3237,18 @@ void hc_tc_rmsnorm_inject_half(const float* streams, int m, const void* wnorm, b
         reinterpret_cast<const uint16_t*>(winj), wi_bf16 ? 1 : 0,
         reinterpret_cast<half*>(normed16), dinj, m, eps);
     ck(cudaGetLastError(), "hc_tc_rmsnorm_inject_half");
+}
+
+void hc_tc_apply_rmsnorm_inject_half(float* streams, const float* post, const float* y, int m,
+                                     const void* wnorm, bool wn_bf16, const void* winj,
+                                     bool wi_bf16, void* normed16, float* dinj, float eps,
+                                     cudaStream_t s) {
+    if (m <= 0) return;
+    hc_tc_impl::hc_apply_rmsnorm_inject_half_kernel<<<m, 256, 0, s>>>(
+        streams, post, y, reinterpret_cast<const uint16_t*>(wnorm), wn_bf16 ? 1 : 0,
+        reinterpret_cast<const uint16_t*>(winj), wi_bf16 ? 1 : 0,
+        reinterpret_cast<half*>(normed16), dinj, m, eps);
+    ck(cudaGetLastError(), "hc_tc_apply_rmsnorm_inject_half");
 }
 
 void hc_tc_down_silu(const void* normed16, const void* down16, void* dm16, int m,

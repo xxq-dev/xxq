@@ -68,10 +68,14 @@ void moe_preh_precompute_down(const float* x, int ldx, int x_row_base,
                               const uint8_t* exp_base, size_t exp_stride, size_t suh_off,
                               const int16_t* row_slot, void* A_down, int n_wave, int K,
                               cudaStream_t stream);
+void moe_preh_precompute_down_half(const void* x_half, int ldx, int x_row_base,
+                                   const uint8_t* exp_base, size_t exp_stride, size_t suh_off,
+                                   const int16_t* row_slot, void* A_down, int n_wave, int K,
+                                   cudaStream_t stream);
 void moe_preh_gemm_tasks(const MoePrehTask* task_dev, int n_tasks, int kbits, int K, int N,
                          const uint8_t* exp_base, size_t exp_stride,
                          size_t trellis_off, size_t svh_off, const void* A_h128,
-                         float* Y_out, bool round_out, cudaStream_t stream);
+                         void* Y_out, bool round_out, bool out_half, cudaStream_t stream);
 void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt, int ldx,
                            int out_stride, const float* x, const int32_t* row_src, bool round_out,
                            void* task_dev, cudaStream_t stream);

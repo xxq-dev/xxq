@@ -8,6 +8,8 @@
 #include <functional>
 #include <thread>
 #include <vector>
+#include <condition_variable>
+#include <mutex>
 #include <cuda_runtime_api.h>
 
 #include "../model/weights.hpp"
@@ -242,6 +244,12 @@ private:
     std::vector<cudaEvent_t> ram_slot_ev_;
     int ram_pin_layers_ = 0;
     std::vector<uint8_t> ram_protected_;
+    std::vector<uint8_t> prefill_admit_;
+    std::vector<uint8_t> prefill_admit_done_;
+    std::vector<uint32_t> prefill_counts_;
+    int prefill_admit_n_ = 0;
+    bool prefill_track_counts_ = false;
+    bool prefill_defer_fill_ = false;
     // Pinned staging ring for async expert H2D copies on aux_stream_.
     static constexpr int kPinRingSlots = 8;
     uint8_t* pin_ring_ = nullptr;
@@ -251,8 +259,9 @@ private:
     // Decode decode-phase batched host prefetch staging (K<=8 selected experts per layer).
     uint8_t* exp_stage_buf_ = nullptr;
     bool exp_stage_pinned_ = false;
+    static constexpr int kExpStageSlots = 32;
     struct ExpStageEntry { int layer = -1; int expert = -1; };
-    ExpStageEntry exp_stage_meta_[8];
+    ExpStageEntry exp_stage_meta_[kExpStageSlots];
     int exp_stage_count_ = 0;
     cudaStream_t aux_stream_ = nullptr;
     cudaEvent_t route_kernel_ev_ = nullptr;
@@ -304,6 +313,25 @@ private:
     uint16_t* gather_vs_pin_ = nullptr;
     int32_t* indices_pin_ = nullptr;       // pinned int32 staging for sparse indices
     int32_t* ntok_dev_ = nullptr;          // 1-int device scratch for batched decode attention
+    float* qsa_idx_maxnorm_ = nullptr;     // [n_qsa] running max pooled key norm for certified TC indexer
+    std::vector<int> qsa_idx_tracked_;     // blocks already folded into qsa_idx_maxnorm_
+    // PLE superchunk prefetch: raw 66-byte ngram rows read in batch order into a host buffer by a
+    // background io_uring thread; layer 1 of each superchunk consumes them without disk stalls.
+    uint8_t* ple_pf_buf_ = nullptr;
+    size_t ple_pf_buf_cap_ = 0;
+    const int64_t* ple_pf_tokens_ = nullptr;
+    int ple_pf_len_ = 0;
+    int ple_pf_done_batches_ = 0;
+    int ple_pf_total_batches_ = 0;
+    bool ple_pf_error_ = false;
+    std::string ple_pf_error_msg_;
+    std::thread ple_pf_thread_;
+    std::mutex ple_pf_mu_;
+    std::condition_variable ple_pf_cv_;
+    int32_t* ple_ident_map_dev_ = nullptr;
+    size_t ple_ident_map_rows_ = 0;
+    uint8_t* kv_wb_pin_ = nullptr;
+    size_t kv_wb_pin_bytes_ = 0;
     // Long-context prefill layer KV staging (one full-attention layer at a time; freed after prefill).
     uint16_t* pref_k_ = nullptr;
     uint16_t* pref_v_ = nullptr;
@@ -332,6 +360,8 @@ private:
     void finish_expert_copies(int layer_idx);
     void init_expert_cache_meta();
     void init_ram_cache_meta();
+    void select_prefill_admit(int layer);
+    void fill_hot_ram_from_vram(int layer);
     void gemv_exl3_ptrs(const uint16_t* tr, const uint16_t* suh, const uint16_t* svh, int kt, int nt,
                         int words16, const float* x, float* y, int round_half_out);
     void gemv_exl3_dense(const Exl3Ref& r, const std::string& section, const float* x, float* y,
@@ -344,6 +374,8 @@ private:
                               float* y, bool round_out);
     void hc_mix_prefill(const HCWeights& hc, const float* streams_batch, bool combine,
                         float* post_batch, float* mixed_batch, int m);
+    void apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch, const float* post_in,
+                              const float* y_in, int m, float* post_out, float* mixed_out);
     void gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
                            int m, float* out_batch);
     void qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
@@ -355,6 +387,8 @@ private:
     void free_prefill_kv();
     void resize_expert_cache(int new_slots);
     void ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_dev);
+    void start_ple_prefetch_chunk(const int64_t* tokens, int n, int64_t id0, int64_t id1);
+    void wait_ple_prefetch_chunk();
     void ple_prefill(const float* ple_emb, int m, float* streams_batch,
                      float* normed_out = nullptr);
     void ple_prefill_exact(const float* ple_emb, int m, float* streams_batch, float* normed_out);

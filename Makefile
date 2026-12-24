@@ -23,7 +23,7 @@ LD   := -L$(CUDA_HOME)/lib64 -lcudart_static -ldl -lrt -lpthread -luring \
         -Wl,-rpath,'$$ORIGIN/../lib' 
 
 CORE_OBJS := $(B)/gpu_model.o $(B)/kv_disk.o $(B)/ops.o $(B)/prefill_ops.o \
-             $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o
+             $(B)/qsa_indexer.o $(B)/exl3_gemv.o $(B)/exl3.o $(B)/ngram.o
 
 .PHONY: all tests clean
 all: $(B)/xxq-engine $(B)/xxq-info
@@ -44,6 +44,9 @@ $(B)/ops.o: src/cuda/ops.cu src/cuda/ops.hpp | $(B)
 	$(NVCC) $(NVCCFLAGS) $(ARCH_FLAGS) $(INC) -c $< -o $@
 
 $(B)/prefill_ops.o: src/cuda/prefill_ops.cu src/cuda/prefill_ops.hpp | $(B)
+	$(NVCC) $(NVCCFLAGS) $(ARCH_FLAGS) $(INC) -c $< -o $@
+
+$(B)/qsa_indexer.o: src/cuda/qsa_indexer.cu src/cuda/qsa_indexer.hpp | $(B)
 	$(NVCC) $(NVCCFLAGS) $(ARCH_FLAGS) $(INC) -c $< -o $@
 
 $(B)/kv_disk.o: src/engine/kv_disk.cpp src/engine/kv_disk.hpp | $(B)

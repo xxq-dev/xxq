@@ -2041,6 +2041,12 @@ __device__ __forceinline__ void preh_mma(float d[4], const uint32_t a[4], uint2 
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
 }
+__device__ __forceinline__ void preh_mma_f16(uint32_t d[2], const uint32_t a[4], uint2 b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+}
 
 __device__ __forceinline__ void load_half4(const __half* p, float& a, float& b, float& c, float& d) {
     a = __half2float(p[0]);
@@ -2075,35 +2081,39 @@ void exl3_precompute_h128_f32_kernel(const float* __restrict__ x, int ldx,
     *reinterpret_cast<uint2*>(A_h128 + (size_t)row * K + k0 + lane * 4) = o;
 }
 
-template <int KBits, bool ROUND_OUT>
-__global__ __launch_bounds__(256, 4)
+template <int KBits, bool ROUND_OUT, bool FP16_ACC = false>
+__global__ __launch_bounds__(256, 2)
 void exl3_gemm_tc_preh_dense_kernel(const __half* __restrict__ A_h128,
                                     const uint32_t* __restrict__ trellis,
                                     const __half* __restrict__ svh,
                                     float* __restrict__ Y_out, int M, int K, int N) {
     union SmemUnion {
         struct {
-            __half shA[2][64][32];       // 8192 B
+            __half shA[2][128][32];      // 16384 B
             uint2  shB[2][2][16][32];    // 16384 B
         } loop;
-        float shOut[32][128];            // 16384 B overlay
+        float shOut[64][128];            // 32768 B overlay
     };
     extern __shared__ __align__(16) uint8_t smem_raw[];
     SmemUnion& sm = *reinterpret_cast<SmemUnion*>(smem_raw);
-    const int m_base = (int)blockIdx.y * 64;
+    const int m_base = (int)blockIdx.y * 128;
     const int n_base = (int)blockIdx.x * 128;
-    const int m_cnt = min(64, M - m_base);
+    const int m_cnt = min(128, M - m_base);
     const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int warp_m = warp >> 2, warp_n = warp & 3;
     const int nt = N >> 4;
     constexpr int kTileU32 = 8 * KBits;
 
     auto load_A = [&](int buf, int kb) {
-        int r = tid >> 2, c8 = (tid & 3) << 3;
-        bool ok = (r < m_cnt);
-        const void* src = ok ? (const void*)(A_h128 + (size_t)(m_base + r) * K + kb + c8)
-                             : (const void*)A_h128;
-        preh_cp_async16z(&sm.loop.shA[buf][r][preh_swz32(r, c8)], src, ok ? 16 : 0);
+        const int r0 = tid >> 2, c8 = (tid & 3) << 3;
+#pragma unroll
+        for (int rh = 0; rh < 2; ++rh) {
+            const int r = r0 + rh * 64;
+            const bool ok = (r < m_cnt);
+            const void* src = ok ? (const void*)(A_h128 + (size_t)(m_base + r) * K + kb + c8)
+                                 : (const void*)A_h128;
+            preh_cp_async16z(&sm.loop.shA[buf][r][preh_swz32(r, c8)], src, ok ? 16 : 0);
+        }
         asm volatile("cp.async.commit_group;\n");
     };
     auto decode_B = [&](int buf, int kb) {
@@ -2122,7 +2132,8 @@ void exl3_gemm_tc_preh_dense_kernel(const __half* __restrict__ A_h128,
         }
     };
 
-    float acc[2][4][4] = {};
+    float acc[4][4][4] = {};
+    uint32_t acc16[4][4][2] = {};
     load_A(0, 0);
     decode_B(0, 0);
     asm volatile("cp.async.wait_group 0;\n");
@@ -2137,16 +2148,36 @@ void exl3_gemm_tc_preh_dense_kernel(const __half* __restrict__ A_h128,
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
 #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
+            for (int mi = 0; mi < 4; ++mi) {
                 uint32_t a[4];
-                int ar = warp_m * 32 + mi * 16 + (lane & 15);
+                int ar = warp_m * 64 + mi * 16 + (lane & 15);
                 int ac = kk * 16 + ((lane >> 4) << 3);
                 preh_ldmatrix_x4(a, &sm.loop.shA[buf][ar][preh_swz32(ar, ac)]);
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
                     uint2 b = sm.loop.shB[buf][kk][warp_n * 4 + ni][lane];
-                    preh_mma(acc[mi][ni], a, b);
+                    if constexpr (FP16_ACC) preh_mma_f16(acc16[mi][ni], a, b);
+                    else preh_mma(acc[mi][ni], a, b);
                 }
+            }
+        }
+        if constexpr (FP16_ACC) {
+            if (((ks & 7) == 7) || (ks == n_ksteps - 1)) {
+#pragma unroll
+                for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const __half2 h01 = *reinterpret_cast<const __half2*>(&acc16[mi][ni][0]);
+                        const __half2 h23 = *reinterpret_cast<const __half2*>(&acc16[mi][ni][1]);
+                        const float2 f01 = __half22float2(h01);
+                        const float2 f23 = __half22float2(h23);
+                        acc[mi][ni][0] += f01.x;
+                        acc[mi][ni][1] += f01.y;
+                        acc[mi][ni][2] += f23.x;
+                        acc[mi][ni][3] += f23.y;
+                        acc16[mi][ni][0] = 0u;
+                        acc16[mi][ni][1] = 0u;
+                    }
             }
         }
         if (ks + 1 < n_ksteps) asm volatile("cp.async.wait_group 0;\n");
@@ -2160,7 +2191,7 @@ void exl3_gemm_tc_preh_dense_kernel(const __half* __restrict__ A_h128,
     for (int half = 0; half < 2; ++half) {
         if (warp_m == half) {
 #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
+            for (int mi = 0; mi < 4; ++mi) {
                 int r0 = mi * 16 + g, r1 = r0 + 8;
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
@@ -2174,8 +2205,8 @@ void exl3_gemm_tc_preh_dense_kernel(const __half* __restrict__ A_h128,
         }
         __syncthreads();
 #pragma unroll
-        for (int ri = 0; ri < 4; ++ri) {
-            int r_loc = ri * 8 + warp, r_tot = half * 32 + r_loc;
+        for (int ri = 0; ri < 8; ++ri) {
+            int r_loc = ri * 8 + warp, r_tot = half * 64 + r_loc;
             if (r_tot >= m_cnt) continue;
             float4 f = *reinterpret_cast<const float4*>(&sm.shOut[r_loc][lane * 4]);
             float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
@@ -2196,9 +2227,9 @@ void exl3_gemm_tc_preh_dense_kernel(const __half* __restrict__ A_h128,
 }
 
 // MoE preH helpers: float x -> per-expert H128 half scratch and 64x128 task GEMM.
-template <bool GATHER_X>
+template <bool GATHER_X, bool X_HALF = false>
 __global__ __launch_bounds__(128)
-void exl3_precompute_h128_moe_kernel(const float* __restrict__ X_src, int ldx, int x_row_base,
+void exl3_precompute_h128_moe_kernel(const float* __restrict__ X_src_f, int ldx, int x_row_base,
                                      const int32_t* __restrict__ wave_tok,
                                      const uint8_t* __restrict__ exp_base,
                                      size_t exp_stride, size_t suh_off,
@@ -2213,7 +2244,20 @@ void exl3_precompute_h128_moe_kernel(const float* __restrict__ X_src, int ldx, i
     const int src_row = GATHER_X ? wave_tok[row] : (x_row_base + row);
     const uint8_t* ep = exp_base + (size_t)(uint16_t)row_slot[row] * exp_stride;
     const __half* suh = reinterpret_cast<const __half*>(ep + suh_off);
-    const float4 xv = *reinterpret_cast<const float4*>(X_src + (size_t)src_row * ldx + k0 + lane * 4);
+    float4 xv;
+    if constexpr (X_HALF) {
+        const __half* X_src_h = reinterpret_cast<const __half*>(X_src_f);
+        const uint2 hv = *reinterpret_cast<const uint2*>(
+            X_src_h + (size_t)src_row * ldx + k0 + lane * 4);
+        const __half2 h01 = *reinterpret_cast<const __half2*>(&hv.x);
+        const __half2 h23 = *reinterpret_cast<const __half2*>(&hv.y);
+        const float2 f01 = __half22float2(h01);
+        const float2 f23 = __half22float2(h23);
+        xv = make_float4(f01.x, f01.y, f23.x, f23.y);
+    } else {
+        xv = *reinterpret_cast<const float4*>(
+            X_src_f + (size_t)src_row * ldx + k0 + lane * 4);
+    }
     float s0x, s0y, s1x, s1y;
     load_half4(suh + k0 + lane * 4, s0x, s0y, s1x, s1y);
     float v0 = xv.x * s0x, v1 = xv.y * s0y, v2 = xv.z * s1x, v3 = xv.w * s1y;
@@ -2265,13 +2309,13 @@ void exl3_precompute_h128_moe_dual_kernel(const float* __restrict__ X_src, int l
     }
 }
 
-template <int KBits, bool ROUND_OUT>
-__global__ __launch_bounds__(256, 4)
+template <int KBits, bool ROUND_OUT, bool FP16_ACC = false>
+__global__ __launch_bounds__(256, FP16_ACC ? 2 : 4)
 void exl3_gemm_tc_preh_moe_kernel(const MoePrehTask* __restrict__ tasks, int num_tasks,
                                   const __half* __restrict__ A_h128,
                                   const uint8_t* __restrict__ exp_base, size_t exp_stride,
                                   size_t trellis_off, size_t svh_off,
-                                  float* __restrict__ Y_out, int K, int N) {
+                                  float* __restrict__ Y_out, int K, int N, int out_half) {
     if ((int)blockIdx.x >= num_tasks) return;
     const MoePrehTask tk = tasks[blockIdx.x];
     const int a_base = tk.a_row_start;
@@ -2321,6 +2365,7 @@ void exl3_gemm_tc_preh_moe_kernel(const MoePrehTask* __restrict__ tasks, int num
     };
 
     float acc[2][4][4] = {};
+    uint32_t acc16[2][4][2] = {};
     load_A(0, 0);
     decode_B(0, 0);
     asm volatile("cp.async.wait_group 0;\n");
@@ -2343,8 +2388,28 @@ void exl3_gemm_tc_preh_moe_kernel(const MoePrehTask* __restrict__ tasks, int num
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
                     uint2 b = sm.loop.shB[buf][kk][warp_n * 4 + ni][lane];
-                    preh_mma(acc[mi][ni], a, b);
+                    if constexpr (FP16_ACC) preh_mma_f16(acc16[mi][ni], a, b);
+                    else preh_mma(acc[mi][ni], a, b);
                 }
+            }
+        }
+        if constexpr (FP16_ACC) {
+            if (((ks & 7) == 7) || (ks == n_ksteps - 1)) {
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        const __half2 h01 = *reinterpret_cast<const __half2*>(&acc16[mi][ni][0]);
+                        const __half2 h23 = *reinterpret_cast<const __half2*>(&acc16[mi][ni][1]);
+                        const float2 f01 = __half22float2(h01);
+                        const float2 f23 = __half22float2(h23);
+                        acc[mi][ni][0] += f01.x;
+                        acc[mi][ni][1] += f01.y;
+                        acc[mi][ni][2] += f23.x;
+                        acc[mi][ni][3] += f23.y;
+                        acc16[mi][ni][0] = 0u;
+                        acc16[mi][ni][1] = 0u;
+                    }
             }
         }
         if (ks + 1 < n_ksteps) asm volatile("cp.async.wait_group 0;\n");
@@ -2379,15 +2444,26 @@ void exl3_gemm_tc_preh_moe_kernel(const MoePrehTask* __restrict__ tasks, int num
             float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
             hadamard128_warp(v0, v1, v2, v3, lane);
             float o0 = v0 * sv0x, o1 = v1 * sv0y, o2 = v2 * sv1x, o3 = v3 * sv1y;
-            if constexpr (ROUND_OUT) {
-                o0 = __half2float(__float2half_rn(o0));
-                o1 = __half2float(__float2half_rn(o1));
-                o2 = __half2float(__float2half_rn(o2));
-                o3 = __half2float(__float2half_rn(o3));
+            if (out_half) {
+                uint16_t* dh = reinterpret_cast<uint16_t*>(Y_out) +
+                               (size_t)(out_base + r_tot) * N + n_base + lane * 4;
+                uint2 ov;
+                const __half2 h01 = __floats2half2_rn(o0, o1);
+                const __half2 h23 = __floats2half2_rn(o2, o3);
+                ov.x = *reinterpret_cast<const uint32_t*>(&h01);
+                ov.y = *reinterpret_cast<const uint32_t*>(&h23);
+                *reinterpret_cast<uint2*>(dh) = ov;
+            } else {
+                if constexpr (ROUND_OUT) {
+                    o0 = __half2float(__float2half_rn(o0));
+                    o1 = __half2float(__float2half_rn(o1));
+                    o2 = __half2float(__float2half_rn(o2));
+                    o3 = __half2float(__float2half_rn(o3));
+                }
+                float4* dst = reinterpret_cast<float4*>(
+                    Y_out + (size_t)(out_base + r_tot) * N + n_base + lane * 4);
+                *dst = make_float4(o0, o1, o2, o3);
             }
-            float4* dst = reinterpret_cast<float4*>(
-                Y_out + (size_t)(out_base + r_tot) * N + n_base + lane * 4);
-            *dst = make_float4(o0, o1, o2, o3);
         }
         __syncthreads();
     }
@@ -2417,7 +2493,7 @@ void moe_preh_precompute_down(const float* x, int ldx, int x_row_base,
     const int chunks = n_wave * (K >> 7);
     const int blocks = (chunks + 3) / 4;
     if (blocks <= 0) return;
-    exl3_precompute_h128_moe_kernel<false><<<blocks, 128, 0, stream>>>(
+    exl3_precompute_h128_moe_kernel<false, false><<<blocks, 128, 0, stream>>>(
         x, ldx, x_row_base, nullptr, exp_base, exp_stride, suh_off, row_slot,
         reinterpret_cast<__half*>(A_down), n_wave, K);
     cudaError_t e = cudaGetLastError();
@@ -2425,38 +2501,68 @@ void moe_preh_precompute_down(const float* x, int ldx, int x_row_base,
         throw std::runtime_error(std::string("moe precompute down launch: ") + cudaGetErrorString(e));
 }
 
+void moe_preh_precompute_down_half(const void* x_half, int ldx, int x_row_base,
+                                   const uint8_t* exp_base, size_t exp_stride, size_t suh_off,
+                                   const int16_t* row_slot, void* A_down, int n_wave, int K,
+                                   cudaStream_t stream) {
+    const int chunks = n_wave * (K >> 7);
+    const int blocks = (chunks + 3) / 4;
+    if (blocks <= 0) return;
+    exl3_precompute_h128_moe_kernel<false, true><<<blocks, 128, 0, stream>>>(
+        reinterpret_cast<const float*>(x_half), ldx, x_row_base, nullptr, exp_base, exp_stride,
+        suh_off, row_slot, reinterpret_cast<__half*>(A_down), n_wave, K);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("moe precompute down half launch: ") +
+                                 cudaGetErrorString(e));
+}
+
 void moe_preh_gemm_tasks(const MoePrehTask* task_dev, int n_tasks, int kbits, int K, int N,
                          const uint8_t* exp_base, size_t exp_stride,
                          size_t trellis_off, size_t svh_off, const void* A_h128,
-                         float* Y_out, bool round_out, cudaStream_t stream) {
+                         void* Y_out, bool round_out, bool out_half, cudaStream_t stream) {
     if (n_tasks <= 0) return;
     static const bool mpreh_attr = []() {
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<4, true>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<4, false>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<5, true>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<5, false>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<6, true>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<6, false>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        auto setc = [](const void* fn) {
+            (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        };
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<4, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<4, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<5, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<5, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<6, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<6, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<4, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<4, false, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<5, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<5, false, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<6, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_moe_kernel<6, false, true>));
         (void)cudaGetLastError();
         return true;
     }();
     (void)mpreh_attr;
+    static const bool f16acc = []() {
+        const char* e = std::getenv("XXQ_EXL3_FP16_ACC");
+        return e && std::atoi(e) != 0;
+    }();
     dim3 grid((unsigned)n_tasks);
     const __half* A = reinterpret_cast<const __half*>(A_h128);
     constexpr int kSmem = 24576;
-#define XXQ_LAUNCH_MPREH(KB, RR) \
-    exl3_gemm_tc_preh_moe_kernel<KB, RR><<<grid, 256, kSmem, stream>>>( \
-        task_dev, n_tasks, A, exp_base, exp_stride, trellis_off, svh_off, Y_out, K, N)
-    if (kbits == 4) { if (round_out) XXQ_LAUNCH_MPREH(4, true); else XXQ_LAUNCH_MPREH(4, false); }
-    else if (kbits == 5) { if (round_out) XXQ_LAUNCH_MPREH(5, true); else XXQ_LAUNCH_MPREH(5, false); }
-    else if (kbits == 6) { if (round_out) XXQ_LAUNCH_MPREH(6, true); else XXQ_LAUNCH_MPREH(6, false); }
-    else throw std::runtime_error("moe_preh_gemm_tasks: bad kbits");
+#define XXQ_LAUNCH_MPREH(KB, RR, ACC) \
+    exl3_gemm_tc_preh_moe_kernel<KB, RR, ACC><<<grid, 256, kSmem, stream>>>( \
+        task_dev, n_tasks, A, exp_base, exp_stride, trellis_off, svh_off, \
+        reinterpret_cast<float*>(Y_out), K, N, out_half ? 1 : 0)
+    if (kbits == 4) {
+        if (f16acc) { if (round_out) XXQ_LAUNCH_MPREH(4, true, true); else XXQ_LAUNCH_MPREH(4, false, true); }
+        else { if (round_out) XXQ_LAUNCH_MPREH(4, true, false); else XXQ_LAUNCH_MPREH(4, false, false); }
+    } else if (kbits == 5) {
+        if (f16acc) { if (round_out) XXQ_LAUNCH_MPREH(5, true, true); else XXQ_LAUNCH_MPREH(5, false, true); }
+        else { if (round_out) XXQ_LAUNCH_MPREH(5, true, false); else XXQ_LAUNCH_MPREH(5, false, false); }
+    } else if (kbits == 6) {
+        if (f16acc) { if (round_out) XXQ_LAUNCH_MPREH(6, true, true); else XXQ_LAUNCH_MPREH(6, false, true); }
+        else { if (round_out) XXQ_LAUNCH_MPREH(6, true, false); else XXQ_LAUNCH_MPREH(6, false, false); }
+    } else throw std::runtime_error("moe_preh_gemm_tasks: bad kbits");
 #undef XXQ_LAUNCH_MPREH
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
@@ -2484,33 +2590,43 @@ bool exl3_gemv_rows_preh(const uint16_t* trellis, const void* suh_half, const vo
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("exl3 precompute h128 launch: ") + cudaGetErrorString(e));
     static const bool preh_attr = []() {
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<4, true>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<4, false>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<5, true>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<5, false>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<6, true>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<6, false>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        auto setc = [](const void* fn) {
+            (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        };
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<4, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<4, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<5, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<5, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<6, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<6, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<4, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<4, false, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<5, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<5, false, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<6, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<6, false, true>));
         (void)cudaGetLastError();
         return true;
     }();
     (void)preh_attr;
-    dim3 grid(N / 128, (m + 63) / 64, 1);
-    constexpr int kSmem = 24576;
+    static const bool f16acc = []() {
+        const char* e = std::getenv("XXQ_EXL3_FP16_ACC");
+        return e && std::atoi(e) != 0;
+    }();
+    dim3 grid(N / 128, (m + 127) / 128, 1);
+    constexpr int kSmem = 32768;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(trellis);
-#define XXQ_LAUNCH_PREH(KB, RR) \
-    exl3_gemm_tc_preh_dense_kernel<KB, RR><<<grid, 256, kSmem, stream>>>(A, tr, svh, y, m, K, N)
+#define XXQ_LAUNCH_PREH(KB, RR, ACC) \
+    exl3_gemm_tc_preh_dense_kernel<KB, RR, ACC><<<grid, 256, kSmem, stream>>>(A, tr, svh, y, m, K, N)
     if (k2 == 8) {
-        if (round_out) XXQ_LAUNCH_PREH(4, true); else XXQ_LAUNCH_PREH(4, false);
+        if (f16acc) { if (round_out) XXQ_LAUNCH_PREH(4, true, true); else XXQ_LAUNCH_PREH(4, false, true); }
+        else { if (round_out) XXQ_LAUNCH_PREH(4, true, false); else XXQ_LAUNCH_PREH(4, false, false); }
     } else if (k2 == 10) {
-        if (round_out) XXQ_LAUNCH_PREH(5, true); else XXQ_LAUNCH_PREH(5, false);
+        if (f16acc) { if (round_out) XXQ_LAUNCH_PREH(5, true, true); else XXQ_LAUNCH_PREH(5, false, true); }
+        else { if (round_out) XXQ_LAUNCH_PREH(5, true, false); else XXQ_LAUNCH_PREH(5, false, false); }
     } else {
-        if (round_out) XXQ_LAUNCH_PREH(6, true); else XXQ_LAUNCH_PREH(6, false);
+        if (f16acc) { if (round_out) XXQ_LAUNCH_PREH(6, true, true); else XXQ_LAUNCH_PREH(6, false, true); }
+        else { if (round_out) XXQ_LAUNCH_PREH(6, true, false); else XXQ_LAUNCH_PREH(6, false, false); }
     }
 #undef XXQ_LAUNCH_PREH
     e = cudaGetLastError();

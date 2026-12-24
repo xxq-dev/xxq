@@ -65,7 +65,9 @@ void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
         if (p == MAP_FAILED) throw std::runtime_error("KV RAM mmap failed");
         map_ = reinterpret_cast<uint8_t*>(p);
         map_bytes_ = total;
-        ::madvise(map_, map_bytes_, MADV_HUGEPAGE);
+        // Avoid transparent-hugepage compaction stalls when the pinned expert cache leaves
+        // fragmented host memory; 4 KiB zero-fill faults are much cheaper under pressure.
+        ::madvise(map_, map_bytes_, MADV_NOHUGEPAGE);
         std::fprintf(stderr, "[xxq] KV backend=ram bytes=%.0f MiB (no disk I/O) kv=%s\n",
                      (double)map_bytes_ / (1024.0 * 1024.0), q8_ ? "int8" : "fp16");
         return;
@@ -312,19 +314,34 @@ void KvDiskStore::append_range_q8(int slot, int64_t pos0, int n, const int8_t* k
     const size_t sc = (size_t)kv_heads_ * 8;
     const size_t sb = sc * sizeof(uint16_t);
     const size_t blk_b = (size_t)block_bytes_;
-    for (int t = 0; t < n; ++t) {
+    const size_t slot_base = (size_t)slot * (size_t)max_blocks_;
+    auto copy_tok = [&](int t) {
         const int64_t pos = pos0 + t;
         const int64_t block = pos / 4;
         const int local = (int)(pos % 4);
-        const size_t key = (size_t)slot * (size_t)max_blocks_ + (size_t)block;
-        uint8_t* blk = map_ + key * blk_b;
+        uint8_t* blk = map_ + (slot_base + (size_t)block) * blk_b;
         std::memcpy(blk + (size_t)local * hb, k_q + (size_t)t * kv_dim_, hb);
         std::memcpy(blk + plane + (size_t)local * hb, v_q + (size_t)t * kv_dim_, hb);
         const size_t sbase = (size_t)8 * kv_dim_ + (size_t)local * 2 * sb;
         std::memcpy(blk + sbase, k_scale + (size_t)t * sc, sb);
         std::memcpy(blk + sbase + sb, v_scale + (size_t)t * sc, sb);
         if (local == 3) block_writes_++;
+    };
+    int t = 0;
+    while (t < n && ((pos0 + t) & 3) != 0) copy_tok(t++);
+    for (; t + 4 <= n; t += 4) {
+        const int64_t block = (pos0 + t) / 4;
+        uint8_t* blk = map_ + (slot_base + (size_t)block) * blk_b;
+        std::memcpy(blk, k_q + (size_t)t * kv_dim_, plane);
+        std::memcpy(blk + plane, v_q + (size_t)t * kv_dim_, plane);
+        uint8_t* sbase = blk + 8 * kv_dim_;
+        for (int j = 0; j < 4; ++j) {
+            std::memcpy(sbase + (size_t)j * 2 * sb, k_scale + (size_t)(t + j) * sc, sb);
+            std::memcpy(sbase + (size_t)j * 2 * sb + sb, v_scale + (size_t)(t + j) * sc, sb);
+        }
+        block_writes_++;
     }
+    while (t < n) copy_tok(t++);
 }
 
 void KvDiskStore::read_sequential_q8(int slot, int64_t first, int n, int8_t* k_out,

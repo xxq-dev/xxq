@@ -23,6 +23,10 @@ void hc_tc_convert_weight(const void* src, bool src_bf16, void* dst, int num_ele
 void hc_tc_rmsnorm_inject_half(const float* streams, int m, const void* wnorm, bool wn_bf16,
                                const void* winj, bool wi_bf16, void* normed16, float* dinj,
                                float eps, cudaStream_t s = 0);
+void hc_tc_apply_rmsnorm_inject_half(float* streams, const float* post, const float* y, int m,
+                                     const void* wnorm, bool wn_bf16, const void* winj,
+                                     bool wi_bf16, void* normed16, float* dinj, float eps,
+                                     cudaStream_t s = 0);
 void hc_tc_down_silu(const void* normed16, const void* down16, void* dm16, int m,
                      bool fp16_accum, cudaStream_t s = 0);
 void hc_tc_up_mixed(const void* dm16, const void* up16, const void* normed16, float* mixed,
