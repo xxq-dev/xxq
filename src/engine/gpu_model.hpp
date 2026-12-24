@@ -228,6 +228,7 @@ private:
     std::vector<uint32_t> exp_freq_, ram_freq_;  // per-key access frequency (LFU-ish victim selection)
     uint64_t freq_accesses_ = 0;
     bool in_prefill_ = false;
+    bool prefill_ram_fill_ = false;  // populate host RAM expert cache only on the last prefill pass
     int ram_slots_ = 0;
     size_t ram_bytes_ = 0;
     uint8_t* ram_cache_ = nullptr;
@@ -247,6 +248,12 @@ private:
     int pin_ring_next_ = 0;
     std::vector<cudaEvent_t> pin_ring_ev_;
     std::vector<uint8_t> pin_ring_busy_;
+    // Decode decode-phase batched host prefetch staging (K<=8 selected experts per layer).
+    uint8_t* exp_stage_buf_ = nullptr;
+    bool exp_stage_pinned_ = false;
+    struct ExpStageEntry { int layer = -1; int expert = -1; };
+    ExpStageEntry exp_stage_meta_[8];
+    int exp_stage_count_ = 0;
     cudaStream_t aux_stream_ = nullptr;
     cudaEvent_t route_kernel_ev_ = nullptr;
     cudaEvent_t route_copy_ev_ = nullptr;
@@ -312,6 +319,7 @@ private:
     void close_odirect_fds();
     bool using_odirect() const;
     void prefetch_expert_layer_host(int layer);
+    void prefetch_experts_host_decode(int layer, const int32_t* sel, int K);
     void prefetch_ple_pages(const int64_t* toks, int n, int64_t id0, int64_t id1);
     void load_expert_record(uint8_t* dst, int layer, int expert, bool use_direct);
     void alloc_state();
