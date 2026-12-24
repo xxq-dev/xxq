@@ -406,6 +406,55 @@ __global__ void expand_streams_kernel(const float* __restrict__ emb, float* __re
     streams[i] = emb[i % D];
 }
 
+__device__ __forceinline__ void argmax_merge(float& bv, int& bi, float v, int i) {
+    if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+}
+
+__global__ void argmax_block_kernel(const float* __restrict__ x, int n,
+                                    float* __restrict__ bval, int32_t* __restrict__ bidx) {
+    const int tid = threadIdx.x;
+    const int blk = blockIdx.x;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = blk * blockDim.x + tid; i < n; i += gridDim.x * blockDim.x) {
+        const float v = x[i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sv[lane] : -INFINITY;
+        int ii = (lane < 8) ? si[lane] : 0x7fffffff;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, v, off);
+            const int oi = __shfl_down_sync(0xffffffffu, ii, off);
+            if (ov > v || (ov == v && oi < ii)) { v = ov; ii = oi; }
+        }
+        if (lane == 0) { bval[blk] = v; bidx[blk] = ii; }
+    }
+}
+
+__global__ void argmax_final_kernel(const float* __restrict__ bval,
+                                    const int32_t* __restrict__ bidx, int nb, int32_t* out) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int k = 0; k < nb; ++k) {
+        const float v = bval[k];
+        const int i = bidx[k];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    *out = bi;
+}
+
 __global__ void moe_route_kernel(const float* __restrict__ logits, int E, int K,
                                  int32_t* __restrict__ sel, float* __restrict__ weights,
                                  int* __restrict__ done_flag) {
@@ -463,6 +512,23 @@ __global__ void moe_weighted_finalize_grouped_kernel(const float* __restrict__ d
     for (int k = 0; k < K; ++k) acc = fmaf(rw[k], dy_all[(size_t)k * H + i], acc);
     float sg = sigmoid_d(shared_logit[0]);
     out[i] = acc + shared[i] * sg;
+}
+
+__global__ void moe_weighted_finalize_grouped_multi_kernel(const float* __restrict__ dy_all,
+                                                          const float* __restrict__ rw,
+                                                          const float* __restrict__ shared,
+                                                          const float* __restrict__ shared_logit,
+                                                          float* __restrict__ out, int m, int H,
+                                                          int K) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= m * H) return;
+    const int t = idx / H;
+    const int h = idx - t * H;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k)
+        acc = fmaf(rw[t * K + k], dy_all[((size_t)t * K + k) * H + h], acc);
+    const float sg = sigmoid_d(shared_logit[t]);
+    out[idx] = acc + shared[t * H + h] * sg;
 }
 
 __global__ void qsa_attend_single_v_kernel(const float* __restrict__ v, float* __restrict__ o_pre,
@@ -1105,6 +1171,22 @@ inline int grid1(int n, int block) { return (n + block - 1) / block; }
 
 }  // namespace
 
+void argmax_rows(const float* logits, int m, int n, int32_t* out_dev, float* scratch, cudaStream_t s) {
+    if (m <= 0 || n <= 0) return;
+    const int nb = kArgmaxBlocks;
+    float* bval = scratch;
+    int32_t* bidx = reinterpret_cast<int32_t*>(scratch + (size_t)m * nb);
+    for (int r = 0; r < m; ++r) {
+        const float* row = logits + (size_t)r * n;
+        argmax_block_kernel<<<nb, 256, 0, s>>>(row, n, bval + (size_t)r * nb,
+                                               bidx + (size_t)r * nb);
+        argmax_final_kernel<<<1, 1, 0, s>>>(bval + (size_t)r * nb, bidx + (size_t)r * nb, nb,
+                                            out_dev + r);
+    }
+    check_cuda(cudaGetLastError(), "argmax_rows");
+}
+
+
 void copy_f32(float* dst, const float* src, int n, cudaStream_t s) {
     if (n <= 0) return;
     copy_kernel<<<grid1(n, 256), 256, 0, s>>>(dst, src, n);
@@ -1227,6 +1309,14 @@ void moe_weighted_finalize_grouped(const float* dy_all, const float* rw, const f
     moe_weighted_finalize_grouped_kernel<<<grid1(H, 256), 256, 0, s>>>(
         dy_all, rw, shared, shared_logit, out, H, K);
     check_cuda(cudaGetLastError(), "moe_weighted_finalize_grouped");
+}
+void moe_weighted_finalize_grouped_multi(const float* dy_all, const float* rw,
+                                          const float* shared, const float* shared_logit,
+                                          float* out, int m, int H, int K, cudaStream_t s) {
+    const int total = m * H;
+    moe_weighted_finalize_grouped_multi_kernel<<<(total + 255) / 256, 256, 0, s>>>(
+        dy_all, rw, shared, shared_logit, out, m, H, K);
+    check_cuda(cudaGetLastError(), "moe_weighted_finalize_grouped_multi");
 }
 void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads, int head_dim,
                          cudaStream_t s) {

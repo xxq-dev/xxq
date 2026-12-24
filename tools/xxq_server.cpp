@@ -1,5 +1,5 @@
 // xxq engine daemon / Strata external engine protocol server.
-// usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N] [--seed N]
+// usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N] [--mtp W] [--seed N]
 // Protocol: prints READY <max_context> stop; reads GEN <max_new> [key=value ...] <ids,ids,...>
 // and STOP / QUIT; streams T <id> lines then DONE <...>.
 #include <algorithm>
@@ -190,6 +190,7 @@ int main(int argc, char** argv) {
     int64_t max_context = 4096;
     int experts = 512;
     int ram_experts = 2048;
+    int mtp_width = 0;
     std::string kv_file;
     int gpu_kv_tokens = -1;
     for (int i = 1; i < argc; ++i) {
@@ -201,13 +202,14 @@ int main(int argc, char** argv) {
         else if (a == "--ram-experts" && i + 1 < argc) ram_experts = std::atoi(argv[++i]);
         else if (a == "--kv-file" && i + 1 < argc) kv_file = argv[++i];
         else if (a == "--gpu-kv-tokens" && i + 1 < argc) gpu_kv_tokens = std::atoi(argv[++i]);
+        else if (a == "--mtp" && i + 1 < argc) mtp_width = std::atoi(argv[++i]);
         else {
             std::fprintf(stderr, "xxq: unknown argument %s\n", a.c_str());
             return 2;
         }
     }
     if (!serve || pack_dir.empty()) {
-        std::fprintf(stderr, "usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N]\n");
+        std::fprintf(stderr, "usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N] [--mtp W]\n");
         return 2;
     }
     try {
@@ -217,6 +219,12 @@ int main(int argc, char** argv) {
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%d", gpu_kv_tokens);
             setenv("XXQ_GPU_KV_TOKENS", buf, 1);
+        }
+        const bool env_mtp = std::getenv("XXQ_MTP_SPEC") || std::getenv("XXQ_MTP");
+        if (mtp_width > 0) {
+            setenv("XXQ_MTP_SPEC", "1", 1);
+        } else if (env_mtp) {
+            mtp_width = 1;
         }
         GpuModel model(W, experts, max_context, ram_experts, kv_file);
         model.reset();
@@ -241,9 +249,11 @@ int main(int argc, char** argv) {
             eof.store(true);
             cv.notify_one();
         });
+        reader.detach();  // never joinable: unwind on a generation exception must not std::terminate
 
-        std::printf("INFO engine=xxq-0.2 kv=disk-fp16 expert_slots=%d ram_expert_slots=%d mtp=0 images=0\n",
-                    model.expert_cache_slots(), ram_experts);
+        std::printf("INFO engine=xxq-0.2 kv=disk-fp16 expert_slots=%d ram_expert_slots=%d mtp=%d images=0\n",
+                    model.expert_cache_slots(), ram_experts,
+                    (model.mtp_spec_enabled() && mtp_width > 0) ? mtp_width : 0);
         std::printf("READY %lld stop\n", (long long)max_context);
         std::fflush(stdout);
 
@@ -397,31 +407,94 @@ int main(int argc, char** argv) {
             auto t_gen0 = now_ms();
             int generated = 0;
             const char* finish = "length";
-            bool stop_now = false;
-            for (int g = 0; g < left; ++g) {
-                if (stop_requested.load()) { finish = "stopped"; break; }
-                int tok = sample_token(logits, st, chat_history, rng);
-                std::printf("T %d\n", tok);
-                std::fflush(stdout);
-                generated++;
-                chat_history.push_back(tok);
-                if (!st.ignore_eos && eos_ids.count(tok)) { finish = "stop"; break; }
-                if (g + 1 >= left) { finish = "length"; break; }
-                // Advance state by the generated token to get the next logits.
-                if (stop_requested.load()) { finish = "stopped"; break; }
+            const bool greedy_spec = model.mtp_spec_enabled() && mtp_width > 0 && st.temperature <= 0.0;
+            if (greedy_spec && left > 0) {
+                auto emit_tok = [&](int tok) -> bool {
+                    std::printf("T %d\n", tok);
+                    std::fflush(stdout);
+                    generated++;
+                    chat_history.push_back(tok);
+                    if (!st.ignore_eos && eos_ids.count(tok)) { finish = "stop"; return false; }
+                    return true;
+                };
+                int pending = sample_token(logits, st, chat_history, rng);
+                bool stop_now = !emit_tok(pending);
+                if (!stop_now && generated >= left) { finish = "length"; stop_now = true; }
                 GpuModelOptions o;
                 o.compute_logits = true;
                 o.trace = false;
-                auto res = model.forward(tok, o);
-                processed_tokens.push_back(tok);
-                logits = std::move(res.logits);
+                // Adaptive speculative scheduling: if recent MTP draft acceptance is low, temporarily
+                // pause speculation (ordinary exact greedy steps keep MTP state in sync) and probe
+                // again after a short window. High-acceptance workloads stay on the speculative path.
+                int acc_window_acc = 0, acc_window_draft = 0;
+                int pause_remaining = 0;
+                constexpr double kMinAccept = 0.75;
+                while (!stop_now) {
+                    if (stop_requested.load()) { finish = "stopped"; break; }
+                    const int rem = left - generated;
+                    const int64_t K = model.cache_len();
+                    const int64_t room = max_context - K - 1;
+                    int w = (int)std::min<int64_t>(mtp_width, std::max<int64_t>(0, room));
+                    const bool paused = pause_remaining > 0;
+                    if (paused) --pause_remaining;
+                    if (paused || w < 1 || rem <= 1) {
+                        // Tail/context fallback: ordinary exact greedy step (also advances MTP state).
+                        auto res = model.forward((int64_t)pending, o);
+                        processed_tokens.push_back(pending);
+                        int t = sample_token(res.logits, st, chat_history, rng);
+                        if (!emit_tok(t)) stop_now = true;
+                        else if (generated >= left) { finish = "length"; stop_now = true; }
+                        pending = t;
+                        continue;
+                    }
+                    // pending is already emitted and not yet consumed by the target; a speculative
+                    // round consumes pending + accepted drafts and returns accepted drafts + bonus.
+                    SpecRoundOutput rd = model.forward_spec_greedy_round((int64_t)pending, w);
+                    acc_window_acc += rd.accepted;
+                    acc_window_draft += rd.drafted;
+                    if (acc_window_draft >= 8) {
+                        if ((double)acc_window_acc / (double)acc_window_draft < kMinAccept)
+                            pause_remaining = 32;
+                        acc_window_acc = 0;
+                        acc_window_draft = 0;
+                    }
+                    processed_tokens.push_back(pending);
+                    for (int i = 0; i < rd.accepted && i < (int)rd.tokens.size(); ++i)
+                        processed_tokens.push_back((int)rd.tokens[(size_t)i]);
+                    bool emitted_all = true;
+                    for (size_t i = 0; i < rd.tokens.size(); ++i) {
+                        if (generated >= left) { emitted_all = false; break; }
+                        int t = (int)rd.tokens[i];
+                        if (!emit_tok(t)) { stop_now = true; emitted_all = false; break; }
+                    }
+                    if (!emitted_all) break;
+                    if (generated >= left) { finish = "length"; break; }
+                    pending = rd.tokens.empty() ? pending : (int)rd.tokens.back();
+                }
+            } else {
+                for (int g = 0; g < left; ++g) {
+                    if (stop_requested.load()) { finish = "stopped"; break; }
+                    int tok = sample_token(logits, st, chat_history, rng);
+                    std::printf("T %d\n", tok);
+                    std::fflush(stdout);
+                    generated++;
+                    chat_history.push_back(tok);
+                    if (!st.ignore_eos && eos_ids.count(tok)) { finish = "stop"; break; }
+                    if (g + 1 >= left) { finish = "length"; break; }
+                    // Advance state by the generated token to get the next logits.
+                    if (stop_requested.load()) { finish = "stopped"; break; }
+                    GpuModelOptions o;
+                    o.compute_logits = true;
+                    o.trace = false;
+                    auto res = model.forward(tok, o);
+                    processed_tokens.push_back(tok);
+                    logits = std::move(res.logits);
+                }
             }
-            (void)stop_now;
             double decode_ms = now_ms() - t_gen0;
             emit_done(generated, finish, decode_ms, (int)prompt.size());
             (void)t_start;
         }
-        reader.detach();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "xxq fatal: %s\n", e.what());

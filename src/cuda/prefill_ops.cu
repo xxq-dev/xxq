@@ -439,6 +439,68 @@ void matvec_raw_warp_kernel(const uint16_t* __restrict__ w, const float* __restr
     }
 }
 
+
+template <bool BF16>
+__global__ __launch_bounds__(128)
+void matvec_raw_rows_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
+                            float* __restrict__ y, int m, int n_out, int n_in, int epilogue,
+                            float param) {
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int gwarp = blockIdx.x * nwarps + warp_in_block;
+    const int total_warps = gridDim.x * nwarps;
+    const bool vec = ((n_in & 7) == 0);
+    const int vecs = n_in >> 3;
+    for (int row = gwarp; row < n_out; row += total_warps) {
+        const uint16_t* wr = w + (size_t)row * n_in;
+        float acc[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+        if (vec) {
+            const uint4* wv = reinterpret_cast<const uint4*>(wr);
+            for (int v = lane; v < vecs; v += 32) {
+                const uint4 q = wv[v];
+                const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+                float wf[8];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint16_t lo = (uint16_t)(bits[i] & 0xffffu);
+                    const uint16_t hi = (uint16_t)(bits[i] >> 16);
+                    wf[2 * i] = BF16 ? bf16v(lo) : f16v(lo);
+                    wf[2 * i + 1] = BF16 ? bf16v(hi) : f16v(hi);
+                }
+                for (int r = 0; r < m; ++r) {
+                    const float* xr = x + (size_t)r * n_in + (size_t)v * 8;
+                    const float4 xa = *reinterpret_cast<const float4*>(xr);
+                    const float4 xb = *reinterpret_cast<const float4*>(xr + 4);
+                    const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[r] = __fmaf_rn(wf[i], xs[i], acc[r]);
+                }
+            }
+        } else {
+            for (int i = lane; i < n_in; i += 32) {
+                const float wv = BF16 ? bf16v(wr[i]) : f16v(wr[i]);
+                for (int r = 0; r < m; ++r)
+                    acc[r] = __fmaf_rn(wv, x[(size_t)r * n_in + i], acc[r]);
+            }
+        }
+        for (int r = 0; r < m; ++r) {
+            float a = acc[r];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+            if (lane == 0) {
+                float o;
+                if (epilogue == 1) o = silu_d(a / param);
+                else if (epilogue == 2) o = 2.0f * sigmoid_d(a / param);
+                else o = a;
+                y[(size_t)r * n_out + row] = o;
+            }
+        }
+    }
+}
+
 __global__ void expand_streams_batch_kernel(const float* __restrict__ emb,
                                             float* __restrict__ streams, int total, int H, int D) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -902,6 +964,22 @@ inline void ck(cudaError_t e, const char* what) {
 
 }  // namespace
 
+void matvec_raw_rows(const uint16_t* w, bool bf16, const float* x, int m, int n_in, float* y,
+                     int n_out, int epilogue, float param, cudaStream_t s) {
+    if (m <= 0 || n_out <= 0) return;
+    int warps = (n_out < 2048) ? n_out : 2048;
+    int blocks = (warps + 3) / 4;
+    if (blocks > 512) blocks = 512;
+    if (bf16)
+        matvec_raw_rows_kernel<true><<<blocks, 128, 0, s>>>(w, x, y, m, n_out, n_in, epilogue, param);
+    else
+        matvec_raw_rows_kernel<false><<<blocks, 128, 0, s>>>(w, x, y, m, n_out, n_in, epilogue, param);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("matvec_raw_rows: ") + cudaGetErrorString(e));
+}
+
+
 void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, float* y, int n_out,
               cudaStream_t s) {
     if (m <= 0 || n_out <= 0) return;
@@ -1020,6 +1098,89 @@ void gdn_ba_fused(const uint16_t* wb, const uint16_t* wa, bool bf16, const uint1
     ck(cudaGetLastError(), "gdn_ba_fused");
 }
 
+template <bool BF16>
+__global__ void gdn_ba_fused_batch_kernel(const uint16_t* __restrict__ wb,
+                                          const uint16_t* __restrict__ wa,
+                                          const uint16_t* __restrict__ dt_bias,
+                                          const uint16_t* __restrict__ a_log,
+                                          const float* __restrict__ x, int m,
+                                          float* __restrict__ beta, float* __restrict__ gv,
+                                          int n_out, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int gwarp = blockIdx.x * nwarps + warp_in_block;
+    const int total_warps = gridDim.x * nwarps;
+    for (int row = gwarp; row < n_out; row += total_warps) {
+        const uint16_t* wrb = wb + (size_t)row * n_in;
+        const uint16_t* wra = wa + (size_t)row * n_in;
+        for (int t = 0; t < m; ++t) {
+            const float* xr = x + (size_t)t * n_in;
+            float ab = 0.0f, aa = 0.0f;
+            if ((n_in & 7) == 0) {
+                const int vecs = n_in >> 3;
+                const uint4* wvb = reinterpret_cast<const uint4*>(wrb);
+                const uint4* wva = reinterpret_cast<const uint4*>(wra);
+                for (int v = lane; v < vecs; v += 32) {
+                    const uint4 qb = wvb[v];
+                    const uint4 qa = wva[v];
+                    const float4 xa = *reinterpret_cast<const float4*>(xr + (size_t)v * 8);
+                    const float4 xb = *reinterpret_cast<const float4*>(xr + (size_t)v * 8 + 4);
+                    const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                    const uint32_t bb[4] = {qb.x, qb.y, qb.z, qb.w};
+                    const uint32_t ba[4] = {qa.x, qa.y, qa.z, qa.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float b0 = BF16 ? bf16v((uint16_t)(bb[i] & 0xffffu)) : f16v((uint16_t)(bb[i] & 0xffffu));
+                        const float b1 = BF16 ? bf16v((uint16_t)(bb[i] >> 16)) : f16v((uint16_t)(bb[i] >> 16));
+                        const float a0 = BF16 ? bf16v((uint16_t)(ba[i] & 0xffffu)) : f16v((uint16_t)(ba[i] & 0xffffu));
+                        const float a1 = BF16 ? bf16v((uint16_t)(ba[i] >> 16)) : f16v((uint16_t)(ba[i] >> 16));
+                        ab = __fmaf_rn(b0, xs[2 * i], ab);
+                        ab = __fmaf_rn(b1, xs[2 * i + 1], ab);
+                        aa = __fmaf_rn(a0, xs[2 * i], aa);
+                        aa = __fmaf_rn(a1, xs[2 * i + 1], aa);
+                    }
+                }
+            } else {
+                for (int i = lane; i < n_in; i += 32) {
+                    const float xv = xr[i];
+                    const float b0 = BF16 ? bf16v(wrb[i]) : f16v(wrb[i]);
+                    const float a0 = BF16 ? bf16v(wra[i]) : f16v(wra[i]);
+                    ab = __fmaf_rn(b0, xv, ab);
+                    aa = __fmaf_rn(a0, xv, aa);
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                ab += __shfl_down_sync(0xffffffffu, ab, off);
+                aa += __shfl_down_sync(0xffffffffu, aa, off);
+            }
+            if (lane == 0) {
+                const int idx = t * n_out + row;
+                const float sigv = 1.0f / (1.0f + expf(-ab));
+                beta[idx] = bf16v(bf16b(sigv));
+                const float xx = aa + bf16v(dt_bias[row]);
+                const float sp = xx > 20.0f ? xx : log1pf(expf(xx));
+                gv[idx] = -sp * expf(bf16v(a_log[row]));
+            }
+        }
+    }
+}
+
+void gdn_ba_fused_batch(const uint16_t* wb, const uint16_t* wa, bool bf16,
+                        const uint16_t* dt_bias, const uint16_t* a_log, const float* x, int m,
+                        float* beta, float* gv, int n_out, int n_in, cudaStream_t s) {
+    if (n_out <= 0 || m <= 0) return;
+    int warps = (n_out < 256) ? n_out : 256;
+    int blocks = (warps + 3) / 4;
+    if (blocks > 64) blocks = 64;
+    if (bf16)
+        gdn_ba_fused_batch_kernel<true><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, x, m, beta, gv, n_out, n_in);
+    else
+        gdn_ba_fused_batch_kernel<false><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, x, m, beta, gv, n_out, n_in);
+    ck(cudaGetLastError(), "gdn_ba_fused_batch");
+}
+
 void expand_streams_batch(const float* emb, int m, float* streams, int H, int D, cudaStream_t s) {
     const int total = m * H * D;
     expand_streams_batch_kernel<<<(total + 255) / 256, 256, 0, s>>>(emb, streams, total, H, D);
@@ -1076,6 +1237,16 @@ void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* be
     ck(cudaGetLastError(), "gdn_recurrence_chunk");
 }
 
+void gdn_recurrence_chunk_exact(const float* conv_out, const float* g, const float* beta,
+                                uint16_t* state, float* core_out, int m, int nk, int nv, int kd,
+                                int vd, cudaStream_t s) {
+    if (m <= 0) return;
+    if (kd != 128) throw std::runtime_error("gdn_recurrence_chunk_exact: kd must be 128");
+    gdn_recurrence_chunk_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state, core_out, m, nk, nv,
+                                                    kd, vd);
+    ck(cudaGetLastError(), "gdn_recurrence_chunk_exact");
+}
+
 __global__ void mtp_norm_flat_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                     int w_bf16, float* __restrict__ y, int dim, float eps,
                                     int early_round, int w_add_one) {
@@ -1107,6 +1278,144 @@ void mtp_norm_flat(const float* x, const void* w, bool w_bf16, float* y, int dim
     mtp_norm_flat_kernel<<<1, 256, 0, s>>>(x, reinterpret_cast<const uint16_t*>(w), w_bf16 ? 1 : 0, y,
                                           dim, eps, early_round ? 1 : 0, w_add_one ? 1 : 0);
     ck(cudaGetLastError(), "mtp_norm_flat");
+}
+
+__global__ void mtp_norm_flat_batch_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                           int w_bf16, float* __restrict__ y, int rows, int dim,
+                                           float eps, int early_round, int w_add_one) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    __shared__ float red[8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float* xr = x + (size_t)row * dim;
+    float* yr = y + (size_t)row * dim;
+    float ss = 0.0f;
+    for (int d = tid; d < dim; d += blockDim.x) ss = __fmaf_rn(xr[d], xr[d], ss);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int ww = 0; ww < (int)(blockDim.x >> 5); ++ww) s += red[ww];
+        red[0] = rsqrt_mean(s, (float)dim, eps);
+    }
+    __syncthreads();
+    const float rmf = red[0];
+    for (int d = tid; d < dim; d += blockDim.x) {
+        float xv = xr[d] * rmf;
+        if (early_round) xv = hval(xv);
+        const float wv = (w_bf16 ? bf16v(w[d]) : f16v(w[d])) + (w_add_one ? 1.0f : 0.0f);
+        yr[d] = hval(xv * wv);
+    }
+}
+
+void mtp_norm_flat_batch(const float* x, const void* w, bool w_bf16, float* y, int rows, int dim,
+                         float eps, bool early_round, bool w_add_one, cudaStream_t s) {
+    if (rows <= 0) return;
+    mtp_norm_flat_batch_kernel<<<rows, 256, 0, s>>>(x, reinterpret_cast<const uint16_t*>(w),
+        w_bf16 ? 1 : 0, y, rows, dim, eps, early_round ? 1 : 0, w_add_one ? 1 : 0);
+    ck(cudaGetLastError(), "mtp_norm_flat_batch");
+}
+
+__global__ __launch_bounds__(128)
+void store_kv_planar_batch_kernel(const uint16_t* __restrict__ k_rows,
+                                  const uint16_t* __restrict__ v_rows,
+                                  uint16_t* __restrict__ kv_map, int64_t pos0, int m, int kv_dim) {
+    const int r = blockIdx.x;
+    if (r >= m) return;
+    const int64_t pos = pos0 + r;
+    const int block = (int)(pos >> 2), loc = (int)(pos & 3);
+    const size_t blk_u16 = (size_t)block * (size_t)(8 * kv_dim);
+    const int nvec = kv_dim / 8;
+    const int tid = threadIdx.x;
+    if (tid < nvec) {
+        reinterpret_cast<uint4*>(kv_map + blk_u16 + (size_t)loc * kv_dim)[tid] =
+            reinterpret_cast<const uint4*>(k_rows + (size_t)r * kv_dim)[tid];
+    } else if (tid < 2 * nvec) {
+        reinterpret_cast<uint4*>(kv_map + blk_u16 + (size_t)(4 * kv_dim + loc * kv_dim))[tid - nvec] =
+            reinterpret_cast<const uint4*>(v_rows + (size_t)r * kv_dim)[tid - nvec];
+    }
+    __threadfence_system();
+}
+
+void store_kv_planar_batch(const void* k_rows, const void* v_rows, void* kv_map, int64_t pos0,
+                           int m, int kv_dim, cudaStream_t s) {
+    if (m <= 0) return;
+    if (kv_dim != 512) throw std::runtime_error("store_kv_planar_batch expects kv_dim 512");
+    store_kv_planar_batch_kernel<<<m, 128, 0, s>>>(
+        reinterpret_cast<const uint16_t*>(k_rows), reinterpret_cast<const uint16_t*>(v_rows),
+        reinterpret_cast<uint16_t*>(kv_map), pos0, m, kv_dim);
+    ck(cudaGetLastError(), "store_kv_planar_batch");
+}
+
+__global__ void ple_conv_push_kernel(uint16_t* __restrict__ state, const float* __restrict__ normed,
+                                     int channels, int win) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    uint16_t* st = state + (size_t)c * win;
+    for (int j = 0; j < win - 1; ++j) st[j] = st[j + 1];
+    st[win - 1] = f16b(normed[c]);
+}
+
+void ple_conv_push(uint16_t* state, const float* normed, int channels, int win, cudaStream_t s) {
+    ple_conv_push_kernel<<<(channels + 255) / 256, 256, 0, s>>>(state, normed, channels, win);
+    ck(cudaGetLastError(), "ple_conv_push");
+}
+
+__global__ void mtp_add_broadcast_batch_kernel(const float* __restrict__ h,
+                                               const float* __restrict__ emb,
+                                               float* __restrict__ out, int m, int H, int D) {
+    const size_t hd = (size_t)H * D;
+    const size_t total = (size_t)m * hd;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t)gridDim.x * blockDim.x) {
+        const size_t t = i / hd;
+        const size_t rem = i - t * hd;
+        const size_t d = rem % (size_t)D;
+        out[i] = h[i] + emb[t * (size_t)D + d];
+    }
+}
+
+void mtp_add_broadcast_batch(const float* h, const float* emb, float* out, int m, int H, int D,
+                             cudaStream_t s) {
+    if (m <= 0) return;
+    const size_t total = (size_t)m * (size_t)H * (size_t)D;
+    const int blocks = (int)std::min<size_t>(65535, (total + 255) / 256);
+    mtp_add_broadcast_batch_kernel<<<blocks, 256, 0, s>>>(h, emb, out, m, H, D);
+    ck(cudaGetLastError(), "mtp_add_broadcast_batch");
+}
+
+__global__ void capture_index_raw_rows_kernel(const float* __restrict__ qk_all, int m,
+                                              int qk_stride, int ih, int id,
+                                              uint16_t* __restrict__ out_rows) {
+    const int r = blockIdx.x, d = threadIdx.x;
+    if (r >= m || d >= id) return;
+    out_rows[(size_t)r * id + d] =
+        f16b(qk_all[(size_t)r * qk_stride + (size_t)ih * id + d]);
+}
+
+void capture_index_raw_rows(const float* qk_all, int m, int qk_stride, int ih, int id,
+                            uint16_t* out_rows, cudaStream_t s) {
+    if (m <= 0) return;
+    capture_index_raw_rows_kernel<<<m, 128, 0, s>>>(qk_all, m, qk_stride, ih, id, out_rows);
+    ck(cudaGetLastError(), "capture_index_raw_rows");
+}
+
+__global__ void restore_index_raw_slots_kernel(const uint16_t* __restrict__ rows, int k,
+                                               int64_t pos0, int cr, int id,
+                                               uint16_t* __restrict__ raw_block) {
+    const int t = blockIdx.x, d = threadIdx.x;
+    if (t >= k || d >= id) return;
+    const int slot = (int)((pos0 + t) % cr);
+    raw_block[(size_t)slot * id + d] = rows[(size_t)t * id + d];
+}
+
+void restore_index_raw_slots(const uint16_t* rows, int k, int64_t pos0, int cr, int id,
+                             uint16_t* raw_block, cudaStream_t s) {
+    if (k <= 0) return;
+    restore_index_raw_slots_kernel<<<k, 128, 0, s>>>(rows, k, pos0, cr, id, raw_block);
+    ck(cudaGetLastError(), "restore_index_raw_slots");
 }
 
 __global__ void mtp_add_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ emb,

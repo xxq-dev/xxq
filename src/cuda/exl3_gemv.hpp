@@ -27,6 +27,15 @@ void exl3_gemv_rows(const uint16_t* trellis, const void* suh_half, const void* s
                     int kt, int nt, int words16, const float* x, int ldx, float* y, int ldy, int m,
                     bool round_out, void* workspace, cudaStream_t stream);
 
+// Exact multi-row EXL3 GEMV for small m (2..8): decodes each weight tile once and applies it to
+// all rows, preserving the single-row accumulation order per row (bit-identical to per-row
+// exl3_gemv). Supports split-K; workspace must be sized for up to m rows via
+// exl3_gemv_workspace_bytes(8192, 8192, m). Returns false if the shape cannot use the fast path
+// (caller should fall back to per-row calls).
+bool exl3_gemv_multi_exact(const uint16_t* trellis, const void* suh_half, const void* svh_half,
+                           int kt, int nt, int words16, const float* x, int ldx, float* y,
+                           int ldy, int m, void* workspace, cudaStream_t stream);
+
 // Grouped batched K=4 expert GEMM tasks: each task is one expert/projection tile of <=8 assignment
 // rows; row_src maps assignment rows to token rows in x (null => identity, for down projections).
 struct MoeGemmTask {
@@ -62,6 +71,11 @@ struct MoeDownExpert {
 void moe_gate_up_grouped(const MoeGateUpExpert* experts, int n_experts, int kt, int nt, int ksplit,
                          const float* x, float* gate_out, float* up_out, int out_stride,
                          void* workspace, cudaStream_t stream);
+// Same as moe_gate_up_grouped but each expert has its own input row pointer (x_ptrs[e]).
+void moe_gate_up_grouped_multi(const MoeGateUpExpert* experts, const float* const* x_ptrs,
+                               int n_experts, int kt, int nt, int ksplit, float* gate_out,
+                               float* up_out, int out_stride, void* workspace,
+                               cudaStream_t stream);
 // n_experts <= 16; ksplit must divide kt/8. Writes per-expert down outputs (fp32, unrounded).
 void moe_down_grouped(const MoeDownExpert* experts, int n_experts, int kt, int nt, int ksplit,
                       void* workspace, cudaStream_t stream);

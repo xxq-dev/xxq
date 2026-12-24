@@ -34,6 +34,12 @@ struct GpuModelResult {
     std::vector<int64_t> logits_rows;  // empty => full vocab
     GpuTrace trace;
 };
+struct SpecRoundOutput {
+    std::vector<int64_t> tokens;  // A accepted drafts + 1 correction/bonus token
+    int accepted = 0;
+    int drafted = 0;
+    double draft_ms = 0.0, verify_ms = 0.0, repair_ms = 0.0;
+};
 
 class GpuModel {
 public:
@@ -55,9 +61,18 @@ public:
     size_t vram_bytes_used() const { return vram_bytes_; }
     int expert_cache_slots() const { return exp_slots_; }
     bool mtp_probe_enabled() const { return mtp_probe_; }
+    bool mtp_spec_enabled() const { return mtp_spec_; }
+    int64_t mtp_length() const { return mtp_len_; }
     std::vector<float> mtp_get_last_trunk_hidden();
     std::vector<float> mtp_probe_forward(int64_t token, int64_t pos,
                                          const std::vector<float>* target_hidden);
+    // One exact greedy speculative round: pending_token is the already-sampled token to process
+    // next at target position cache_len(). Drafts up to draft_w tokens with the MTP head, verifies
+    // them in one batched target forward, repairs state to the accepted prefix, and returns the
+    // emitted tokens (accepted drafts + correction/bonus). Requires MTP speculative mode.
+    SpecRoundOutput forward_spec_greedy_round(int64_t pending_token, int draft_w);
+    // Diagnostic/qualified batch verification path (commits all tokens without rollback).
+    void commit_verify_greedy(const std::vector<int64_t>& tokens, std::vector<int32_t>& argmax_out);
     int expert_cache_entries() const { return exp_loaded_; }
     uint64_t expert_hits() const { return exp_hits_; }
     uint64_t expert_misses() const { return exp_misses_; }
@@ -129,6 +144,36 @@ private:
     float* mtp_last_hidden_dev_ = nullptr;
     std::vector<float> mtp_last_stack_half_;
 
+    // --- MTP speculative-decoding state (draft KV on host-mapped planar storage + small helpers) ---
+    bool mtp_spec_ = false;
+    int64_t mtp_len_ = 0;                  // logical MTP positions prepped (should equal cache_len_)
+    uint8_t* mtp_kv_host_ = nullptr;       // anonymous mmap max_context*2 KiB, planar blocks
+    uint16_t* mtp_kv_dev_ = nullptr;       // UVA device pointer (equals host ptr after registration)
+    int64_t mtp_kv_max_blocks_ = 0;
+    int64_t mtp_kv_reg_blocks_ = 0;
+    size_t mtp_kv_bytes_ = 0;
+    bool mtp_kv_uva_ok_ = false;
+    float* target_last_hidden_dev_ = nullptr;  // [hc_dim] half-rounded trunk stack of last processed token
+    float* mtp_stack_prev_dev_ = nullptr;      // [hc_dim] previous draft output stack
+    float* mtp_stack_cur_dev_ = nullptr;       // [hc_dim] current draft output stack
+    std::vector<int> gdn_layer_ord_;           // layer -> GDN ordinal (for replay buffer)
+    int n_gdn_layers_ = 0;
+    float* verify_hidden_dev_ = nullptr;       // [max_verify][hc_dim]
+    float* verify_gdn_mixed_ = nullptr;        // [n_gdn][max_verify][D]
+    float* verify_ple_normed_ = nullptr;       // [max_verify][hc_dim]
+    uint8_t* snap_gdn_ = nullptr;              // device snapshot of all GDN conv+gdn state
+    size_t snap_gdn_bytes_ = 0;
+    uint16_t* snap_ple_ = nullptr;             // device snapshot of PLE conv state
+    size_t snap_ple_bytes_ = 0;
+    uint16_t* snap_qsa_raw_ = nullptr;         // per QSA slot raw_block snapshot [n_qsa][4*id]
+    uint16_t* verify_qsa_raw_ = nullptr;       // [n_qsa][max_verify][id] captured raw rows
+    int32_t* verify_sel_pin_ = nullptr;        // pinned host route selections [max_verify*K]
+    float* verify_rw_pin_ = nullptr;           // pinned host route weights [max_verify*K]
+    bool verify_buffers_allocated_ = false;
+    int max_verify_rows_ = 8;
+    bool mtp_prep_for_forward_ = true;
+    int64_t ple_ids_before_verify_[2] = {0, 0};
+
     uint16_t* kv_map_dev_ = nullptr;  // host-mapped KV store device pointer (RAM/Mmap backends)
     bool kv_gpu_mapped_ = false;
     std::vector<int64_t> kv_reg_blocks_;  // per QSA slot: registered block prefix for GPU mapping
@@ -138,6 +183,11 @@ private:
 
     uint16_t* exl3_ws_ = nullptr;  // 8 * max n_in half workspace
     size_t exl3_ws_bytes_ = 0;
+    uint16_t* exl3_multi_ws_ = nullptr;  // fixed 8-row multi-row exact GEMV workspace
+    size_t exl3_multi_ws_bytes_ = 0;
+    float* argmax_scratch_ = nullptr;    // [max_verify_rows * kArgmaxBlocks * 2] floats/ints
+    int32_t* argmax_out_dev_ = nullptr;  // [max_verify_rows] device argmax results
+    int32_t* argmax_pin_ = nullptr;      // pinned host [max_verify_rows] argmax results
 
     float* inv_freq_dev_ = nullptr;
     int inv_freq_len_ = 0;
@@ -242,7 +292,11 @@ private:
     void free_prefill_kv();
     void resize_expert_cache(int new_slots);
     void ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_dev);
-    void ple_prefill(const float* ple_emb, int m, float* streams_batch);
+    void ple_prefill(const float* ple_emb, int m, float* streams_batch,
+                     float* normed_out = nullptr);
+    void ple_prefill_exact(const float* ple_emb, int m, float* streams_batch, float* normed_out);
+    void hc_mix_verify(const HCWeights& hc, const float* streams_batch, int m, bool combine,
+                       float* post_batch, float* mixed_batch);
     void gdn_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, float* out);
     void qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, int64_t pos,
                        float* out);
@@ -250,6 +304,32 @@ private:
     void flush_kv_disk();
     void moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float* x_half, float* out,
                        std::vector<int32_t>* sel_out);
+    void moe_layer_verify(const LayerWeights& lw, int layer_idx, const float* x_batch, int m,
+                          float* out_batch);
+    void gdn_layer_verify(const LayerWeights& lw, LayerStateDev& ls, const float* x_batch, int m,
+                          float* out_batch);
+
+    // MTP helpers
+    bool ensure_mtp_kv_registered(int64_t block_needed);
+    void init_mtp_spec_fields();
+    void free_mtp_spec_buffers();
+    void ensure_verify_buffers();
+    void gemv_exl3_dense_rows_pad(const Exl3Ref& r, const std::string& section, const float* x,
+                                  int m, float* y, bool round_out);
+    void mtp_prepare_kv_batch(const int64_t* tokens, const float* hidden_batch_dev, int64_t pos0,
+                              int m, bool update_len);
+    void mtp_prepare_prompt_superchunk(const int64_t* tokens, const float* streams, int S,
+                                       int64_t pos0);
+    void mtp_qsa_draft(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, int64_t pos,
+                       float* out);
+    void mtp_draft_token(int64_t token, int64_t pos, const float* target_hidden_dev,
+                         bool write_kv, int32_t* argmax_out, float* stack_out_dev);
+    int32_t mtp_argmax_from_head(const float* stack_half_dev);
+    void forward_verify_greedy(const std::vector<int64_t>& tokens,
+                               std::vector<int32_t>& argmax_out);
+    void qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
+                          int m, int64_t pos0, float* out_batch);
+    void replay_target_state(int k, const int64_t* tokens, const int64_t saved_ple_ids[2]);
 };
 
 }  // namespace xxq

@@ -70,6 +70,9 @@ void weighted_add(float* acc, const float* src, float weight, int n, cudaStream_
 void moe_finalize(const float* routed, const float* shared, const float* shared_logit, float* out,
                   int H, cudaStream_t s = 0);
 // Fused grouped-MoE finalize: routed = sum_k rw[k] * dy[k] in selection order, then + shared*sigmoid.
+void moe_weighted_finalize_grouped_multi(const float* dy_all, const float* rw,
+                                          const float* shared, const float* shared_logit,
+                                          float* out, int m, int H, int K, cudaStream_t s = 0);
 void moe_weighted_finalize_grouped(const float* dy_all, const float* rw, const float* shared,
                                    const float* shared_logit, float* out, int H, int K,
                                    cudaStream_t s = 0);
@@ -77,6 +80,10 @@ void moe_weighted_finalize_grouped(const float* dy_all, const float* rw, const f
 // QSA attention/indexer helpers.
 void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads, int head_dim,
                          cudaStream_t s = 0);
+// Greedy argmax over float logits (lowest index on exact ties, matching sequential CPU argmax).
+// Requires scratch >= m * 256 * (sizeof(float) + sizeof(int32_t)); out_dev gets m indices.
+constexpr int kArgmaxBlocks = 256;
+void argmax_rows(const float* logits, int m, int n, int32_t* out_dev, float* scratch, cudaStream_t s = 0);
 void sigmoid_gate_mul_half(float* o, const float* g, int n, cudaStream_t s = 0);
 void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s = 0);
 // Direct host-mapped planar KV helpers (fp16 K/V block layout: [block][4xK][4xV]).

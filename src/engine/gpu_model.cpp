@@ -22,6 +22,7 @@
 
 namespace xxq {
 
+
 namespace {
 constexpr size_t kArenaFloats = 12u * 1024u * 1024u;  // 48 MiB decode activation bump arena
 inline void cuda_ok(cudaError_t e, const char* what) { cuda::check_cuda(e, what); }
@@ -290,8 +291,16 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
              "copy inv_freq");
 
     upload_sections();
-    if (W_.mtp.present && std::getenv("XXQ_MTP_PROBE")) {
-        mtp_probe_ = true;
+    mtp_probe_ = W_.mtp.present && std::getenv("XXQ_MTP_PROBE") != nullptr;
+    mtp_spec_ = W_.mtp.present &&
+                (std::getenv("XXQ_MTP_SPEC") != nullptr || std::getenv("XXQ_MTP") != nullptr);
+    if (mtp_spec_ && max_context_tokens_ > 400000) {
+        // Draft KV is host-mapped planar; keep it within a sane host RAM budget for now.
+        std::fprintf(stderr, "[xxq] MTP disabled: max-context %lld too large for host draft KV\n",
+                     (long long)max_context_tokens_);
+        mtp_spec_ = false;
+    }
+    if (mtp_probe_ || mtp_spec_) {
         const PackSection& msec = W_.pack.section("mtp");
         mtp_size_ = (size_t)msec.size;
         mtp_pack_off_ = msec.offset;
@@ -305,9 +314,12 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
             cuda_ok(cudaMemcpy(mtp_dev_ + done, mbuf.data(), n, cudaMemcpyHostToDevice), "upload mtp");
             done += n;
         }
-        cuda_ok(cudaMalloc(&mtp_last_hidden_dev_, (size_t)H_ * D_ * sizeof(float)),
-                 "cudaMalloc mtp hidden");
-        vram_bytes_ += (size_t)H_ * D_ * sizeof(float);
+        if (mtp_probe_) {
+            cuda_ok(cudaMalloc(&mtp_last_hidden_dev_, (size_t)H_ * D_ * sizeof(float)),
+                     "cudaMalloc mtp hidden");
+            vram_bytes_ += (size_t)H_ * D_ * sizeof(float);
+        }
+        if (mtp_spec_) init_mtp_spec_fields();
     }
 
     exl3_ws_bytes_ = cuda::exl3_gemv_workspace_bytes(8192, 8192, 1);
@@ -320,7 +332,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     vram_bytes_ += arena_floats_ * sizeof(float);
 
     alloc_state();
-    if (mtp_probe_) {
+    if (mtp_probe_ || mtp_spec_) {
         const ModelConfig& cfg = W_.cfg;
         LayerStateDev s{};
         size_t kv_count = (size_t)std::max(1, gpu_kv_cap_) * (size_t)kv_dim_;
@@ -391,7 +403,8 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     ram_slots_ = std::max(0, ram_expert_slots);
     if (ram_expert_slots <= 0) {
         const size_t avail = read_mem_available_bytes();
-        const size_t kv_ram_bytes = (kv_.backend() == KvDiskStore::Backend::Ram) ? kv_.memory_bytes() : 0;
+        const size_t kv_ram_bytes = ((kv_.backend() == KvDiskStore::Backend::Ram) ? kv_.memory_bytes() : 0) +
+                                    (mtp_spec_ ? mtp_kv_bytes_ : 0);
         size_t reserve_free = 1536ull << 20;
         if (const char* e = std::getenv("XXQ_RAM_RESERVE_MB")) {
             int v = std::atoi(e);
@@ -467,8 +480,10 @@ GpuModel::~GpuModel() {
     if (lmhead_dev_) cudaFree(lmhead_dev_);
     if (mtp_dev_) cudaFree(mtp_dev_);
     if (mtp_last_hidden_dev_) cudaFree(mtp_last_hidden_dev_);
+    free_mtp_spec_buffers();
     if (arena_) cudaFree(arena_);
     if (exl3_ws_) cudaFree(exl3_ws_);
+    if (exl3_multi_ws_) cudaFree(exl3_multi_ws_);
     if (inv_freq_dev_) cudaFree(inv_freq_dev_);
     if (ple_conv_state_) cudaFree(ple_conv_state_);
     for (auto& s : state_dev_) {
@@ -511,6 +526,110 @@ GpuModel::~GpuModel() {
     if (ntok_dev_) cudaFree(ntok_dev_);
     if (pref_k_) cudaFree(pref_k_);
     if (pref_v_) cudaFree(pref_v_);
+}
+
+void GpuModel::init_mtp_spec_fields() {
+    const ModelConfig& cfg = W_.cfg;
+    mtp_kv_max_blocks_ = (max_context_tokens_ + 3) / 4 + 1;
+    mtp_kv_bytes_ = (size_t)mtp_kv_max_blocks_ * 8192u;
+    void* p = mmap(nullptr, mtp_kv_bytes_, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) throw std::runtime_error("MTP KV mmap failed");
+    mtp_kv_host_ = reinterpret_cast<uint8_t*>(p);
+    mtp_kv_dev_ = reinterpret_cast<uint16_t*>(p);
+    mtp_kv_reg_blocks_ = 0;
+    // Establish UVA mapping on a small first chunk; remaining chunks are registered lazily.
+    const int64_t chunk_blocks = 2048;
+    const size_t first_bytes = (size_t)std::min<int64_t>(chunk_blocks, mtp_kv_max_blocks_) * 8192u;
+    cudaError_t e = cudaHostRegister(mtp_kv_host_, first_bytes,
+                                     cudaHostRegisterMapped | cudaHostRegisterPortable);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        ::munmap(mtp_kv_host_, mtp_kv_bytes_);
+        mtp_kv_host_ = nullptr;
+        mtp_kv_dev_ = nullptr;
+        throw std::runtime_error("MTP KV cudaHostRegister failed");
+    }
+    void* dp = nullptr;
+    cudaError_t ge = cudaHostGetDevicePointer(&dp, mtp_kv_host_, 0);
+    if (ge != cudaSuccess || dp != mtp_kv_host_) {
+        if (ge != cudaSuccess) cudaGetLastError();
+        cudaHostUnregister(mtp_kv_host_);
+        ::munmap(mtp_kv_host_, mtp_kv_bytes_);
+        mtp_kv_host_ = nullptr;
+        mtp_kv_dev_ = nullptr;
+        throw std::runtime_error("MTP KV UVA mapping unavailable");
+    }
+    mtp_kv_reg_blocks_ = std::min<int64_t>(chunk_blocks, mtp_kv_max_blocks_);
+    mtp_kv_uva_ok_ = true;
+    gdn_layer_ord_.assign((size_t)cfg.num_hidden_layers, -1);
+    n_gdn_layers_ = 0;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i)
+        if (!W_.layers[i].is_full) gdn_layer_ord_[(size_t)i] = n_gdn_layers_++;
+    const size_t hc = (size_t)H_ * D_;
+    cuda_ok(cudaMalloc(&target_last_hidden_dev_, hc * sizeof(float)), "mtp target hidden");
+    cuda_ok(cudaMalloc(&mtp_stack_prev_dev_, hc * sizeof(float)), "mtp prev stack");
+    cuda_ok(cudaMalloc(&mtp_stack_cur_dev_, hc * sizeof(float)), "mtp cur stack");
+    vram_bytes_ += 3 * hc * sizeof(float);
+    cuda_ok(cudaMemset(target_last_hidden_dev_, 0, hc * sizeof(float)), "zero mtp target hidden");
+    std::fprintf(stderr, "[xxq] MTP speculative mode enabled: draft KV host %.0f MiB (lazy mapped)\n",
+                 (double)mtp_kv_bytes_ / (1024.0 * 1024.0));
+}
+
+void GpuModel::free_mtp_spec_buffers() {
+    if (mtp_kv_host_) {
+        if (mtp_kv_uva_ok_) {
+            const int64_t chunk_blocks = 2048;
+            int64_t start = 0;
+            while (start < mtp_kv_reg_blocks_) {
+                const int64_t n = std::min<int64_t>(chunk_blocks, mtp_kv_max_blocks_ - start);
+                cudaHostUnregister(mtp_kv_host_ + (size_t)start * 8192u);
+                start += n;
+            }
+        }
+        ::munmap(mtp_kv_host_, mtp_kv_bytes_);
+        mtp_kv_host_ = nullptr;
+        mtp_kv_dev_ = nullptr;
+        mtp_kv_reg_blocks_ = 0;
+    }
+    auto cfree = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    cfree(target_last_hidden_dev_);
+    cfree(mtp_stack_prev_dev_);
+    cfree(mtp_stack_cur_dev_);
+    cfree(verify_hidden_dev_);
+    cfree(verify_gdn_mixed_);
+    cfree(verify_ple_normed_);
+    if (snap_gdn_) { cudaFree(snap_gdn_); snap_gdn_ = nullptr; }
+    if (snap_ple_) { cudaFree(snap_ple_); snap_ple_ = nullptr; }
+    if (snap_qsa_raw_) { cudaFree(snap_qsa_raw_); snap_qsa_raw_ = nullptr; }
+    if (verify_qsa_raw_) { cudaFree(verify_qsa_raw_); verify_qsa_raw_ = nullptr; }
+    if (verify_sel_pin_) { cudaFreeHost(verify_sel_pin_); verify_sel_pin_ = nullptr; }
+    if (verify_rw_pin_) { cudaFreeHost(verify_rw_pin_); verify_rw_pin_ = nullptr; }
+    if (argmax_scratch_) { cudaFree(argmax_scratch_); argmax_scratch_ = nullptr; }
+    if (argmax_out_dev_) { cudaFree(argmax_out_dev_); argmax_out_dev_ = nullptr; }
+    if (argmax_pin_) { cudaFreeHost(argmax_pin_); argmax_pin_ = nullptr; }
+    verify_buffers_allocated_ = false;
+}
+
+bool GpuModel::ensure_mtp_kv_registered(int64_t block_needed) {
+    if (!mtp_kv_host_ || !mtp_kv_uva_ok_) return false;
+    const int64_t want = std::min<int64_t>(mtp_kv_max_blocks_, block_needed + 1);
+    if (want <= mtp_kv_reg_blocks_) return true;
+    const int64_t chunk_blocks = 2048;
+    while (mtp_kv_reg_blocks_ < want) {
+        const int64_t start = mtp_kv_reg_blocks_;
+        const int64_t n = std::min<int64_t>(chunk_blocks, mtp_kv_max_blocks_ - start);
+        cudaError_t e = cudaHostRegister(mtp_kv_host_ + (size_t)start * 8192u, (size_t)n * 8192u,
+                                         cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            std::fprintf(stderr, "[xxq] MTP KV chunk register failed: %s\n",
+                         cudaGetErrorString(e));
+            return false;
+        }
+        mtp_kv_reg_blocks_ += n;
+    }
+    return true;
 }
 
 void GpuModel::upload_sections() {
@@ -589,6 +708,15 @@ void GpuModel::reset() {
     }
     ple_ids_[0] = cfg.eos_token_id;
     ple_ids_[1] = cfg.eos_token_id;
+    if (mtp_spec_ && mtp_state_idx_ >= 0) {
+        mtp_len_ = 0;
+        if (state_dev_[(size_t)mtp_state_idx_].raw_block)
+            cuda_ok(cudaMemset(state_dev_[(size_t)mtp_state_idx_].raw_block, 0,
+                               (size_t)4 * cfg.indexer_head_dim * 2), "zero mtp raw");
+        if (target_last_hidden_dev_)
+            cuda_ok(cudaMemset(target_last_hidden_dev_, 0, (size_t)H_ * D_ * sizeof(float)),
+                     "zero mtp target hidden");
+    }
     if (!std::getenv("XXQ_KV_NO_RESET")) kv_.reset_session();
     for (auto& b : pooled_pending_block_) b = -1;
     kv_deferred_pos_ = -1;
@@ -1464,11 +1592,190 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
     }
 }
 
+void GpuModel::gdn_layer_verify(const LayerWeights& lw, LayerStateDev& ls, const float* x_batch,
+                                int m, float* out_batch) {
+    const ModelConfig& cfg = W_.cfg;
+    const int nk = cfg.linear_num_key_heads, nv = cfg.linear_num_value_heads;
+    const int kd = cfg.linear_key_head_dim, vd = cfg.linear_value_head_dim;
+    const int channels = 2 * nk * kd + nv * vd;
+    const int zn = nv * vd;
+    float* qkv = alloc_f32((size_t)m * channels);
+    gemv_exl3_dense_rows(lw.gdn.in_qkv, "dense", x_batch, m, qkv, false);
+    float* z = alloc_f32((size_t)m * zn);
+    gemv_exl3_dense_rows(lw.gdn.in_z, "dense", x_batch, m, z, false);
+    float* beta = alloc_f32((size_t)m * nv);
+    float* gv = alloc_f32((size_t)m * nv);
+    cuda::gdn_ba_fused_batch(tensor_dev_u16(lw.gdn.in_b), tensor_dev_u16(lw.gdn.in_a),
+                             is_bf16(lw.gdn.in_b), tensor_dev_u16(lw.gdn.dt_bias),
+                             tensor_dev_u16(lw.gdn.a_log), x_batch, m, beta, gv, nv, D_);
+    float* conv_out = alloc_f32((size_t)m * channels);
+    cuda::gdn_conv_chunk(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out, m, channels,
+                         cfg.linear_conv_kernel_dim, 0);
+    float* core = alloc_f32((size_t)m * zn);
+    cuda::gdn_recurrence_chunk(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
+    float* norm_half = alloc_f32((size_t)m * zn);
+    cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, m * nv, vd,
+                                 (float)cfg.rms_norm_eps, 0);
+    gemv_exl3_dense_rows(lw.gdn.out_proj, "dense", norm_half, m, out_batch, false);
+
+}
+
+void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const float* x_batch,
+                                int m, float* out_batch) {
+    const ModelConfig& cfg = W_.cfg;
+    const int H = cfg.hidden_size, I = cfg.moe_intermediate_size;
+    const int E = cfg.num_experts, K = cfg.num_experts_per_tok;
+    // Gate logits: multi-row raw matvec preserves the exact single-row FMA order per row.
+    float* logits = alloc_f32((size_t)m * E);
+    cuda::matvec_raw_rows(tensor_dev_u16(lw.moe.gate), is_bf16(lw.moe.gate), x_batch, m, D_,
+                          logits, E, 0, 0.0f);
+    int32_t* sel_dev = reinterpret_cast<int32_t*>(alloc_f32((size_t)m * K));
+    float* rw_dev = alloc_f32((size_t)m * K);
+    cuda::moe_route_batch(logits, m, E, K, sel_dev, rw_dev, 0);
+    cuda_ok(cudaEventRecord(route_kernel_ev_, 0), "verify route event");
+    cuda_ok(cudaStreamWaitEvent(aux_stream_, route_kernel_ev_, 0), "verify aux wait route");
+    cuda_ok(cudaMemcpyAsync(verify_sel_pin_, sel_dev, (size_t)m * K * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, aux_stream_), "verify sel d2h");
+    cuda_ok(cudaMemcpyAsync(verify_rw_pin_, rw_dev, (size_t)m * K * sizeof(float),
+                            cudaMemcpyDeviceToHost, aux_stream_), "verify rw d2h");
+    cuda_ok(cudaEventRecord(route_copy_ev_, aux_stream_), "verify route copy event");
+
+    // Shared expert (overlaps the route readback). Per-row ops keep exact single-token values.
+    float* sg = alloc_f32((size_t)m);
+    cuda::matvec_raw_rows(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate),
+                          x_batch, m, D_, sg, 1, 0, 0.0f);
+    float* sgy = alloc_f32((size_t)m * I);
+    gemv_exl3_dense_rows(lw.moe.shared.gate, "dense", x_batch, m, sgy, true);
+    float* suy = alloc_f32((size_t)m * I);
+    gemv_exl3_dense_rows(lw.moe.shared.up, "dense", x_batch, m, suy, true);
+    cuda::silu_mul_half(sgy, suy, sgy, m * I, 0);
+    float* sdown = alloc_f32((size_t)m * H);
+    gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy, m, sdown, false);
+
+    cuda_ok(cudaEventSynchronize(route_copy_ev_), "verify route sync");
+    const ExpertLayout& L = W_.pack.layout;
+    const int kt_gu = H / 16, nt_gu = I / 16;
+    const int kt_d = I / 16, nt_d = H / 16;
+    std::vector<uint8_t*> bases((size_t)m * K);
+    for (int t = 0; t < m; ++t)
+        for (int k = 0; k < K; ++k)
+            bases[(size_t)t * K + k] =
+                expert_slot_base(layer_idx, verify_sel_pin_[(size_t)t * K + k]);
+    finish_expert_copies(layer_idx);
+    const bool grouped = (K <= 16 && kt_gu == 128 && nt_gu == 32 && kt_d == 32 && nt_d == 128);
+    if (grouped && m == 2 && K == 8) {
+        // Two verified rows: merge the 16 expert kernels into single grouped launches (same
+        // per-expert math/kernels, fewer launches). Partial workspace capacity fits exactly:
+        // gate/up 16*2*4*512 = 65536 floats; down 16*2*2048 = 65536 floats.
+        const int NE = 16;
+        cuda::MoeGateUpExpert gu[16];
+        cuda::MoeDownExpert dn[16];
+        const float* xptrs[16];
+        for (int e = 0; e < NE; ++e) {
+            uint8_t* base = bases[(size_t)e];
+            auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+            gu[e].gate_trellis = u16(L.gate_trellis);
+            gu[e].gate_suh = u16(L.gate_suh);
+            gu[e].gate_svh = u16(L.gate_svh);
+            gu[e].up_trellis = u16(L.up_trellis);
+            gu[e].up_suh = u16(L.up_suh);
+            gu[e].up_svh = u16(L.up_svh);
+            xptrs[e] = x_batch + (size_t)(e / K) * D_;
+        }
+        float* gu_gate = alloc_f32((size_t)NE * I);
+        float* gu_up = alloc_f32((size_t)NE * I);
+        cuda::moe_gate_up_grouped_multi(gu, xptrs, NE, kt_gu, nt_gu, 4, gu_gate, gu_up, I,
+                                        exl3_ws_, 0);
+        cuda::silu_mul_half(gu_gate, gu_up, gu_gate, NE * I);
+        float* dy_all = alloc_f32((size_t)NE * H);
+        for (int e = 0; e < NE; ++e) {
+            uint8_t* base = bases[(size_t)e];
+            auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+            dn[e].down_trellis = u16(L.down_trellis);
+            dn[e].down_suh = u16(L.down_suh);
+            dn[e].down_svh = u16(L.down_svh);
+            dn[e].x = gu_gate + (size_t)e * I;
+            dn[e].y = dy_all + (size_t)e * H;
+        }
+        cuda::moe_down_grouped(dn, NE, kt_d, nt_d, 2, exl3_ws_, 0);
+        cuda::moe_weighted_finalize_grouped_multi(dy_all, rw_dev, sdown, sg, out_batch, 2, H, K, 0);
+        return;
+    }
+    for (int t = 0; t < m; ++t) {
+        const float* x_row = x_batch + (size_t)t * D_;
+        float* out_row = out_batch + (size_t)t * D_;
+        if (grouped) {
+            cuda::MoeGateUpExpert gu[16];
+            for (int k = 0; k < K; ++k) {
+                uint8_t* base = bases[(size_t)t * K + k];
+                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+                gu[k].gate_trellis = u16(L.gate_trellis);
+                gu[k].gate_suh = u16(L.gate_suh);
+                gu[k].gate_svh = u16(L.gate_svh);
+                gu[k].up_trellis = u16(L.up_trellis);
+                gu[k].up_suh = u16(L.up_suh);
+                gu[k].up_svh = u16(L.up_svh);
+            }
+            float* gu_gate = alloc_f32((size_t)K * I);
+            float* gu_up = alloc_f32((size_t)K * I);
+            cuda::moe_gate_up_grouped(gu, K, kt_gu, nt_gu, 4, x_row, gu_gate, gu_up, I, exl3_ws_, 0);
+            cuda::silu_mul_half(gu_gate, gu_up, gu_gate, K * I);
+            float* dy_all = alloc_f32((size_t)K * H);
+            cuda::MoeDownExpert dn[16];
+            for (int k = 0; k < K; ++k) {
+                uint8_t* base = bases[(size_t)t * K + k];
+                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+                dn[k].down_trellis = u16(L.down_trellis);
+                dn[k].down_suh = u16(L.down_suh);
+                dn[k].down_svh = u16(L.down_svh);
+                dn[k].x = gu_gate + (size_t)k * I;
+                dn[k].y = dy_all + (size_t)k * H;
+            }
+            cuda::moe_down_grouped(dn, K, kt_d, nt_d, 2, exl3_ws_, 0);
+            cuda::moe_weighted_finalize_grouped(dy_all, rw_dev + (size_t)t * K,
+                                                sdown + (size_t)t * H, sg + (size_t)t, out_row, H, K);
+        } else {
+            float* routed = alloc_f32(H);
+            cuda_ok(cudaMemset(routed, 0, H * sizeof(float)), "memset routed");
+            for (int k = 0; k < K; ++k) {
+                uint8_t* base = bases[(size_t)t * K + k];
+                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+                float* gy = alloc_f32(I);
+                gemv_exl3_ptrs(u16(L.gate_trellis), u16(L.gate_suh), u16(L.gate_svh), kt_gu, nt_gu,
+                               64, x_row, gy, 1);
+                float* uy = alloc_f32(I);
+                gemv_exl3_ptrs(u16(L.up_trellis), u16(L.up_suh), u16(L.up_svh), kt_gu, nt_gu, 64,
+                               x_row, uy, 1);
+                cuda::silu_mul_half(gy, uy, gy, I);
+                float* dy = alloc_f32(H);
+                gemv_exl3_ptrs(u16(L.down_trellis), u16(L.down_suh), u16(L.down_svh), kt_d, nt_d, 64,
+                               gy, dy, 0);
+                cuda::weighted_add(routed, dy, verify_rw_pin_[(size_t)t * K + k], H);
+            }
+            cuda::moe_finalize(routed, sdown + (size_t)t * H, sg + (size_t)t, out_row, H);
+        }
+    }
+}
+
 void GpuModel::gemv_exl3_dense_rows(const Exl3Ref& r, const std::string& section, const float* x,
                                     int m, float* y, bool round_out) {
     if (!r.valid) throw std::runtime_error("invalid EXL3 ref");
     const int n_in = r.kt * 16, n_out = r.nt * 16;
     if (m < 8) {
+        if (m >= 2 && !exl3_multi_ws_) {
+            exl3_multi_ws_bytes_ = cuda::exl3_gemv_workspace_bytes(8192, 8192, 8);
+            cuda_ok(cudaMalloc(&exl3_multi_ws_, exl3_multi_ws_bytes_), "cudaMalloc exl3 multi ws");
+            cuda_ok(cudaMemset(exl3_multi_ws_, 0, exl3_multi_ws_bytes_), "zero exl3 multi ws");
+            vram_bytes_ += exl3_multi_ws_bytes_;
+        }
+        if (m >= 2 &&
+            cuda::exl3_gemv_multi_exact(exl3_ptr(section, r.trellis_off),
+                                        exl3_ptr(section, r.suh_off),
+                                        exl3_ptr(section, r.svh_off), r.kt, r.nt, r.words16, x,
+                                        n_in, y, n_out, m, exl3_multi_ws_, 0)) {
+            if (round_out) cuda::round_half_f32(y, y, m * n_out);
+            return;
+        }
         for (int row = 0; row < m; ++row)
             gemv_exl3_ptrs(exl3_ptr(section, r.trellis_off), exl3_ptr(section, r.suh_off),
                            exl3_ptr(section, r.svh_off), r.kt, r.nt, r.words16,
@@ -1478,6 +1785,29 @@ void GpuModel::gemv_exl3_dense_rows(const Exl3Ref& r, const std::string& section
     cuda::exl3_gemv_rows(exl3_ptr(section, r.trellis_off), exl3_ptr(section, r.suh_off),
                          exl3_ptr(section, r.svh_off), r.kt, r.nt, r.words16, x, n_in, y, n_out, m,
                          round_out, exl3_ws_, 0);
+}
+
+void GpuModel::hc_mix_verify(const HCWeights& hc, const float* streams_batch, int m, bool combine,
+                             float* post_batch, float* mixed_batch) {
+    const int hc_dim = H_ * D_;
+    const int rank = (int)hc.down.shape[0];
+    if ((int)hc.down.shape[1] != hc_dim) throw std::runtime_error("hc down shape");
+    float* normed = alloc_f32(m * hc_dim);
+    cuda::rms_norm(streams_batch, tensor_dev_u16(hc.hc_norm), is_bf16(hc.hc_norm), normed, m * H_,
+                   D_, H_, 1.0f, (float)W_.cfg.rms_norm_eps, 1, false);
+    float* dm = alloc_f32(m * rank);
+    cuda::matvec_raw_rows(tensor_dev_u16(hc.down), is_bf16(hc.down), normed, m, hc_dim, dm, rank,
+                          1, (float)H_);
+    float* g = alloc_f32(m * hc_dim);
+    cuda::matvec_raw_rows(tensor_dev_u16(hc.up), is_bf16(hc.up), dm, m, rank, g, hc_dim, 0, 0.0f);
+    cuda::hc_mixed_batch(normed, g, mixed_batch, m, H_, D_, 0);
+    if (combine) {
+        if (!hc.inject.valid) throw std::runtime_error("hc inject missing");
+        float* dinj = alloc_f32(m * H_);
+        cuda::matvec_raw_rows(tensor_dev_u16(hc.inject), is_bf16(hc.inject), normed, m, hc_dim,
+                              dinj, H_, 0, 0.0f);
+        cuda::hc_post_batch(dinj, post_batch, m, H_, 0);
+    }
 }
 
 void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, bool combine,
@@ -1637,7 +1967,8 @@ void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_de
              "copy ple emb batch");
 }
 
-void GpuModel::ple_prefill(const float* ple_emb, int m, float* streams_batch) {
+void GpuModel::ple_prefill(const float* ple_emb, int m, float* streams_batch,
+                           float* normed_out) {
     const ModelConfig& cfg = W_.cfg;
     const int hc_dim = H_ * D_;
     float* key_all = alloc_f32(m * hc_dim);
@@ -1666,6 +1997,51 @@ void GpuModel::ple_prefill(const float* ple_emb, int m, float* streams_batch) {
         float* normed = alloc_f32(hc_dim);
         cuda::rms_norm(gated, tensor_dev_u16(W_.ple.norm_conv), is_bf16(W_.ple.norm_conv), normed, H_,
                        D_, H_, 1.0f, (float)cfg.rms_norm_eps, 0, true);
+        if (normed_out) {
+            cuda_ok(cudaMemcpyAsync(normed_out + (size_t)t * hc_dim, normed,
+                                    (size_t)hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+                     "capture ple normed");
+        }
+        cuda::ple_conv_step(tensor_dev_u16(W_.ple.conv1d), ple_conv_state_, normed, gated, streams,
+                            hc_dim, win, cfg.ngram_size);
+    }
+    arena_used_ = base;
+}
+
+void GpuModel::ple_prefill_exact(const float* ple_emb, int m, float* streams_batch,
+                                 float* normed_out) {
+    const ModelConfig& cfg = W_.cfg;
+    const int hc_dim = H_ * D_;
+    const int win = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+    const size_t base = arena_used_;
+    for (int t = 0; t < m; ++t) {
+        arena_used_ = base;
+        const float* emb = ple_emb + (size_t)t * cfg.ple_embed_dim;
+        float* streams = streams_batch + (size_t)t * hc_dim;
+        float* key = alloc_f32(hc_dim);
+        cuda::matvec_raw_fast(tensor_dev_u16(W_.ple.key_proj), is_bf16(W_.ple.key_proj), emb, key,
+                              hc_dim, cfg.ple_embed_dim);
+        cuda::round_half_f32(key, key, hc_dim);
+        float* value = alloc_f32(D_);
+        cuda::matvec_raw_fast(tensor_dev_u16(W_.ple.value_proj), is_bf16(W_.ple.value_proj), emb,
+                              value, D_, cfg.ple_embed_dim);
+        cuda::round_half_f32(value, value, D_);
+        float* key_n = alloc_f32(hc_dim);
+        cuda::rms_norm(key, tensor_dev_u16(W_.ple.norm_key), is_bf16(W_.ple.norm_key), key_n, H_, D_,
+                       H_, 1.0f, (float)cfg.rms_norm_eps, 0, false);
+        float* query_n = alloc_f32(hc_dim);
+        cuda::rms_norm(streams, tensor_dev_u16(W_.ple.norm_query), is_bf16(W_.ple.norm_query),
+                       query_n, H_, D_, H_, 1.0f, (float)cfg.rms_norm_eps, 0, false);
+        float* gated = alloc_f32(hc_dim);
+        cuda::ple_gate(key_n, query_n, value, gated, H_, D_, 1.0f / std::sqrt((float)D_));
+        float* normed = alloc_f32(hc_dim);
+        cuda::rms_norm(gated, tensor_dev_u16(W_.ple.norm_conv), is_bf16(W_.ple.norm_conv), normed, H_,
+                       D_, H_, 1.0f, (float)cfg.rms_norm_eps, 0, true);
+        if (normed_out) {
+            cuda_ok(cudaMemcpyAsync(normed_out + (size_t)t * hc_dim, normed,
+                                    (size_t)hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+                     "capture ple normed exact");
+        }
         cuda::ple_conv_step(tensor_dev_u16(W_.ple.conv1d), ple_conv_state_, normed, gated, streams,
                             hc_dim, win, cfg.ngram_size);
     }
@@ -2084,6 +2460,8 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     constexpr int kSuperShort = 8192;
     constexpr int kSuperLongMax = 131072;
     const size_t total_new = tokens.size();
+    if (mtp_spec_ && mtp_len_ != cache_len_)
+        throw std::runtime_error("MTP state desynchronized in forward_prefill");
     if (!(cache_len_ + (int64_t)total_new > gpu_kv_cap_ || cache_len_ == 0 && total_new > (size_t)gpu_kv_cap_)) {
         // Short/mirror-resident prefill path needs the GPU KV mirror.
         if (total_new <= (size_t)gpu_kv_cap_) ensure_gpu_kv_mirror();
@@ -2156,6 +2534,20 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     size_t saved_arena_used = arena_used_;
     bool temp_arena = false;
     if (prefill_need > arena_floats_) {
+        const size_t need_bytes = prefill_need * sizeof(float) + (64ull << 20);
+        size_t free_b = 0, total_b = 0;
+        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill arena");
+        if (need_bytes > free_b && lmhead_dev_) {
+            // Short-context prefill skips the long-path planner; free the unused lm_head for the
+            // duration of this call (restored below) so auto-sized expert caches do not OOM.
+            release_lmhead_vram();
+            cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill arena 2");
+        }
+        if (need_bytes > free_b && !shrunk_experts && exp_slots_ > 256) {
+            resize_expert_cache(256);
+            shrunk_experts = true;
+            cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill arena 3");
+        }
         cuda_ok(cudaMalloc(&arena_, prefill_need * sizeof(float)), "cudaMalloc prefill arena");
         vram_bytes_ += prefill_need * sizeof(float);
         arena_floats_ = prefill_need;
@@ -2256,6 +2648,10 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 psync(); tp_apply += pnow() - tap1;
             }
         }
+        if (mtp_spec_) {
+            arena_used_ = persist_end;
+            mtp_prepare_prompt_superchunk(tokens.data() + off, streams, S, pos_chunk0);
+        }
         arena_used_ = 0;
         cache_len_ += S;
         off += (size_t)S;
@@ -2330,6 +2726,10 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
         throw std::runtime_error("GpuModel max_context_tokens exceeded");
     const int64_t pos = cache_len_;
     arena_used_ = 0;
+    if (mtp_spec_) {
+        if (mtp_len_ != pos) throw std::runtime_error("MTP state desynchronized in forward");
+        mtp_prepare_kv_batch(&token, target_last_hidden_dev_, pos, 1, true);
+    }
     const bool prof = std::getenv("XXQ_PROFILE") != nullptr;
     const bool evprof = std::getenv("XXQ_PROFILE_EVENTS") != nullptr;
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
@@ -2471,6 +2871,7 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
     sync_if_prof(); double th0 = pnow();
     ev_mark("hc");
     if (mtp_probe_) cuda::round_half_f32(mtp_last_hidden_dev_, streams, H_ * D_, 0);
+    if (mtp_spec_) cuda::round_half_f32(target_last_hidden_dev_, streams, H_ * D_, 0);
     float* mixer_post = alloc_f32(H_);
     float* final_mixed = alloc_f32(D_);
     hc_mix_gpu(W_.mixer, streams, false, mixer_post, final_mixed);
@@ -2530,6 +2931,874 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
     return res;
 }
 
+
+
+void GpuModel::ensure_verify_buffers() {
+    if (verify_buffers_allocated_) return;
+    const ModelConfig& cfg = W_.cfg;
+    if ((int)gdn_layer_ord_.size() != cfg.num_hidden_layers) {
+        gdn_layer_ord_.assign((size_t)cfg.num_hidden_layers, -1);
+        n_gdn_layers_ = 0;
+        for (int i = 0; i < cfg.num_hidden_layers; ++i)
+            if (!W_.layers[i].is_full) gdn_layer_ord_[(size_t)i] = n_gdn_layers_++;
+    }
+    const size_t hc = (size_t)H_ * D_;
+    const size_t conv_bytes = (size_t)(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
+                                       cfg.linear_num_value_heads * cfg.linear_value_head_dim) *
+                              cfg.linear_conv_kernel_dim * 2;
+    const size_t gdn_bytes = (size_t)cfg.linear_num_value_heads * cfg.linear_key_head_dim *
+                             cfg.linear_value_head_dim * 2;
+    snap_gdn_bytes_ = (size_t)n_gdn_layers_ * (conv_bytes + gdn_bytes);
+    cuda_ok(cudaMalloc(&snap_gdn_, snap_gdn_bytes_), "mtp snap gdn");
+    if (W_.has_ple) {
+        int win = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        snap_ple_bytes_ = hc * (size_t)win * 2;
+        cuda_ok(cudaMalloc(&snap_ple_, snap_ple_bytes_), "mtp snap ple");
+    }
+    cuda_ok(cudaMalloc(&verify_hidden_dev_, (size_t)max_verify_rows_ * hc * sizeof(float)),
+             "mtp verify hidden");
+    cuda_ok(cudaMalloc(&verify_gdn_mixed_,
+                       (size_t)n_gdn_layers_ * (size_t)max_verify_rows_ * D_ * sizeof(float)),
+             "mtp verify gdn mixed");
+    cuda_ok(cudaMalloc(&verify_ple_normed_, (size_t)max_verify_rows_ * hc * sizeof(float)),
+             "mtp verify ple normed");
+    const size_t raw_slot_bytes = (size_t)4 * cfg.indexer_head_dim * 2;
+    cuda_ok(cudaMalloc(&snap_qsa_raw_, (size_t)n_qsa_ * raw_slot_bytes), "mtp snap qsa raw");
+    cuda_ok(cudaMalloc(&verify_qsa_raw_,
+                       (size_t)n_qsa_ * (size_t)max_verify_rows_ * cfg.indexer_head_dim * 2),
+             "mtp verify qsa raw");
+    cuda_ok(cudaHostAlloc(&verify_sel_pin_,
+                          (size_t)max_verify_rows_ * (size_t)cfg.num_experts_per_tok * sizeof(int32_t),
+                          cudaHostAllocDefault), "verify sel pin");
+    cuda_ok(cudaHostAlloc(&verify_rw_pin_,
+                          (size_t)max_verify_rows_ * (size_t)cfg.num_experts_per_tok * sizeof(float),
+                          cudaHostAllocDefault), "verify rw pin");
+    if (!argmax_scratch_) {
+        const size_t am_scratch = (size_t)max_verify_rows_ * cuda::kArgmaxBlocks * 2 * sizeof(float);
+        cuda_ok(cudaMalloc(&argmax_scratch_, am_scratch), "cudaMalloc argmax scratch");
+        cuda_ok(cudaMalloc(&argmax_out_dev_, (size_t)max_verify_rows_ * sizeof(int32_t)),
+                 "cudaMalloc argmax out");
+        cuda_ok(cudaHostAlloc(&argmax_pin_, (size_t)max_verify_rows_ * sizeof(int32_t),
+                              cudaHostAllocDefault), "argmax pin");
+        vram_bytes_ += am_scratch + (size_t)max_verify_rows_ * sizeof(int32_t);
+    }
+    vram_bytes_ += snap_gdn_bytes_ + snap_ple_bytes_ +
+                   (size_t)max_verify_rows_ * hc * sizeof(float) * 2 +
+                   (size_t)n_gdn_layers_ * (size_t)max_verify_rows_ * D_ * sizeof(float) +
+                   (size_t)n_qsa_ * raw_slot_bytes +
+                   (size_t)n_qsa_ * (size_t)max_verify_rows_ * cfg.indexer_head_dim * 2;
+    verify_buffers_allocated_ = true;
+}
+
+void GpuModel::gemv_exl3_dense_rows_pad(const Exl3Ref& r, const std::string& section,
+                                        const float* x, int m, float* y, bool round_out) {
+    if (m <= 0) return;
+    if (!r.valid) throw std::runtime_error("invalid EXL3 ref");
+    if (m == 1) { gemv_exl3_dense(r, section, x, y, round_out); return; }
+    if (m < 8) {
+        const int n_in = r.kt * 16, n_out = r.nt * 16;
+        float* xp = alloc_f32(8 * n_in);
+        float* yp = alloc_f32(8 * n_out);
+        cuda_ok(cudaMemsetAsync(xp, 0, (size_t)8 * n_in * sizeof(float), 0), "gemv pad memset");
+        cuda_ok(cudaMemcpyAsync(xp, x, (size_t)m * n_in * sizeof(float),
+                                cudaMemcpyDeviceToDevice, 0), "gemv pad x");
+        cuda::exl3_gemv_rows(exl3_ptr(section, r.trellis_off), exl3_ptr(section, r.suh_off),
+                             exl3_ptr(section, r.svh_off), r.kt, r.nt, r.words16, xp, n_in, yp,
+                             n_out, 8, round_out, exl3_ws_, 0);
+        cuda_ok(cudaMemcpyAsync(y, yp, (size_t)m * n_out * sizeof(float),
+                                cudaMemcpyDeviceToDevice, 0), "gemv pad y");
+        return;
+    }
+    gemv_exl3_dense_rows(r, section, x, m, y, round_out);
+}
+
+void GpuModel::replay_target_state(int k, const int64_t* tokens, const int64_t saved_ple_ids[2]) {
+    const ModelConfig& cfg = W_.cfg;
+    const size_t conv_bytes = (size_t)(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
+                                       cfg.linear_num_value_heads * cfg.linear_value_head_dim) *
+                              cfg.linear_conv_kernel_dim * 2;
+    const size_t gdn_bytes = (size_t)cfg.linear_num_value_heads * cfg.linear_key_head_dim *
+                             cfg.linear_value_head_dim * 2;
+    const size_t layer_bytes = conv_bytes + gdn_bytes;
+    // Restore recurrent snapshots (GDN conv+gdn and PLE conv).
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        const int g = gdn_layer_ord_[(size_t)i];
+        if (g < 0) continue;
+        LayerStateDev& ls = state_dev_[(size_t)i];
+        const uint8_t* src = snap_gdn_ + (size_t)g * layer_bytes;
+        cuda_ok(cudaMemcpyAsync(ls.conv, src, conv_bytes, cudaMemcpyDeviceToDevice, 0), "restore conv");
+        cuda_ok(cudaMemcpyAsync(ls.gdn, src + conv_bytes, gdn_bytes, cudaMemcpyDeviceToDevice, 0),
+                "restore gdn");
+    }
+    if (W_.has_ple && snap_ple_) {
+        cuda_ok(cudaMemcpyAsync(ple_conv_state_, snap_ple_, snap_ple_bytes_,
+                                cudaMemcpyDeviceToDevice, 0), "restore ple conv");
+    }
+    // Replay accepted GDN layers with the exact mixed inputs captured during verification.
+    arena_used_ = 0;
+    float* dummy_out = alloc_f32((size_t)k * D_);
+    const size_t base = arena_used_;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        const int g = gdn_layer_ord_[(size_t)i];
+        if (g < 0) continue;
+        const float* mixed = verify_gdn_mixed_ +
+            ((size_t)g * (size_t)max_verify_rows_ * (size_t)D_);
+        for (int t = 0; t < k; ++t) {
+            arena_used_ = base;
+            gdn_layer_gpu(W_.layers[i], state_dev_[(size_t)i], mixed + (size_t)t * D_,
+                          dummy_out + (size_t)t * D_);
+        }
+    }
+    if (W_.has_ple) {
+        const int win = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
+        const int hc_dim = H_ * D_;
+        for (int t = 0; t < k; ++t) {
+            cuda::ple_conv_push(ple_conv_state_, verify_ple_normed_ + (size_t)t * hc_dim,
+                                hc_dim, win, 0);
+        }
+        // Advance PLE token history by the accepted tokens.
+        int64_t a = saved_ple_ids[0], b = saved_ple_ids[1];
+        for (int t = 0; t < k; ++t) {
+            const int64_t tok = tokens[t];
+            a = b; b = tok;
+            (void)a;
+        }
+        ple_ids_[0] = (k == 1) ? saved_ple_ids[1] : tokens[k - 2];
+        ple_ids_[1] = tokens[k - 1];
+    }
+    // Restore QSA raw_block per layer and replay accepted raw rows into their slots.
+    const int id = cfg.indexer_head_dim;
+    const int cr = cfg.indexer_compress_ratio;
+    const int ih = cfg.indexer_n_heads;
+    const size_t raw_slot_u16 = (size_t)4 * id;
+    const int64_t pos0 = cache_len_;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (!W_.layers[i].is_full) continue;
+        const int slot = qsa_slot_.at(i);
+        LayerStateDev& ls = state_dev_[(size_t)i];
+        if (!ls.raw_block || !verify_qsa_raw_) continue;
+        cuda_ok(cudaMemcpyAsync(ls.raw_block, snap_qsa_raw_ + (size_t)slot * raw_slot_u16,
+                                raw_slot_u16 * 2, cudaMemcpyDeviceToDevice, 0),
+                "restore qsa raw snap");
+        cuda::restore_index_raw_slots(
+            verify_qsa_raw_ + ((size_t)slot * (size_t)max_verify_rows_ * (size_t)id), k, pos0,
+            cr, id, ls.raw_block, 0);
+    }
+    arena_used_ = 0;
+}
+
+void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
+                                const float* mixed_batch, int m, int64_t pos0, float* out_batch) {
+    const ModelConfig& cfg = W_.cfg;
+    const int qh = cfg.num_attention_heads, kvh = cfg.num_key_value_heads, hd = cfg.head_dim;
+    const int qdim = qh * hd, kvdim = kvh * hd;
+    const int ih = cfg.indexer_n_heads, id = cfg.indexer_head_dim;
+    const int cr = cfg.indexer_compress_ratio;
+    const float eps = (float)cfg.rms_norm_eps;
+    const int layer_idx = (int)(&ls - state_dev_.data());
+    const int slot = qsa_slot_.at(layer_idx);
+    const int qk_stride = (ih + 1) * id;
+    const int nmax = 2060;
+
+    float* qk_all = alloc_f32((size_t)m * qk_stride);
+    gemv_exl3_dense_rows(lw.qsa.index_qk, "dense", mixed_batch, m, qk_all, true);
+    if (verify_qsa_raw_) {
+        cuda::capture_index_raw_rows(qk_all, m, qk_stride, ih, id,
+            verify_qsa_raw_ + ((size_t)slot * (size_t)max_verify_rows_ * (size_t)id), 0);
+    }
+    float* qg_all = alloc_f32((size_t)m * qh * 2 * hd);
+    gemv_exl3_dense_rows(lw.qsa.q_proj, "dense", mixed_batch, m, qg_all, true);
+    float* kp_all = alloc_f32((size_t)m * kvdim);
+    gemv_exl3_dense_rows(lw.qsa.k_proj, "dense", mixed_batch, m, kp_all, true);
+    float* vp_all = alloc_f32((size_t)m * kvdim);
+    gemv_exl3_dense_rows(lw.qsa.v_proj, "dense", mixed_batch, m, vp_all, true);
+
+    // Update raw block / pooled indexer state for the batch (arbitrary pos0 alignment).
+    const size_t raw_bytes = (size_t)cr * id * sizeof(uint16_t);
+    float* raw_old = alloc_f32((int)((raw_bytes + 3) / 4));
+    cuda_ok(cudaMemcpyAsync(raw_old, ls.raw_block, raw_bytes, cudaMemcpyDeviceToDevice, 0),
+            "verify raw snap");
+    cuda::qsa_raw_tail(qk_all, ls.raw_block, pos0, m, cr, qk_stride, ih, 0);
+    const int64_t bi_first = pos0 / cr;
+    const int64_t nb_done = (pos0 + (int64_t)m) / cr - pos0 / cr;
+    if (nb_done > 0) {
+        if ((uint64_t)(bi_first + nb_done - 1) >= pooled_blocks_cap_)
+            throw std::runtime_error("verify QSA pooled capacity exceeded");
+        cuda::qsa_pool_batch(qk_all, raw_old, tensor_dev_u16(lw.qsa.k_layernorm),
+                             is_bf16(lw.qsa.k_layernorm), ls.pooled, pos0, bi_first, nb_done,
+                             qk_stride, ih, eps, inv_freq_dev_, 0);
+    }
+
+    float* qrope_all = alloc_f32((size_t)m * qdim);
+    float* gg_all = alloc_f32((size_t)m * qdim);
+    cuda::qsa_q_prep_batch(qg_all, qrope_all, gg_all, tensor_dev_u16(lw.qsa.q_norm),
+                           is_bf16(lw.qsa.q_norm), pos0, m, qh, eps, inv_freq_dev_, 0);
+    float* qidx_all = alloc_f32((size_t)m * ih * id);
+    cuda::qsa_index_q_prep(qk_all, tensor_dev_u16(lw.qsa.q_layernorm),
+                           is_bf16(lw.qsa.q_layernorm), qidx_all, pos0, 0, m, qk_stride, ih, id,
+                           eps, inv_freq_dev_, 0);
+
+    // fp16 K/V for this batch.
+    const size_t kv_u16 = (size_t)m * kvdim;
+    uint16_t* temp_k = reinterpret_cast<uint16_t*>(alloc_f32((int)((kv_u16 * 2 + 3) / 4)));
+    uint16_t* temp_v = reinterpret_cast<uint16_t*>(alloc_f32((int)((kv_u16 * 2 + 3) / 4)));
+    cuda::qsa_kv_prep_batch(kp_all, vp_all, tensor_dev_u16(lw.qsa.k_norm),
+                            is_bf16(lw.qsa.k_norm), temp_k, temp_v, pos0, m, kvh, kvdim, eps,
+                            inv_freq_dev_, 0);
+    // Keep GPU mirror populated for positions within mirror capacity.
+    if (ls.k_cache && pos0 < gpu_kv_cap_) {
+        const int m1 = (int)std::min<int64_t>(m, (int64_t)gpu_kv_cap_ - pos0);
+        if (m1 > 0) {
+            cuda_ok(cudaMemcpyAsync(ls.k_cache + (size_t)pos0 * kvdim, temp_k,
+                                    (size_t)m1 * kvdim * sizeof(uint16_t),
+                                    cudaMemcpyDeviceToDevice, 0), "verify mirror k");
+            cuda_ok(cudaMemcpyAsync(ls.v_cache + (size_t)pos0 * kvdim, temp_v,
+                                    (size_t)m1 * kvdim * sizeof(uint16_t),
+                                    cudaMemcpyDeviceToDevice, 0), "verify mirror v");
+        }
+    }
+    // Authoritative host KV store write (mapped fast path or disk/CPU fallback).
+    if (kv_.backend() != KvDiskStore::Backend::Disk && kv_gpu_mapped_) {
+        if (!ensure_kv_registered(slot, (pos0 + m - 1) / 4))
+            throw std::runtime_error("verify KV chunk registration failed");
+        const size_t slot_u16 = (size_t)slot * (size_t)kv_.max_blocks() * (size_t)(8 * kvdim);
+        cuda::store_kv_planar_batch(temp_k, temp_v, kv_map_dev_ + slot_u16, pos0, m, kvdim, 0);
+    } else {
+        std::vector<uint16_t> hk(kv_u16), hv(kv_u16);
+        cuda_ok(cudaMemcpyAsync(hk.data(), temp_k, kv_u16 * 2, cudaMemcpyDeviceToHost, 0),
+                "verify kv k d2h");
+        cuda_ok(cudaMemcpyAsync(hv.data(), temp_v, kv_u16 * 2, cudaMemcpyDeviceToHost, 0),
+                "verify kv v d2h");
+        cuda_ok(cudaStreamSynchronize(0), "verify kv d2h sync");
+        for (int t = 0; t < m; ++t)
+            kv_.append_token(slot, pos0 + t, hk.data() + (size_t)t * kvdim,
+                             hv.data() + (size_t)t * kvdim);
+    }
+
+    float* o_pre_all = alloc_f32((size_t)m * qdim);
+    const int max_nb = (int)((pos0 + m + cr - 1) / cr) + 1;
+    float* bscores = alloc_f32(max_nb);
+    int32_t* sel_dev = reinterpret_cast<int32_t*>(alloc_f32(512));
+    int32_t* idx_buf = reinterpret_cast<int32_t*>(alloc_f32(gather_cap_tokens_));
+    const float scale = 1.0f / std::sqrt((float)hd);
+    const int64_t slot_base_u16 = (size_t)slot * (size_t)kv_.max_blocks() * (size_t)(8 * kvdim);
+    for (int r = 0; r < m; ++r) {
+        const int64_t visible = pos0 + r + 1;
+        const bool sparse = visible > cfg.indexer_sparse_threshold;
+        int n_tokens = 0;
+        const int32_t* indices_dev = nullptr;
+        if (!sparse) {
+            n_tokens = (int)visible;
+        } else {
+            const int64_t nb = visible / cr;
+            if ((uint64_t)nb > pooled_blocks_cap_)
+                throw std::runtime_error("verify QSA pooled nb capacity");
+            const float* qidx_r = qidx_all + (size_t)r * ih * id;
+            cuda::qsa_block_scores(qidx_r, ls.pooled, (int)nb, ih, id, 1.0f / std::sqrt((float)id),
+                                   bscores, 0);
+            const int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
+            cuda::qsa_topk_blocks(bscores, (int)nb, ksel, sel_dev, 0);
+            const int64_t tail = visible - nb * cr;
+            n_tokens = (int)((int64_t)ksel * cr + tail);
+            cuda::qsa_expand_indices(sel_dev, ksel, (int)nb, (int)visible, cr, idx_buf, n_tokens, 0);
+            indices_dev = idx_buf;
+        }
+        if (n_tokens > gather_cap_tokens_) throw std::runtime_error("verify QSA gather capacity");
+        const uint16_t* k_src = nullptr;
+        const uint16_t* v_src = nullptr;
+        const int32_t* attn_indices = nullptr;
+        const bool use_mirror = (ls.k_cache != nullptr && visible <= gpu_kv_cap_);
+        if (use_mirror) {
+            k_src = ls.k_cache;
+            v_src = ls.v_cache;
+            attn_indices = indices_dev;
+        } else if (kv_.backend() != KvDiskStore::Backend::Disk && kv_gpu_mapped_) {
+            cuda::kv_gather_planar(kv_map_dev_ + slot_base_u16, 0, indices_dev, n_tokens,
+                                   gather_k_dev_, gather_v_dev_, kvdim, 0);
+            k_src = gather_k_dev_;
+            v_src = gather_v_dev_;
+        } else {
+            std::vector<int32_t> host_tokens((size_t)n_tokens);
+            if (!sparse) {
+                for (int i = 0; i < n_tokens; ++i) host_tokens[(size_t)i] = i;
+            } else {
+                cuda_ok(cudaMemcpyAsync(indices_pin_, indices_dev, (size_t)n_tokens * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost, 0), "verify idx d2h");
+                cuda_ok(cudaStreamSynchronize(0), "verify idx sync");
+                std::memcpy(host_tokens.data(), indices_pin_, (size_t)n_tokens * sizeof(int32_t));
+            }
+            gather_qsa_kv_to_device(slot, host_tokens.data(), n_tokens);
+            k_src = gather_k_dev_;
+            v_src = gather_v_dev_;
+        }
+        float* asc = alloc_f32((size_t)qh * n_tokens);
+        float* aprobs = alloc_f32((size_t)qh * n_tokens);
+        cuda::attn_scores(qrope_all + (size_t)r * qdim, k_src, attn_indices, n_tokens, kvdim, qh,
+                          kvh, hd, scale, asc, 0);
+        cuda::attn_softmax(asc, aprobs, n_tokens, qh, 0);
+        cuda::attn_pv(aprobs, v_src, attn_indices, n_tokens, kvdim, qh, kvh, hd,
+                      o_pre_all + (size_t)r * qdim, 0);
+        (void)nmax;
+    }
+    cuda::sigmoid_gate_mul_half(o_pre_all, gg_all, m * qdim, 0);
+    gemv_exl3_dense_rows(lw.qsa.o_proj, "dense", o_pre_all, m, out_batch, false);
+}
+
+void GpuModel::forward_verify_greedy(const std::vector<int64_t>& tokens,
+                                     std::vector<int32_t>& argmax_out) {
+    const ModelConfig& cfg = W_.cfg;
+    const int m = (int)tokens.size();
+    if (m <= 0 || m > max_verify_rows_) throw std::runtime_error("verify batch size out of range");
+    ensure_verify_buffers();
+    if ((int)gdn_layer_ord_.size() != cfg.num_hidden_layers) {
+        gdn_layer_ord_.assign((size_t)cfg.num_hidden_layers, -1);
+        n_gdn_layers_ = 0;
+        for (int i = 0; i < cfg.num_hidden_layers; ++i)
+            if (!W_.layers[i].is_full) gdn_layer_ord_[(size_t)i] = n_gdn_layers_++;
+    }
+    const bool vprof = std::getenv("XXQ_VERIFY_PROFILE") != nullptr;
+    auto vnow = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double vt_embed=0, vt_ple=0, vt_hc=0, vt_gdn=0, vt_qsa=0, vt_apply=0, vt_moe=0, vt_head=0;
+    auto vmark = [&]() { if (vprof) cudaStreamSynchronize(0); return vnow(); };
+    double vtp = vmark();
+    const int64_t pos0 = cache_len_;
+    ple_ids_before_verify_[0] = ple_ids_[0];
+    ple_ids_before_verify_[1] = ple_ids_[1];
+    const size_t hc = (size_t)H_ * D_;
+    const size_t conv_bytes = (size_t)(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
+                                       cfg.linear_num_value_heads * cfg.linear_value_head_dim) *
+                              cfg.linear_conv_kernel_dim * 2;
+    const size_t gdn_bytes = (size_t)cfg.linear_num_value_heads * cfg.linear_key_head_dim *
+                             cfg.linear_value_head_dim * 2;
+    const size_t layer_bytes = conv_bytes + gdn_bytes;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        const int g = gdn_layer_ord_[(size_t)i];
+        if (g < 0) continue;
+        const LayerStateDev& ls = state_dev_[(size_t)i];
+        uint8_t* dst = snap_gdn_ + (size_t)g * layer_bytes;
+        cuda_ok(cudaMemcpyAsync(dst, ls.conv, conv_bytes, cudaMemcpyDeviceToDevice, 0),
+                "verify snap conv");
+        cuda_ok(cudaMemcpyAsync(dst + conv_bytes, ls.gdn, gdn_bytes, cudaMemcpyDeviceToDevice, 0),
+                "verify snap gdn");
+    }
+    if (W_.has_ple && snap_ple_) {
+        cuda_ok(cudaMemcpyAsync(snap_ple_, ple_conv_state_, snap_ple_bytes_,
+                                cudaMemcpyDeviceToDevice, 0), "verify snap ple");
+    }
+    const size_t raw_slot_bytes = (size_t)4 * cfg.indexer_head_dim * 2;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        if (!W_.layers[i].is_full) continue;
+        const int slot = qsa_slot_.at(i);
+        if (state_dev_[(size_t)i].raw_block)
+            cuda_ok(cudaMemcpyAsync(snap_qsa_raw_ + (size_t)slot * (raw_slot_bytes / 2),
+                                    state_dev_[(size_t)i].raw_block, raw_slot_bytes,
+                                    cudaMemcpyDeviceToDevice, 0), "verify snap qsa raw");
+    }
+    arena_used_ = 0;
+    float* streams = alloc_f32((size_t)m * hc);
+    {
+        std::vector<float> emb_host((size_t)m * D_);
+        for (int t = 0; t < m; ++t) {
+            auto emb = W_.embed_row(tokens[(size_t)t]);
+            std::memcpy(emb_host.data() + (size_t)t * D_, emb.data(), (size_t)D_ * sizeof(float));
+        }
+        float* emb_dev = alloc_f32((size_t)m * D_);
+        cuda_ok(cudaMemcpyAsync(emb_dev, emb_host.data(), emb_host.size() * sizeof(float),
+                                cudaMemcpyHostToDevice, 0), "verify emb h2d");
+        cuda::expand_streams_batch(emb_dev, m, streams, H_, D_, 0);
+    }
+    { double t = vmark(); vt_embed += t - vtp; vtp = t; }
+    const size_t persist_end = arena_used_;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        arena_used_ = persist_end;
+        const LayerWeights& lw = W_.layers[i];
+        if (W_.has_ple && cfg.ple_before_layer(i)) {
+            float* ple_emb = alloc_f32((size_t)m * cfg.ple_embed_dim);
+            ple_prepare_emb_batch(tokens.data(), m, ple_emb);
+            ple_prefill_exact(ple_emb, m, streams, verify_ple_normed_);
+            { double t = vmark(); vt_ple += t - vtp; vtp = t; }
+            arena_used_ = persist_end;
+        }
+        float* post = alloc_f32((size_t)m * H_);
+        float* mixed = alloc_f32((size_t)m * D_);
+        hc_mix_verify(lw.attn_hc, streams, m, true, post, mixed);
+        { double t = vmark(); vt_hc += t - vtp; vtp = t; }
+        float* attn_out = alloc_f32((size_t)m * D_);
+        double vt_attn0 = vmark(); vtp = vt_attn0;
+        if (!lw.is_full) {
+            const int g = gdn_layer_ord_[(size_t)i];
+            cuda_ok(cudaMemcpyAsync(verify_gdn_mixed_ +
+                                        (size_t)g * (size_t)max_verify_rows_ * (size_t)D_,
+                                    mixed, (size_t)m * D_ * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, 0), "verify capture gdn mixed");
+            gdn_layer_verify(lw, state_dev_[(size_t)i], mixed, m, attn_out);
+            { double t = vmark(); vt_gdn += t - vtp; vtp = t; }
+        } else {
+            qsa_layer_verify(lw, state_dev_[(size_t)i], mixed, m, pos0, attn_out);
+            { double t = vmark(); vt_qsa += t - vtp; vtp = t; }
+        }
+        cuda::apply_streams_batch(streams, post, attn_out, m, H_, D_, 0);
+        { double t = vmark(); vt_apply += t - vtp; vtp = t; }
+        float* post2 = alloc_f32((size_t)m * H_);
+        float* mixed2 = alloc_f32((size_t)m * D_);
+        hc_mix_verify(lw.mlp_hc, streams, m, true, post2, mixed2);
+        { double t = vmark(); vt_hc += t - vtp; vtp = t; }
+        float* mlp_out = alloc_f32((size_t)m * D_);
+        moe_layer_verify(lw, i, mixed2, m, mlp_out);
+        { double t = vmark(); vt_moe += t - vtp; vtp = t; }
+        cuda::apply_streams_batch(streams, post2, mlp_out, m, H_, D_, 0);
+        { double t = vmark(); vt_apply += t - vtp; vtp = t; }
+    }
+    cuda::round_half_f32(verify_hidden_dev_, streams, m * (int)hc, 0);
+    arena_used_ = persist_end;
+    float* final_mixed = alloc_f32((size_t)m * D_);
+    hc_mix_verify(W_.mixer, streams, m, false, nullptr, final_mixed);
+    float* logits = alloc_f32((size_t)m * cfg.vocab_size);
+    gemv_exl3_dense_rows(W_.lm_head, "lm_head", final_mixed, m, logits, false);
+    cuda::argmax_rows(logits, m, cfg.vocab_size, argmax_out_dev_, argmax_scratch_, 0);
+    cuda_ok(cudaMemcpyAsync(argmax_pin_, argmax_out_dev_, (size_t)m * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, 0), "verify argmax d2h");
+    cuda_ok(cudaStreamSynchronize(0), "verify argmax sync");
+    argmax_out.assign(argmax_pin_, argmax_pin_ + m);
+    { double t = vmark(); vt_head += t - vtp; vtp = t;
+      if (vprof)
+        std::fprintf(stderr, "vprof[m=%d]: embed=%.2f ple=%.2f hc=%.2f gdn=%.2f qsa=%.2f apply=%.2f moe=%.2f head=%.2f total=%.2f ms\n",
+                     m, vt_embed, vt_ple, vt_hc, vt_gdn, vt_qsa, vt_apply, vt_moe, vt_head,
+                     vt_embed+vt_ple+vt_hc+vt_gdn+vt_qsa+vt_apply+vt_moe+vt_head); }
+    arena_used_ = 0;
+}
+
+void GpuModel::mtp_prepare_kv_batch(const int64_t* tokens, const float* hidden_batch_dev,
+                                    int64_t pos0, int m, bool update_len) {
+    if (!mtp_spec_) throw std::runtime_error("MTP speculative mode not enabled");
+    const ModelConfig& cfg = W_.cfg;
+    const LayerWeights& lw = W_.mtp.layer;
+    LayerStateDev& ls = state_dev_[(size_t)mtp_state_idx_];
+    const int hc = H_ * D_;
+    const int ih = cfg.indexer_n_heads, id = cfg.indexer_head_dim;
+    const int cr = cfg.indexer_compress_ratio;
+    const int kvh = cfg.num_key_value_heads, kvdim = kvh * cfg.head_dim;
+    const float eps = (float)cfg.rms_norm_eps;
+    const int qk_stride = (ih + 1) * id;
+    const size_t saved = arena_used_;
+    static const bool mpp = std::getenv("XXQ_MTP_PREP_PROFILE") != nullptr;
+    auto mnow = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double mp0 = mpp ? (cudaStreamSynchronize(0), mnow()) : 0.0;
+
+    float* streams = alloc_f32((size_t)m * hc);
+    float* hout = alloc_f32((size_t)m * hc);
+    float* eh = alloc_f32((size_t)m * D_);
+    const size_t after_first = arena_used_;
+    {
+        std::vector<float> emb_host((size_t)m * D_);
+        for (int t = 0; t < m; ++t) {
+            auto emb = W_.embed_row(tokens[t]);
+            for (auto& v : emb) v = f16_to_f32(f16_from_f32(v));
+            std::memcpy(emb_host.data() + (size_t)t * D_, emb.data(), (size_t)D_ * sizeof(float));
+        }
+        float* emb_dev = alloc_f32((size_t)m * D_);
+        cuda_ok(cudaMemcpyAsync(emb_dev, emb_host.data(), emb_host.size() * sizeof(float),
+                                cudaMemcpyHostToDevice, 0), "mtp prep emb h2d");
+        float* en = alloc_f32((size_t)m * D_);
+        cuda::mtp_norm_flat_batch(emb_dev, tensor_dev_u16(W_.mtp.pre_fc_norm_embedding),
+                                  is_bf16(W_.mtp.pre_fc_norm_embedding), en, m, D_, eps, true, true,
+                                  0);
+        gemv_exl3_dense_rows_pad(W_.mtp.fc_embedding, "mtp", en, m, eh, true);
+        arena_used_ = after_first;
+    }
+    double mp1 = 0; if (mpp) { cudaStreamSynchronize(0); mp1 = mnow(); }
+    {
+        float* normed = alloc_f32((size_t)m * hc);
+        cuda::mtp_norm_flat_batch(hidden_batch_dev, tensor_dev_u16(W_.mtp.pre_fc_norm_hidden),
+                                  is_bf16(W_.mtp.pre_fc_norm_hidden), normed, m, hc, eps, false, true,
+                                  0);
+        gemv_exl3_dense_rows(W_.mtp.fc_hidden, "mtp", normed, m * H_, hout, true);
+        arena_used_ = after_first;
+    }
+    double mp2 = 0; if (mpp) { cudaStreamSynchronize(0); mp2 = mnow(); }
+    cuda::mtp_add_broadcast_batch(hout, eh, streams, m, H_, D_, 0);
+    arena_used_ = saved + (size_t)m * hc;  // keep streams only; release hout/eh
+    float* mixed = alloc_f32((size_t)m * D_);
+    const size_t after_mixed = arena_used_;
+    hc_mix_prefill(lw.attn_hc, streams, false, nullptr, mixed, m);
+    arena_used_ = after_mixed;
+    double mp3 = 0; if (mpp) { cudaStreamSynchronize(0); mp3 = mnow(); }
+    float* qk_all = alloc_f32((size_t)m * qk_stride);
+    gemv_exl3_dense_rows_pad(lw.qsa.index_qk, "mtp", mixed, m, qk_all, true);
+    float* kp_all = alloc_f32((size_t)m * kvdim);
+    gemv_exl3_dense_rows_pad(lw.qsa.k_proj, "mtp", mixed, m, kp_all, true);
+    float* vp_all = alloc_f32((size_t)m * kvdim);
+    gemv_exl3_dense_rows_pad(lw.qsa.v_proj, "mtp", mixed, m, vp_all, true);
+
+    const size_t raw_bytes = (size_t)cr * id * sizeof(uint16_t);
+    float* raw_old = alloc_f32((int)((raw_bytes + 3) / 4));
+    cuda_ok(cudaMemcpyAsync(raw_old, ls.raw_block, raw_bytes, cudaMemcpyDeviceToDevice, 0),
+            "mtp raw snap");
+    cuda::qsa_raw_tail(qk_all, ls.raw_block, pos0, m, cr, qk_stride, ih, 0);
+    const int64_t bi_first = pos0 / cr;
+    const int64_t nb_done = (pos0 + (int64_t)m) / cr - pos0 / cr;
+    if (nb_done > 0) {
+        cuda::qsa_pool_batch(qk_all, raw_old, tensor_dev_u16(lw.qsa.k_layernorm),
+                             is_bf16(lw.qsa.k_layernorm), ls.pooled, pos0, bi_first, nb_done,
+                             qk_stride, ih, eps, inv_freq_dev_, 0);
+    }
+    const size_t kv_u16 = (size_t)m * kvdim;
+    uint16_t* temp_k = reinterpret_cast<uint16_t*>(alloc_f32((int)((kv_u16 * 2 + 3) / 4)));
+    uint16_t* temp_v = reinterpret_cast<uint16_t*>(alloc_f32((int)((kv_u16 * 2 + 3) / 4)));
+    cuda::qsa_kv_prep_batch(kp_all, vp_all, tensor_dev_u16(lw.qsa.k_norm),
+                            is_bf16(lw.qsa.k_norm), temp_k, temp_v, pos0, m, kvh, kvdim, eps,
+                            inv_freq_dev_, 0);
+    if (!ensure_mtp_kv_registered((pos0 + m - 1) / 4))
+        throw std::runtime_error("MTP KV registration failed");
+    cuda::store_kv_planar_batch(temp_k, temp_v, mtp_kv_dev_, pos0, m, kvdim, 0);
+    double mp4 = 0; if (mpp) { cudaStreamSynchronize(0); mp4 = mnow();
+        std::fprintf(stderr, "mtp_prep[m=%d]: emb=%.3f hid=%.3f hc=%.3f qkv=%.3f total=%.3f ms\n",
+                     m, mp1-mp0, mp2-mp1, mp3-mp2, mp4-mp3, mp4-mp0); }
+    if (ls.k_cache && pos0 < gpu_kv_cap_) {
+        const int m1 = (int)std::min<int64_t>(m, (int64_t)gpu_kv_cap_ - pos0);
+        if (m1 > 0) {
+            cuda_ok(cudaMemcpyAsync(ls.k_cache + (size_t)pos0 * kvdim, temp_k,
+                                    (size_t)m1 * kvdim * sizeof(uint16_t),
+                                    cudaMemcpyDeviceToDevice, 0), "mtp mirror k");
+            cuda_ok(cudaMemcpyAsync(ls.v_cache + (size_t)pos0 * kvdim, temp_v,
+                                    (size_t)m1 * kvdim * sizeof(uint16_t),
+                                    cudaMemcpyDeviceToDevice, 0), "mtp mirror v");
+        }
+    }
+    if (update_len) mtp_len_ = pos0 + m;
+    arena_used_ = saved;
+}
+
+void GpuModel::mtp_prepare_prompt_superchunk(const int64_t* tokens, const float* streams, int S,
+                                             int64_t pos0) {
+    if (!mtp_spec_) return;
+    const int hc = H_ * D_;
+    if (mtp_len_ != pos0)
+        throw std::runtime_error("MTP prompt prep length mismatch (expected mtp_len == cache_len)");
+    const int base = (int)arena_used_;
+    const int sub = 256;
+    for (int off = 0; off < S; off += sub) {
+        const int m = std::min(sub, S - off);
+        arena_used_ = base;
+        float* hidden = alloc_f32((size_t)m * hc);
+        if (off == 0) {
+            if (m > 0)
+                cuda_ok(cudaMemcpyAsync(hidden, target_last_hidden_dev_,
+                                        (size_t)hc * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+                        "mtp shift carry");
+            if (m > 1)
+                cuda::round_half_f32(hidden + hc, streams, (m - 1) * hc, 0);
+        } else {
+            cuda::round_half_f32(hidden, streams + (size_t)(off - 1) * hc, m * hc, 0);
+        }
+        mtp_prepare_kv_batch(tokens + off, hidden, pos0 + off, m, false);
+        arena_used_ = base;
+    }
+    cuda_ok(cudaMemcpyAsync(target_last_hidden_dev_, streams + (size_t)(S - 1) * hc,
+                            (size_t)hc * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+            "mtp chunk carry");
+    cuda::round_half_f32(target_last_hidden_dev_, target_last_hidden_dev_, hc, 0);
+    mtp_len_ = pos0 + S;
+    arena_used_ = base;
+}
+
+void GpuModel::mtp_qsa_draft(const LayerWeights& lw, LayerStateDev& ls, const float* x_half,
+                             int64_t pos, float* out) {
+    const ModelConfig& cfg = W_.cfg;
+    const int qh = cfg.num_attention_heads, kvh = cfg.num_key_value_heads, hd = cfg.head_dim;
+    const int qdim = qh * hd, kvdim = kvh * hd;
+    const int ih = cfg.indexer_n_heads, id = cfg.indexer_head_dim;
+    const int cr = cfg.indexer_compress_ratio;
+    const float eps = (float)cfg.rms_norm_eps;
+    float* qk = alloc_f32((ih + 1) * id);
+    gemv_exl3_dense(lw.qsa.index_qk, "mtp", x_half, qk, 1);
+    cuda::store_half_bits(qk + (size_t)ih * id, ls.raw_block + (size_t)(pos % cr) * id, id);
+    float* qln = alloc_f32((size_t)ih * id);
+    cuda::rms_norm(qk, tensor_dev_u16(lw.qsa.q_layernorm), is_bf16(lw.qsa.q_layernorm), qln, ih, id, 1,
+                   1.0f, eps, 0, true);
+    float* qidx = alloc_f32((size_t)ih * id);
+    cuda::rope_apply(qln, qidx, ih, id, cfg.rotary_dim, pos, inv_freq_dev_);
+    if ((pos + 1) % cr == 0) {
+        const int64_t block_idx = pos / cr;
+        if ((uint64_t)block_idx >= pooled_blocks_cap_)
+            throw std::runtime_error("MTP QSA pooled capacity exceeded");
+        float* mean = alloc_f32(id);
+        cuda::pool_mean4(ls.raw_block, mean, id);
+        float* pnorm = alloc_f32(id);
+        cuda::rms_norm(mean, tensor_dev_u16(lw.qsa.k_layernorm), is_bf16(lw.qsa.k_layernorm), pnorm, 1,
+                       id, 1, 1.0f, eps, 0, true);
+        float* prope = alloc_f32(id);
+        cuda::rope_apply(pnorm, prope, 1, id, cfg.rotary_dim, pos + 1 - cr, inv_freq_dev_);
+        cuda::store_half_bits(prope, ls.pooled + (size_t)block_idx * id, id);
+    }
+    float* qg = alloc_f32(qh * 2 * hd);
+    gemv_exl3_dense(lw.qsa.q_proj, "mtp", x_half, qg, 1);
+    float* kp = alloc_f32(kvdim);
+    gemv_exl3_dense(lw.qsa.k_proj, "mtp", x_half, kp, 1);
+    float* vp = alloc_f32(kvdim);
+    gemv_exl3_dense(lw.qsa.v_proj, "mtp", x_half, vp, 1);
+    float* qraw = alloc_f32(qdim);
+    float* gg = alloc_f32(qdim);
+    cuda::deinterleave_qg(qg, qraw, gg, qh, hd);
+    float* qrope = alloc_f32(qdim);
+    cuda::norm_rope_fused(qraw, qrope, qh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.q_norm), 1.0f, eps,
+                          pos, inv_freq_dev_);
+    float* krope = alloc_f32(kvdim);
+    cuda::norm_rope_fused(kp, krope, kvh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.k_norm), 1.0f, eps,
+                          pos, inv_freq_dev_);
+    if (!ensure_mtp_kv_registered(pos / 4))
+        throw std::runtime_error("MTP draft KV registration failed");
+    {
+        const int64_t block = pos / 4;
+        const int loc = (int)(pos % 4);
+        uint16_t* blk = mtp_kv_dev_ + (size_t)block * (size_t)(8 * kvdim);
+        cuda::store_half_planar_kv(krope, vp, blk + (size_t)loc * kvdim,
+                                   blk + (size_t)(4 * kvdim + loc * kvdim), kvdim, 0);
+    }
+    if (ls.k_cache && pos < gpu_kv_cap_) {
+        cuda::store_half_bits(krope, ls.k_cache + (size_t)pos * kvdim, kvdim);
+        cuda::store_half_bits(vp, ls.v_cache + (size_t)pos * kvdim, kvdim);
+    }
+    const int64_t visible = pos + 1;
+    const bool sparse = visible > cfg.indexer_sparse_threshold;
+    int n_tokens = 0;
+    const int32_t* indices_dev = nullptr;
+    if (!sparse) {
+        n_tokens = (int)visible;
+    } else {
+        const int64_t nb = visible / cr;
+        float* bscores = alloc_f32((int)nb);
+        cuda::qsa_block_scores(qidx, ls.pooled, (int)nb, ih, id, 1.0f / std::sqrt((float)id), bscores);
+        const int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
+        int32_t* sel_dev = reinterpret_cast<int32_t*>(alloc_f32(ksel));
+        cuda::qsa_topk_blocks(bscores, (int)nb, ksel, sel_dev);
+        const int64_t tail = visible - nb * cr;
+        n_tokens = (int)((int64_t)ksel * cr + tail);
+        int32_t* idx_buf = reinterpret_cast<int32_t*>(alloc_f32(n_tokens));
+        cuda::qsa_expand_indices(sel_dev, ksel, (int)nb, (int)visible, cr, idx_buf, n_tokens);
+        indices_dev = idx_buf;
+    }
+    if (n_tokens > gather_cap_tokens_) throw std::runtime_error("MTP QSA gather capacity");
+    const uint16_t* k_src = nullptr;
+    const uint16_t* v_src = nullptr;
+    const int32_t* attn_indices = nullptr;
+    const bool use_mirror = (ls.k_cache != nullptr && visible <= gpu_kv_cap_);
+    if (use_mirror) {
+        k_src = ls.k_cache;
+        v_src = ls.v_cache;
+        attn_indices = indices_dev;
+    } else {
+        cuda::kv_gather_planar(mtp_kv_dev_, 0, indices_dev, n_tokens, gather_k_dev_, gather_v_dev_,
+                               kvdim, 0);
+        k_src = gather_k_dev_;
+        v_src = gather_v_dev_;
+    }
+    float* o_pre = alloc_f32(qdim);
+    float* asc = alloc_f32((size_t)qh * n_tokens);
+    float* aprobs = alloc_f32((size_t)qh * n_tokens);
+    cuda::attn_scores(qrope, k_src, attn_indices, n_tokens, kvdim, qh, kvh, hd,
+                      1.0f / std::sqrt((float)hd), asc);
+    cuda::attn_softmax(asc, aprobs, n_tokens, qh);
+    cuda::attn_pv(aprobs, v_src, attn_indices, n_tokens, kvdim, qh, kvh, hd, o_pre);
+    cuda::sigmoid_gate_mul_half(o_pre, gg, qdim);
+    gemv_exl3_dense(lw.qsa.o_proj, "mtp", o_pre, out, 0);
+    mtp_len_ = pos + 1;
+}
+
+int32_t GpuModel::mtp_argmax_from_head(const float* stack_half_dev) {
+    const ModelConfig& cfg = W_.cfg;
+    float* mpost = alloc_f32(H_);
+    float* final_mixed = alloc_f32(D_);
+    hc_mix_gpu(W_.mtp.mixer, stack_half_dev, false, mpost, final_mixed);
+    float* logits = alloc_f32(cfg.vocab_size);
+    gemv_exl3_dense(W_.lm_head, "lm_head", final_mixed, logits, 1);
+    if (!argmax_scratch_) {
+        const size_t am_scratch = (size_t)max_verify_rows_ * cuda::kArgmaxBlocks * 2 * sizeof(float);
+        cuda_ok(cudaMalloc(&argmax_scratch_, am_scratch), "cudaMalloc mtp argmax scratch");
+        cuda_ok(cudaMalloc(&argmax_out_dev_, (size_t)max_verify_rows_ * sizeof(int32_t)),
+                 "cudaMalloc mtp argmax out");
+        cuda_ok(cudaHostAlloc(&argmax_pin_, (size_t)max_verify_rows_ * sizeof(int32_t),
+                              cudaHostAllocDefault), "mtp argmax pin");
+        vram_bytes_ += am_scratch + (size_t)max_verify_rows_ * sizeof(int32_t);
+    }
+    cuda::argmax_rows(logits, 1, cfg.vocab_size, argmax_out_dev_, argmax_scratch_, 0);
+    cuda_ok(cudaMemcpyAsync(argmax_pin_, argmax_out_dev_, sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, 0), "mtp argmax d2h");
+    cuda_ok(cudaStreamSynchronize(0), "mtp argmax sync");
+    return argmax_pin_[0];
+}
+
+void GpuModel::mtp_draft_token(int64_t token, int64_t pos, const float* target_hidden_dev,
+                               bool write_kv, int32_t* argmax_out, float* stack_out_dev) {
+    if (!mtp_spec_) throw std::runtime_error("MTP speculative mode not enabled");
+    const ModelConfig& cfg = W_.cfg;
+    const LayerWeights& lw = W_.mtp.layer;
+    LayerStateDev& ls = state_dev_[(size_t)mtp_state_idx_];
+    const int H = cfg.hidden_size, I = cfg.moe_intermediate_size;
+    const int E = cfg.num_experts, K = cfg.num_experts_per_tok;
+    const int hc = H_ * D_;
+    const float eps = (float)cfg.rms_norm_eps;
+    const size_t saved_arena = arena_used_;
+    arena_used_ = 0;
+
+    float* hc_normed = alloc_f32(hc);
+    cuda::mtp_norm_flat_batch(target_hidden_dev, tensor_dev_u16(W_.mtp.pre_fc_norm_hidden),
+                              is_bf16(W_.mtp.pre_fc_norm_hidden), hc_normed, 1, hc, eps, false, true,
+                              0);
+    float* hout = alloc_f32(hc);
+    gemv_exl3_dense_rows(W_.mtp.fc_hidden, "mtp", hc_normed, H_, hout, true);
+    auto emb = W_.embed_row(token);
+    for (auto& v : emb) v = f16_to_f32(f16_from_f32(v));
+    float* emb_dev = alloc_f32(D_);
+    cuda_ok(cudaMemcpyAsync(emb_dev, emb.data(), emb.size() * sizeof(float), cudaMemcpyHostToDevice, 0),
+            "mtp draft emb h2d");
+    float* en = alloc_f32(D_);
+    cuda::mtp_norm_flat_batch(emb_dev, tensor_dev_u16(W_.mtp.pre_fc_norm_embedding),
+                              is_bf16(W_.mtp.pre_fc_norm_embedding), en, 1, D_, eps, true, true, 0);
+    float* eh = alloc_f32(D_);
+    gemv_exl3_dense_rows_pad(W_.mtp.fc_embedding, "mtp", en, 1, eh, true);
+    float* streams = alloc_f32(hc);
+    cuda::mtp_add_broadcast_batch(hout, eh, streams, 1, H_, D_, 0);
+    float* post = alloc_f32(H_);
+    float* mixed = alloc_f32(D_);
+    hc_mix_gpu(lw.attn_hc, streams, true, post, mixed);
+    float* attn_out = alloc_f32(D_);
+    mtp_qsa_draft(lw, ls, mixed, pos, attn_out);
+    cuda::apply_streams(streams, post, attn_out, H_, D_, 0);
+    float* post2 = alloc_f32(H_);
+    float* mixed2 = alloc_f32(D_);
+    hc_mix_gpu(lw.mlp_hc, streams, true, post2, mixed2);
+    {
+        float* logits = alloc_f32(E);
+        cuda::matvec_raw_fast(tensor_dev_u16(lw.moe.gate), is_bf16(lw.moe.gate), mixed2, logits, E, D_);
+        float* route_dev = alloc_f32(K + K);
+        int32_t* sel_dev = reinterpret_cast<int32_t*>(route_dev);
+        float* rw_dev = route_dev + K;
+        cuda::moe_route(logits, E, K, sel_dev, rw_dev, 0);
+        cuda_ok(cudaMemcpyAsync(route_pin_, route_dev, (K + K) * 4, cudaMemcpyDeviceToHost, 0),
+                "mtp route d2h");
+        cuda_ok(cudaStreamSynchronize(0), "mtp route sync");
+        int32_t sel[64];
+        std::memcpy(sel, route_pin_, K * sizeof(int32_t));
+        float* sg = alloc_f32(1);
+        cuda::matvec_raw_fast(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate),
+                              mixed2, sg, 1, D_);
+        float* sgy = alloc_f32(I);
+        gemv_exl3_dense(lw.moe.shared.gate, "mtp", mixed2, sgy, 1);
+        float* suy = alloc_f32(I);
+        gemv_exl3_dense(lw.moe.shared.up, "mtp", mixed2, suy, 1);
+        cuda::silu_mul_half(sgy, suy, sgy, I);
+        float* sdown = alloc_f32(D_);
+        gemv_exl3_dense(lw.moe.shared.down, "mtp", sgy, sdown, 0);
+        cuda::MoeGateUpExpert gu[16];
+        float* gate_rows = alloc_f32((size_t)K * I);
+        float* up_rows = alloc_f32((size_t)K * I);
+        for (int k = 0; k < K; ++k) {
+            Exl3Ref g = W_.mtp_expert_exl3(sel[k], "gate");
+            Exl3Ref u = W_.mtp_expert_exl3(sel[k], "up");
+            if (!g.valid || !u.valid) throw std::runtime_error("mtp expert refs missing");
+            gu[k].gate_trellis = exl3_ptr("mtp", g.trellis_off);
+            gu[k].gate_suh = exl3_ptr("mtp", g.suh_off);
+            gu[k].gate_svh = exl3_ptr("mtp", g.svh_off);
+            gu[k].up_trellis = exl3_ptr("mtp", u.trellis_off);
+            gu[k].up_suh = exl3_ptr("mtp", u.suh_off);
+            gu[k].up_svh = exl3_ptr("mtp", u.svh_off);
+        }
+        cuda::moe_gate_up_grouped(gu, K, H / 16, I / 16, 4, mixed2, gate_rows, up_rows, I, exl3_ws_, 0);
+        cuda::silu_mul_half(gate_rows, up_rows, gate_rows, K * I);
+        float* dy = alloc_f32((size_t)K * D_);
+        cuda::MoeDownExpert dn[16];
+        for (int k = 0; k < K; ++k) {
+            Exl3Ref d = W_.mtp_expert_exl3(sel[k], "down");
+            if (!d.valid) throw std::runtime_error("mtp expert down missing");
+            dn[k].down_trellis = exl3_ptr("mtp", d.trellis_off);
+            dn[k].down_suh = exl3_ptr("mtp", d.suh_off);
+            dn[k].down_svh = exl3_ptr("mtp", d.svh_off);
+            dn[k].x = gate_rows + (size_t)k * I;
+            dn[k].y = dy + (size_t)k * D_;
+        }
+        cuda::moe_down_grouped(dn, K, I / 16, D_ / 16, 2, exl3_ws_, 0);
+        float* mlp_out = alloc_f32(D_);
+        cuda::moe_weighted_finalize_grouped(dy, rw_dev, sdown, sg, mlp_out, D_, K, 0);
+        cuda::apply_streams(streams, post2, mlp_out, H_, D_, 0);
+    }
+    cuda::round_half_f32(stack_out_dev, streams, hc, 0);
+    if (argmax_out) *argmax_out = mtp_argmax_from_head(stack_out_dev);
+    if (write_kv) mtp_len_ = pos + 1;
+    arena_used_ = saved_arena;
+}
+
+void GpuModel::commit_verify_greedy(const std::vector<int64_t>& tokens,
+                                    std::vector<int32_t>& argmax_out) {
+    const int64_t K = cache_len_;
+    forward_verify_greedy(tokens, argmax_out);
+    cache_len_ = K + (int64_t)tokens.size();
+    if (mtp_spec_) {
+        cuda_ok(cudaMemcpyAsync(target_last_hidden_dev_,
+                                verify_hidden_dev_ + (size_t)(tokens.size() - 1) * (size_t)H_ * D_,
+                                (size_t)H_ * D_ * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+                "verify commit hidden");
+        const int64_t saved[2] = {ple_ids_before_verify_[0], ple_ids_before_verify_[1]};
+        (void)saved;
+    }
+}
+
+SpecRoundOutput GpuModel::forward_spec_greedy_round(int64_t pending_token, int draft_w) {
+    if (!mtp_spec_) throw std::runtime_error("MTP speculative mode not enabled");
+    if (draft_w < 1 || draft_w > max_verify_rows_ - 1)
+        throw std::runtime_error("draft width out of range");
+    SpecRoundOutput out;
+    const int64_t K = cache_len_;
+    if (mtp_len_ != K)
+        throw std::runtime_error("MTP speculative state desynchronized (mtp_len != cache_len)");
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int32_t> drafts((size_t)draft_w);
+    const float* hidden = target_last_hidden_dev_;
+    float* cur = mtp_stack_prev_dev_;
+    float* next = mtp_stack_cur_dev_;
+    for (int w = 0; w < draft_w; ++w) {
+        const int64_t tok = (w == 0) ? pending_token : (int64_t)drafts[(size_t)w - 1];
+        mtp_draft_token(tok, K + w, hidden, true, &drafts[(size_t)w], cur);
+        hidden = cur;
+        std::swap(cur, next);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    std::vector<int64_t> vtokens((size_t)draft_w + 1);
+    vtokens[0] = pending_token;
+    for (int w = 0; w < draft_w; ++w) vtokens[(size_t)w + 1] = drafts[(size_t)w];
+    std::vector<int32_t> varg;
+    forward_verify_greedy(vtokens, varg);
+    const auto t2 = std::chrono::steady_clock::now();
+    int accepted = 0;
+    while (accepted < draft_w && drafts[(size_t)accepted] == varg[(size_t)accepted]) ++accepted;
+    const int k = accepted + 1;
+    const int next_tok = varg[(size_t)accepted];
+    out.tokens.reserve((size_t)k);
+    for (int i = 0; i < accepted; ++i) out.tokens.push_back(drafts[(size_t)i]);
+    out.tokens.push_back(next_tok);
+    out.accepted = accepted;
+    out.drafted = draft_w;
+    if (k < (int)vtokens.size()) {
+        int64_t saved_ids[2] = {ple_ids_before_verify_[0], ple_ids_before_verify_[1]};
+        replay_target_state(k, vtokens.data(), saved_ids);
+    } else if (W_.has_ple) {
+        // All verify tokens were accepted; ple_ids_ is already correct.
+    }
+    cache_len_ = K + k;
+    cuda_ok(cudaMemcpyAsync(target_last_hidden_dev_,
+                            verify_hidden_dev_ + (size_t)(k - 1) * (size_t)H_ * D_,
+                            (size_t)H_ * D_ * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+            "spec target hidden update");
+    if (accepted > 0) {
+        mtp_prepare_kv_batch(vtokens.data() + 1, verify_hidden_dev_, K + 1, accepted, false);
+    }
+    mtp_len_ = K + k;
+    const auto t3 = std::chrono::steady_clock::now();
+    out.draft_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    out.verify_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    out.repair_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    return out;
+}
 
 std::vector<float> GpuModel::mtp_get_last_trunk_hidden() {
     if (!mtp_probe_) throw std::runtime_error("MTP probe not enabled");

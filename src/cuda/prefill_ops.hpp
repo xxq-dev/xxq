@@ -14,6 +14,9 @@ void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, flo
 // 8-element uint4 weight loads, fp32 accumulation. Requires n_in % 8 == 0 and 16B-aligned w/x.
 void matvec_raw_fast(const uint16_t* w, bool bf16, const float* x, float* y, int n_out, int n_in,
                      cudaStream_t s = 0);
+// Exact-order multi-row variant of matvec_raw_fast (per-row FMA order identical to single-row kernel).
+void matvec_raw_rows(const uint16_t* w, bool bf16, const float* x, int m, int n_in, float* y,
+                     int n_out, int epilogue = 0, float param = 0.0f, cudaStream_t s = 0);
 // epilogue: 0 plain, 1 silu(acc/param), 2 2*sigmoid(acc/param).
 void matvec_raw_fast_epi(const uint16_t* w, bool bf16, const float* x, float* y, int n_out,
                          int n_in, int epilogue, float param, cudaStream_t s = 0);
@@ -35,6 +38,14 @@ void gdn_beta_g_batch(const float* b, const float* a, const uint16_t* dt_bias,
 // Sequential conv-state update over m tokens in one launch (exact per-token bf16 state updates).
 void gdn_conv_chunk(const float* qkv, const uint16_t* conv_w, uint16_t* state, float* conv_out,
                     int m, int channels, int K, cudaStream_t s = 0);
+// Exact per-token gdn_ba_fused over m tokens (same per-row FMA order, shared weight reads).
+void gdn_ba_fused_batch(const uint16_t* wb, const uint16_t* wa, bool bf16,
+                        const uint16_t* dt_bias, const uint16_t* a_log, const float* x, int m,
+                        float* beta, float* gv, int n_out, int n_in, cudaStream_t s = 0);
+// Exact single-token-order recurrence over m rows (128-thread block per value head).
+void gdn_recurrence_chunk_exact(const float* conv_out, const float* g, const float* beta,
+                                uint16_t* state, float* core_out, int m, int nk, int nv, int kd,
+                                int vd, cudaStream_t s = 0);
 // Sequential recurrence over m tokens with the fp16 state block resident in shared memory (exact
 // per-token fp16 load/store and bf16 RZ output). Requires kd == 128.
 void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* beta, uint16_t* state,
@@ -44,6 +55,22 @@ void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* be
 // MTP probe helpers: flattened RMSNorm (optional early half-round of normalized x) and broadcast add.
 void mtp_norm_flat(const float* x, const void* w, bool w_bf16, float* y, int dim, float eps,
                    bool early_round, bool w_add_one, cudaStream_t s = 0);
+void mtp_norm_flat_batch(const float* x, const void* w, bool w_bf16, float* y, int rows, int dim,
+                         float eps, bool early_round, bool w_add_one, cudaStream_t s = 0);
+// h layout [m][H][D]; out[t][h][d] = h[t][h][d] + emb[t][d]
+void mtp_add_broadcast_batch(const float* h, const float* emb, float* out, int m, int H, int D,
+                             cudaStream_t s = 0);
+// Store m fp16 K/V rows (row-major [m][kv_dim]) into a planar host-mapped block KV map at pos0.
+void store_kv_planar_batch(const void* k_rows, const void* v_rows, void* kv_map, int64_t pos0,
+                           int m, int kv_dim, cudaStream_t s = 0);
+// Advance PLE conv state only (no stream/gated output) using a token's normed vector.
+void ple_conv_push(uint16_t* state, const float* normed, int channels, int win, cudaStream_t s = 0);
+// Capture half-rounded raw indexer rows from qk_all (stride qk_stride, offset ih*id) for verify replay.
+void capture_index_raw_rows(const float* qk_all, int m, int qk_stride, int ih, int id,
+                            uint16_t* out_rows, cudaStream_t s = 0);
+// Restore raw_block slots for accepted tokens positions pos0..pos0+k-1 from captured half rows.
+void restore_index_raw_slots(const uint16_t* rows, int k, int64_t pos0, int cr, int id,
+                             uint16_t* raw_block, cudaStream_t s = 0);
 void mtp_add_broadcast(const float* h, const float* emb, float* out, int rows, int dim,
                        cudaStream_t s = 0);
 
