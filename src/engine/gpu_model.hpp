@@ -16,6 +16,7 @@
 #include "kv_disk.hpp"
 
 namespace xxq {
+namespace vision { struct EncodedImage; }
 
 struct GpuTraceLayer {
     std::vector<float> attn_in, attn_post, attn_out;
@@ -108,6 +109,17 @@ public:
     // (set XXQ_KV_NO_RESET=1 before construction when loading).
     void save_checkpoint(const std::string& path);
     void load_checkpoint(const std::string& path);
+    struct VisionSpan {
+        int64_t pos_start = 0;
+        int n_rows = 0;
+        int64_t row_start = 0;
+    };
+    bool has_vision_model() const;
+    bool encode_image_file(const std::string& path, vision::EncodedImage& out, std::string& err);
+    void set_vision_context(std::vector<float> rows, std::vector<VisionSpan> spans,
+                            const std::vector<int32_t>& mrope, int64_t mrope_cells);
+    void clear_vision_context();
+    int64_t vision_max_pixels() const { return vision_max_pixels_; }
 
 private:
     struct LayerStateDev {
@@ -341,6 +353,13 @@ private:
     uint16_t* pref_kqs_ = nullptr;
     uint16_t* pref_vqs_ = nullptr;
     int64_t pref_kv_cap_ = 0;
+    int32_t* mrope_buf_ = nullptr;
+    int64_t mrope_buf_cells_ = 0;
+    bool mrope_active_ = false;
+    int64_t vision_max_pixels_ = 4194304;
+    std::vector<float> vision_rows_;
+    std::vector<VisionSpan> vision_spans_;
+    const int32_t* mrope_ptr() const { return mrope_active_ ? mrope_buf_ : nullptr; }
 
     void upload_sections();
     void upload_section_to_vram(const std::string& name, uint8_t* dev, size_t size);

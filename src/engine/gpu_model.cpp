@@ -1,5 +1,10 @@
 #include "gpu_model.hpp"
 
+#include "../cuda/vision_ops.hpp"
+#include "../vision/preprocess.hpp"
+
+#include <fstream>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -268,6 +273,10 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
                    int ram_expert_slots, const std::string& kv_path) : W_(w) {
     H_ = W_.cfg.hc_count;
     D_ = W_.cfg.hidden_size;
+    if (const char* e = std::getenv("XXQ_VISION_MAX_PIXELS")) {
+        int64_t v = std::atoll(e);
+        if (v >= 65536) vision_max_pixels_ = v;
+    }
     if (W_.cfg.hidden_size != 2048) throw std::runtime_error("GpuModel currently expects hidden_size 2048");
     exp_slots_ = expert_cache_slots;  // <= 0 selects auto-sizing from free VRAM after static allocs
     max_context_tokens_ = std::max<int64_t>(8, max_context_tokens);
@@ -505,6 +514,13 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
                      exp_slots_, free_b / (1024.0 * 1024.0));
     }
     exp_slots_ = std::max(1, exp_slots_);
+    if (exp_slots_ < (int)W_.cfg.num_experts) {
+        // A prefill batch can touch every expert of a layer at once; fewer slots than the layer's
+        // expert count would force mid-batch eviction and corrupt that layer's computation.
+        std::fprintf(stderr, "[xxq] expert cache slots %d raised to %d (one full MoE layer) for correctness\n",
+                     exp_slots_, (int)W_.cfg.num_experts);
+        exp_slots_ = (int)W_.cfg.num_experts;
+    }
     size_t cache_bytes = (size_t)exp_slots_ * (size_t)exp_record_size_;
     cuda_ok(cudaMalloc(&exp_cache_dev_, cache_bytes), "cudaMalloc expert cache");
     vram_bytes_ += cache_bytes;
@@ -635,6 +651,7 @@ GpuModel::~GpuModel() {
     if (exl3_preh_dev_) cudaFree(exl3_preh_dev_);
     if (moe_preh_pin_) cudaFreeHost(moe_preh_pin_);
     if (inv_freq_dev_) cudaFree(inv_freq_dev_);
+    if (mrope_buf_) cudaFree(mrope_buf_);
     if (ple_conv_state_) cudaFree(ple_conv_state_);
     if (hc_normed16_) cudaFree(hc_normed16_);
     if (hc_dm16_) cudaFree(hc_dm16_);
@@ -1208,6 +1225,7 @@ void GpuModel::reset() {
     }
     ple_ids_[0] = cfg.eos_token_id;
     ple_ids_[1] = cfg.eos_token_id;
+    clear_vision_context();
     if (mtp_spec_ && mtp_state_idx_ >= 0) {
         mtp_len_ = 0;
         if (state_dev_[(size_t)mtp_state_idx_].raw_block)
@@ -1951,7 +1969,7 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
     cuda::rms_norm(qk, tensor_dev_u16(lw.qsa.q_layernorm), is_bf16(lw.qsa.q_layernorm), qln, ih, id,
                    1, 1.0f, eps, 0, true);
     float* qidx = alloc_f32((size_t)ih * id);
-    cuda::rope_apply(qln, qidx, ih, id, cfg.rotary_dim, pos, inv_freq_dev_);
+    cuda::rope_apply(qln, qidx, ih, id, cfg.rotary_dim, pos, inv_freq_dev_, mrope_ptr());
     if ((pos + 1) % cr == 0) {
         int64_t block_idx = pos / cr;
         if ((uint64_t)block_idx >= pooled_blocks_cap_)
@@ -1962,7 +1980,7 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
         cuda::rms_norm(mean, tensor_dev_u16(lw.qsa.k_layernorm), is_bf16(lw.qsa.k_layernorm), pnorm, 1,
                        id, 1, 1.0f, eps, 0, true);
         float* prope = alloc_f32(id);
-        cuda::rope_apply(pnorm, prope, 1, id, cfg.rotary_dim, pos + 1 - cr, inv_freq_dev_);
+        cuda::rope_apply(pnorm, prope, 1, id, cfg.rotary_dim, pos + 1 - cr, inv_freq_dev_, mrope_ptr());
         cuda::store_half_bits(prope, ls.pooled + (size_t)block_idx * id, id);
     }
     if (dprof) { cudaStreamSynchronize(0); double t = dnow(); dt_idx = t - dt0; dt0 = t; }
@@ -1979,10 +1997,10 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
     cuda::deinterleave_qg(qg, qraw, gg, qh, hd);
     float* qrope = alloc_f32(qdim);
     cuda::norm_rope_fused(qraw, qrope, qh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.q_norm), 1.0f, eps,
-                          pos, inv_freq_dev_);
+                          pos, inv_freq_dev_, mrope_ptr());
     float* krope = alloc_f32(kvdim);
     cuda::norm_rope_fused(kp, krope, kvh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.k_norm), 1.0f, eps,
-                          pos, inv_freq_dev_);
+                          pos, inv_freq_dev_, mrope_ptr());
     if (dprof) { cudaStreamSynchronize(0); double t = dnow(); dt_qkv = t - dt0; dt0 = t; }
 
     if (kv_q8_) {
@@ -3414,19 +3432,19 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     if (nb_done > 0) {
         cuda::qsa_pool_batch(qk_all, raw_old, tensor_dev_u16(lw.qsa.k_layernorm),
                              is_bf16(lw.qsa.k_layernorm), ls.pooled, pos0, bi_first, nb_done,
-                             qk_stride, ih, eps, inv_freq_dev_, 0);
+                             qk_stride, ih, eps, inv_freq_dev_, mrope_ptr(), 0);
         blk_first = bi_first;
         blk_last = bi_last;
     }
     cuda::qsa_q_prep_batch(qg_all, qrope_all, gg_all, tensor_dev_u16(lw.qsa.q_norm),
-                           is_bf16(lw.qsa.q_norm), pos0, m, qh, eps, inv_freq_dev_, 0);
+                           is_bf16(lw.qsa.q_norm), pos0, m, qh, eps, inv_freq_dev_, mrope_ptr(), 0);
     if (kv_q8_) {
         const size_t th_bytes = (size_t)m * (size_t)kvdim * sizeof(uint16_t);
         uint16_t* tmp_kh = reinterpret_cast<uint16_t*>(alloc_f32((int)((th_bytes + 3) / 4)));
         uint16_t* tmp_vh = reinterpret_cast<uint16_t*>(alloc_f32((int)((th_bytes + 3) / 4)));
         cuda::qsa_kv_prep_batch(kp_all, vp_all, tensor_dev_u16(lw.qsa.k_norm),
                                 is_bf16(lw.qsa.k_norm), tmp_kh, tmp_vh, pos0, m, kvh, kvdim, eps,
-                                inv_freq_dev_, 0);
+                                inv_freq_dev_, mrope_ptr(), 0);
         int8_t* kq_dst = long_ctx ? (pref_kq_ + (size_t)pos0 * kvdim)
                                   : (ls.kq_cache + (size_t)pos0 * kvdim);
         int8_t* vq_dst = long_ctx ? (pref_vq_ + (size_t)pos0 * kvdim)
@@ -3444,12 +3462,12 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                                     : (ls.v_cache + (size_t)pos0 * kvdim);
         cuda::qsa_kv_prep_batch(kp_all, vp_all, tensor_dev_u16(lw.qsa.k_norm),
                                 is_bf16(lw.qsa.k_norm), k_base, v_base, pos0, m, kvh, kvdim, eps,
-                                inv_freq_dev_, 0);
+                                inv_freq_dev_, mrope_ptr(), 0);
     }
     if (nd < m)
         cuda::qsa_index_q_prep(qk_all, tensor_dev_u16(lw.qsa.q_layernorm),
                                is_bf16(lw.qsa.q_layernorm), qidx_all, pos0, nd, m - nd, qk_stride,
-                               ih, id, eps, inv_freq_dev_, 0);
+                               ih, id, eps, inv_freq_dev_, mrope_ptr(), 0);
     if (batch_attn) {
         if (nd < m) {
             if (!idx_all || !qidx_all) throw std::runtime_error("qsa sparse buffers missing");
@@ -4186,8 +4204,20 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             for (int t = 0; t < m; ++t) {
                 const int64_t tok = tokens[off + (size_t)sub + (size_t)t];
                 if (tok < 0 || tok >= cfg.vocab_size) throw std::runtime_error("token out of range");
-                auto emb = W_.embed_row(tok);
-                std::memcpy(emb_host.data() + (size_t)t * D_, emb.data(), (size_t)D_ * sizeof(float));
+                const int64_t gpos = pos_chunk0 + sub + (int64_t)t;
+                const float* vrow = nullptr;
+                for (const auto& sp : vision_spans_) {
+                    if (gpos >= sp.pos_start && gpos < sp.pos_start + sp.n_rows) {
+                        vrow = vision_rows_.data() + (sp.row_start + (gpos - sp.pos_start)) * (int64_t)D_;
+                        break;
+                    }
+                }
+                if (vrow) {
+                    std::memcpy(emb_host.data() + (size_t)t * D_, vrow, (size_t)D_ * sizeof(float));
+                } else {
+                    auto emb = W_.embed_row(tok);
+                    std::memcpy(emb_host.data() + (size_t)t * D_, emb.data(), (size_t)D_ * sizeof(float));
+                }
             }
             float* emb_dev = alloc_f32(m * D_);
             cuda_ok(cudaMemcpy(emb_dev, emb_host.data(), emb_host.size() * sizeof(float),
@@ -4508,6 +4538,101 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     prefill_ram_fill_ = false;
     prefill_track_counts_ = false;
     prefill_defer_fill_ = false;
+}
+
+bool GpuModel::has_vision_model() const { return W_.source.has_section("vision"); }
+
+bool GpuModel::encode_image_file(const std::string& path, vision::EncodedImage& out, std::string& err) {
+    if (!has_vision_model()) { err = "model has no vision tower"; return false; }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open image file " + path; return false; }
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (bytes.empty()) { err = "empty image file"; return false; }
+    vision::Geometry geo;
+    std::vector<float> patches;
+    vision::Size canvas;
+    if (!vision::prepare_image(bytes.data(), bytes.size(), geo, patches, canvas, err, vision_max_pixels_))
+        return false;
+    const int gx = canvas.w / geo.patch, gy = canvas.h / geo.patch;
+    vision::VisionLayout layout;
+    try {
+        layout = vision::make_vision_layout(gx, gy);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    const size_t need = layout.total + (64ull << 20);
+    const int saved_slots = exp_slots_;
+    bool shrunk = false;
+    auto try_fit = [&]() -> bool {
+        size_t free_b = 0, total_b = 0;
+        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo vision");
+        if (free_b >= need) return true;
+        if (exp_slots_ <= 256) return false;
+        const size_t rec = (size_t)exp_record_size_;
+        const size_t short_by = need - free_b;
+        int release = (int)((short_by + rec - 1) / rec) + 8;
+        int target = std::max(256, exp_slots_ - release);
+        if (target >= exp_slots_) target = 256;
+        try {
+            resize_expert_cache(target);
+            shrunk = true;
+        } catch (...) {
+            return false;
+        }
+        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo vision 2");
+        return free_b >= need;
+    };
+    if (!try_fit()) {
+        err = "not enough free VRAM for the vision encoder";
+        return false;
+    }
+    void* ws = nullptr;
+    cudaError_t ce = cudaMalloc(&ws, layout.total);
+    if (ce != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (shrunk) { try { resize_expert_cache(saved_slots); } catch (...) {} }
+        err = std::string("vision workspace allocation failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    bool ok = vision::vision_encode_gpu(W_, patches, canvas.w, canvas.h, layout, ws, layout.total,
+                                        out, err);
+    cudaFree(ws);
+    if (shrunk) {
+        try {
+            resize_expert_cache(saved_slots);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[xxq] warning: could not restore expert cache after vision: %s\n", e.what());
+        }
+    }
+    return ok;
+}
+
+void GpuModel::set_vision_context(std::vector<float> rows, std::vector<VisionSpan> spans,
+                                  const std::vector<int32_t>& mrope, int64_t mrope_cells) {
+    vision_rows_ = std::move(rows);
+    vision_spans_ = std::move(spans);
+    if (mrope.empty() || mrope_cells <= 0) {
+        mrope_active_ = false;
+        return;
+    }
+    if ((int64_t)mrope.size() < mrope_cells * 3) throw std::runtime_error("mrope table too small");
+    if (mrope_buf_cells_ < mrope_cells) {
+        if (mrope_buf_) { cudaFree(mrope_buf_); mrope_buf_ = nullptr; mrope_buf_cells_ = 0; }
+        const size_t bytes = (size_t)mrope_cells * 3 * sizeof(int32_t);
+        cuda_ok(cudaMalloc(&mrope_buf_, bytes), "cudaMalloc mrope table");
+        mrope_buf_cells_ = mrope_cells;
+    }
+    cuda_ok(cudaMemcpyAsync(mrope_buf_, mrope.data(), (size_t)mrope_cells * 3 * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, 0), "copy mrope table");
+    cuda_ok(cudaStreamSynchronize(0), "sync mrope table");
+    mrope_active_ = true;
+}
+
+void GpuModel::clear_vision_context() {
+    mrope_active_ = false;
+    vision_spans_.clear();
+    std::vector<float>().swap(vision_rows_);
 }
 
 GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
@@ -4917,17 +5042,17 @@ void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
             throw std::runtime_error("verify QSA pooled capacity exceeded");
         cuda::qsa_pool_batch(qk_all, raw_old, tensor_dev_u16(lw.qsa.k_layernorm),
                              is_bf16(lw.qsa.k_layernorm), ls.pooled, pos0, bi_first, nb_done,
-                             qk_stride, ih, eps, inv_freq_dev_, 0);
+                             qk_stride, ih, eps, inv_freq_dev_, mrope_ptr(), 0);
     }
 
     float* qrope_all = alloc_f32((size_t)m * qdim);
     float* gg_all = alloc_f32((size_t)m * qdim);
     cuda::qsa_q_prep_batch(qg_all, qrope_all, gg_all, tensor_dev_u16(lw.qsa.q_norm),
-                           is_bf16(lw.qsa.q_norm), pos0, m, qh, eps, inv_freq_dev_, 0);
+                           is_bf16(lw.qsa.q_norm), pos0, m, qh, eps, inv_freq_dev_, mrope_ptr(), 0);
     float* qidx_all = alloc_f32((size_t)m * ih * id);
     cuda::qsa_index_q_prep(qk_all, tensor_dev_u16(lw.qsa.q_layernorm),
                            is_bf16(lw.qsa.q_layernorm), qidx_all, pos0, 0, m, qk_stride, ih, id,
-                           eps, inv_freq_dev_, 0);
+                           eps, inv_freq_dev_, mrope_ptr(), 0);
 
     // fp16 K/V for this batch.
     const size_t kv_u16 = (size_t)m * kvdim;
@@ -4935,7 +5060,7 @@ void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
     uint16_t* temp_v = reinterpret_cast<uint16_t*>(alloc_f32((int)((kv_u16 * 2 + 3) / 4)));
     cuda::qsa_kv_prep_batch(kp_all, vp_all, tensor_dev_u16(lw.qsa.k_norm),
                             is_bf16(lw.qsa.k_norm), temp_k, temp_v, pos0, m, kvh, kvdim, eps,
-                            inv_freq_dev_, 0);
+                            inv_freq_dev_, mrope_ptr(), 0);
     int8_t* temp_kq = nullptr;
     int8_t* temp_vq = nullptr;
     uint16_t* temp_ks = nullptr;
@@ -5343,14 +5468,14 @@ void GpuModel::mtp_prepare_kv_batch(const int64_t* tokens, const float* hidden_b
     if (nb_done > 0) {
         cuda::qsa_pool_batch(qk_all, raw_old, tensor_dev_u16(lw.qsa.k_layernorm),
                              is_bf16(lw.qsa.k_layernorm), ls.pooled, pos0, bi_first, nb_done,
-                             qk_stride, ih, eps, inv_freq_dev_, 0);
+                             qk_stride, ih, eps, inv_freq_dev_, mrope_ptr(), 0);
     }
     const size_t kv_u16 = (size_t)m * kvdim;
     uint16_t* temp_k = reinterpret_cast<uint16_t*>(alloc_f32((int)((kv_u16 * 2 + 3) / 4)));
     uint16_t* temp_v = reinterpret_cast<uint16_t*>(alloc_f32((int)((kv_u16 * 2 + 3) / 4)));
     cuda::qsa_kv_prep_batch(kp_all, vp_all, tensor_dev_u16(lw.qsa.k_norm),
                             is_bf16(lw.qsa.k_norm), temp_k, temp_v, pos0, m, kvh, kvdim, eps,
-                            inv_freq_dev_, 0);
+                            inv_freq_dev_, mrope_ptr(), 0);
     if (kv_q8_) {
         const size_t qbytes = (size_t)m * (size_t)kvdim;
         int8_t* tkq = reinterpret_cast<int8_t*>(alloc_f32((int)((qbytes + 3) / 4)));
@@ -5455,7 +5580,7 @@ void GpuModel::mtp_qsa_draft(const LayerWeights& lw, LayerStateDev& ls, const fl
     cuda::rms_norm(qk, tensor_dev_u16(lw.qsa.q_layernorm), is_bf16(lw.qsa.q_layernorm), qln, ih, id, 1,
                    1.0f, eps, 0, true);
     float* qidx = alloc_f32((size_t)ih * id);
-    cuda::rope_apply(qln, qidx, ih, id, cfg.rotary_dim, pos, inv_freq_dev_);
+    cuda::rope_apply(qln, qidx, ih, id, cfg.rotary_dim, pos, inv_freq_dev_, mrope_ptr());
     if ((pos + 1) % cr == 0) {
         const int64_t block_idx = pos / cr;
         if ((uint64_t)block_idx >= pooled_blocks_cap_)
@@ -5466,7 +5591,7 @@ void GpuModel::mtp_qsa_draft(const LayerWeights& lw, LayerStateDev& ls, const fl
         cuda::rms_norm(mean, tensor_dev_u16(lw.qsa.k_layernorm), is_bf16(lw.qsa.k_layernorm), pnorm, 1,
                        id, 1, 1.0f, eps, 0, true);
         float* prope = alloc_f32(id);
-        cuda::rope_apply(pnorm, prope, 1, id, cfg.rotary_dim, pos + 1 - cr, inv_freq_dev_);
+        cuda::rope_apply(pnorm, prope, 1, id, cfg.rotary_dim, pos + 1 - cr, inv_freq_dev_, mrope_ptr());
         cuda::store_half_bits(prope, ls.pooled + (size_t)block_idx * id, id);
     }
     float* qg = alloc_f32(qh * 2 * hd);
@@ -5480,10 +5605,10 @@ void GpuModel::mtp_qsa_draft(const LayerWeights& lw, LayerStateDev& ls, const fl
     cuda::deinterleave_qg(qg, qraw, gg, qh, hd);
     float* qrope = alloc_f32(qdim);
     cuda::norm_rope_fused(qraw, qrope, qh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.q_norm), 1.0f, eps,
-                          pos, inv_freq_dev_);
+                          pos, inv_freq_dev_, mrope_ptr());
     float* krope = alloc_f32(kvdim);
     cuda::norm_rope_fused(kp, krope, kvh, hd, cfg.rotary_dim, tensor_dev_u16(lw.qsa.k_norm), 1.0f, eps,
-                          pos, inv_freq_dev_);
+                          pos, inv_freq_dev_, mrope_ptr());
     if (kv_q8_) {
         int8_t* kq = reinterpret_cast<int8_t*>(alloc_f32((int)((kvdim + 3) / 4)));
         int8_t* vq = reinterpret_cast<int8_t*>(alloc_f32((int)((kvdim + 3) / 4)));

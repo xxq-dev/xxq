@@ -20,11 +20,13 @@ No paths are baked into the build. `--model DIR` is optional when the current di
 | `--host HOST` | Bind address, default `127.0.0.1`. Keep loopback unless you add a tunnel/firewall and API key. |
 | `--port PORT` | HTTP port, default `8097`. |
 | `--max-context N` | Context capacity in tokens, default `200000`. |
-| `--experts N` | VRAM expert cache slots; `0` = auto-size from free VRAM. |
+| `--experts N` | VRAM expert cache slots; `0` = auto-size from free VRAM (minimum 256 = one full expert layer). |
 | `--ram-experts N` | Pinned RAM expert cache slots; `0` = auto-size from available RAM. |
 | `--kv-file PATH` | KV file for disk/mmap KV modes. Default is `~/.cache/xxq/kv.bin`. RAM KV needs no file. |
 | `--gpu-kv-tokens N` | GPU KV mirror size, default auto (capped at 8192). `0` disables the mirror. |
 | `--mtp [W]` | Greedy MTP speculative draft width; omitted/`0` = off, `1` = recommended. |
+| `--vision` / `--no-vision` | Enable (default) or disable the built-in Qwen4 vision tower. |
+| `--vision-max-pixels N` | Upper bound on image pixels processed by the vision tower, default `4194304` (4 MP); max `16777216`. |
 | `--api-key KEY` | Require this key on `/v1/*` (also `XXQ_API_KEY`). |
 | `--engine PATH` | Override the engine binary path. |
 
@@ -68,11 +70,26 @@ Other useful environment overrides:
 - `XXQ_QSA_INDEXER_OLD=1` — fall back to the scalar QSA block indexer instead of the tensor-core indexer (bit-identical selection, slower)
 - `XXQ_HC_TC=0` (disable tensor-core HC fast path in INT8 KV mode), `XXQ_HC_FP16_ACC=1` (K-blocked FP16 accumulation in HC)
 - `XXQ_EXL3_FP16_ACC=1` — optional FP16 accumulation inside dense/MoE EXL3 GEMMs (faster, but lossy: it can change greedy tokens; not enabled by default)
+- `XXQ_VISION_MAX_PIXELS=N` — same cap as `--vision-max-pixels` for direct engine runs
 - Profiling: `XXQ_PREFILL_PROFILE=1`, `XXQ_PREFILL_PROFILE_DETAIL=1`, `XXQ_QSA_ATTN_PROFILE=1`
 
 The launcher also preserves other `XXQ_*` engine/server settings.
 
-## 4. MTP speculative decoding
+## 4. Vision (images)
+
+The checkpoint contains the Qwen4 BF16 vision tower (`model.visual.*`); xxq loads and runs it
+directly on the GPU, without a separate mmproj or Python vision encoder. Vision is enabled by
+default (`--vision`); use `--no-vision` for a text-only server that does not advertise image
+support. Images are accepted by every chat endpoint as OpenAI `image_url` parts (base64 data URL,
+http(s) URL or local path) or Anthropic `image` blocks.
+
+Set `--vision-max-pixels N` (or `XXQ_VISION_MAX_PIXELS=N`) to cap the pixels fed to the vision
+tower. The default 4,194,304 pixels gives at most 4096 image tokens per picture; the tower uses
+temporary VRAM and borrows it from the expert cache during encoding, then restores it. Encoded
+image embeddings are cached by image content, and repeated turns over the same image reuse the
+engine's cached prompt prefix.
+
+## 5. MTP speculative decoding
 
 ```bash
 xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --mtp 1
@@ -80,7 +97,7 @@ xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --mtp 1
 
 For greedy requests (`temperature: 0`), the built-in MTP layer drafts tokens that are verified exactly against the target model, so accepted text is identical to non-speculative decoding. It helps most on high-acceptance workloads and can be slower when acceptance is low; the server pauses speculation automatically after low-acceptance batches. Non-greedy requests use ordinary decoding. Off by default because the benefit is prompt-dependent.
 
-## 5. Direct engine mode
+## 6. Direct engine mode
 
 The engine also speaks a small line protocol, useful for scripts and tests:
 
@@ -90,7 +107,7 @@ xxq engine --serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --max-context 200
 
 It prints `READY <max_context> stop`, reads `GEN <max_new> [key=value ...] <ids,...>` / `STOP` / `QUIT`, and replies with `T <token>` lines followed by `DONE ...`. Most users should use `xxq serve`.
 
-## 6. Inspect the checkpoint
+## 7. Inspect the checkpoint
 
 ```bash
 xxq info --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
@@ -98,7 +115,7 @@ xxq info --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
 
 Prints the detected sections, expert layout, PLE table and model config read from the original safetensors directory.
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 - **"engine binary not found"**: build with `make` first, or set `XXQ_ENGINE=/path/to/xxq-engine`.
 - **Out of memory at startup**: lower `--max-context`, pass `--experts 0 --ram-experts 0`, or close other GPU programs. A 6 GiB card needs roughly 3 GiB free for the engine's static allocations.

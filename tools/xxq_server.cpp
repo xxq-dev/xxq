@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "../src/engine/gpu_model.hpp"
+#include "../src/cuda/vision_ops.hpp"
 
 #ifndef XXQ_VERSION_STR
 #define XXQ_VERSION_STR "dev"
@@ -44,6 +45,8 @@ struct Sampling {
     bool seed_set = false;
     bool ignore_eos = false;
     bool cache_prompt = true;
+    std::vector<std::string> images;
+    std::vector<std::string> img_keys;
 };
 
 static double now_ms() {
@@ -78,6 +81,28 @@ static std::vector<int> parse_ids(const std::string& s) {
     return ids;
 }
 
+static std::string decode_image_path(const std::string& v) {
+    std::string out;
+    out.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '%' && i + 2 < v.size()) {
+            if (v[i + 1] == '2' && v[i + 2] == '0') { out.push_back(' '); i += 2; continue; }
+            if (v[i + 1] == '2' && v[i + 2] == '5') { out.push_back('%'); i += 2; continue; }
+        }
+        out.push_back(v[i]);
+    }
+    return out;
+}
+
+static uint64_t hash_bytes(const uint8_t* p, size_t n) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)n;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
 static double to_double(const std::string& v) { return std::strtod(v.c_str(), nullptr); }
 static int to_int(const std::string& v) { return (int)std::strtol(v.c_str(), nullptr, 10); }
 
@@ -98,6 +123,16 @@ static Sampling parse_sampling(const std::vector<std::string>& kv) {
         else if (k == "seed") { s.seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10); s.seed_set = true; }
         else if (k == "ignore_eos") s.ignore_eos = to_int(v) != 0;
         else if (k == "cache_prompt") s.cache_prompt = to_int(v) != 0;
+        else if (k == "image") s.images.push_back(decode_image_path(v));
+        else if (k == "img_keys") {
+            size_t p0 = 0;
+            while (p0 < v.size()) {
+                size_t c = v.find(',', p0);
+                if (c == std::string::npos) c = v.size();
+                if (c > p0) s.img_keys.push_back(v.substr(p0, c - p0));
+                p0 = c + 1;
+            }
+        }
         // unknown keys (hold, cvec, loop_*, logprobs, ...) are ignored for now
     }
     return s;
@@ -200,6 +235,9 @@ static void print_usage(const char* argv0) {
         "  --kv-file PATH       KV file used when the KV backend is disk/mmap (default: cache dir)\n"
         "  --gpu-kv-tokens N    GPU KV mirror tokens (default auto, max 8192)\n"
         "  --mtp W              greedy speculative decoding draft width (default 0 = off)\n"
+        "  --vision             enable the built-in Qwen4 vision tower (default: on)\n"
+        "  --no-vision          disable image input\n"
+        "  --vision-max-pixels N  cap image pixels fed to vision (default 4194304)\n"
         "  --version            print version and exit\n",
         argv0);
 }
@@ -213,6 +251,8 @@ int main(int argc, char** argv) {
     int mtp_width = 0;
     std::string kv_file;
     int gpu_kv_tokens = -1;
+    bool vision_enabled = true;
+    int64_t vision_max_pixels = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
@@ -225,6 +265,9 @@ int main(int argc, char** argv) {
         else if (a == "--kv-file" && i + 1 < argc) kv_file = argv[++i];
         else if (a == "--gpu-kv-tokens" && i + 1 < argc) gpu_kv_tokens = std::atoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) mtp_width = std::atoi(argv[++i]);
+        else if (a == "--vision") vision_enabled = true;
+        else if (a == "--no-vision") vision_enabled = false;
+        else if (a == "--vision-max-pixels" && i + 1 < argc) vision_max_pixels = std::atoll(argv[++i]);
         else {
             std::fprintf(stderr, "xxq-engine: unknown argument %s\n", a.c_str());
             print_usage(argv[0]);
@@ -242,6 +285,11 @@ int main(int argc, char** argv) {
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%d", gpu_kv_tokens);
             setenv("XXQ_GPU_KV_TOKENS", buf, 1);
+        }
+        if (vision_max_pixels >= 65536) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%lld", (long long)vision_max_pixels);
+            setenv("XXQ_VISION_MAX_PIXELS", buf, 1);
         }
         const bool env_mtp = std::getenv("XXQ_MTP_SPEC") || std::getenv("XXQ_MTP");
         if (mtp_width > 0) {
@@ -274,10 +322,12 @@ int main(int argc, char** argv) {
         });
         reader.detach();  // never joinable: unwind on a generation exception must not std::terminate
 
-        std::printf("INFO engine=xxq-" XXQ_VERSION_STR " kv=%s expert_slots=%d ram_expert_slots=%d mtp=%d images=0\n",
+        const bool vision_ready = vision_enabled && model.has_vision_model();
+        std::printf("INFO engine=xxq-" XXQ_VERSION_STR " kv=%s expert_slots=%d ram_expert_slots=%d mtp=%d images=%d\n",
                     model.kv_q8_enabled() ? "int8" : "fp16",
                     model.expert_cache_slots(), model.ram_cache_slots(),
-                    (model.mtp_spec_enabled() && mtp_width > 0) ? mtp_width : 0);
+                    (model.mtp_spec_enabled() && mtp_width > 0) ? mtp_width : 0,
+                    vision_ready ? 1 : 0);
         std::printf("READY %lld stop\n", (long long)max_context);
         std::fflush(stdout);
 
@@ -285,6 +335,11 @@ int main(int argc, char** argv) {
         std::vector<int> chat_history;      // prompt + generated for penalty window
         const std::set<int> eos_ids = {(int)W.cfg.eos_token_id, 248046};
         std::mt19937_64 fallback_rng((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        struct CachedImage { vision::EncodedImage enc; uint64_t stamp = 0; };
+        std::unordered_map<uint64_t, CachedImage> image_cache;
+        size_t image_cache_rows = 0;
+        uint64_t image_stamp = 0;
+        std::vector<uint64_t> last_state_img_hashes;
         bool quit = false;
         while (!quit) {
             std::string line;
@@ -331,6 +386,139 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            const bool has_images = !st.images.empty();
+            std::vector<float> vision_rows;
+            std::vector<GpuModel::VisionSpan> vision_spans;
+            std::vector<int32_t> vision_mrope;
+            int64_t vision_mrope_cells = 0;
+            std::vector<uint64_t> cur_img_hashes;
+            if (has_images) {
+                if (!vision_ready) {
+                    std::printf("ERR image: vision is disabled or this model has no vision tower\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                int npad = 0;
+                for (int id : prompt) if (id == 248056) ++npad;
+                if (npad != (int)st.images.size()) {
+                    std::printf("ERR image: prompt has %d image placeholders but %zu images were sent\n",
+                                npad, st.images.size());
+                    std::fflush(stdout);
+                    continue;
+                }
+                struct Grid { int rows, gx, gy; };
+                auto& all_rows = vision_rows;
+                auto& spans = vision_spans;
+                std::vector<Grid> grids;
+                std::vector<int> expanded;
+                expanded.reserve(prompt.size() + 256);
+                int64_t row_start = 0;
+                std::string ierr;
+                bool iok = true;
+                size_t img_i = 0;
+                for (int id : prompt) {
+                    if (id == 248056) {
+                        const std::string& ipath = st.images[img_i];
+                        std::vector<uint8_t> ibytes;
+                        {
+                            std::ifstream fi(ipath, std::ios::binary);
+                            if (!fi) { iok = false; ierr = "cannot open image file " + ipath; break; }
+                            ibytes.assign((std::istreambuf_iterator<char>(fi)),
+                                          std::istreambuf_iterator<char>());
+                        }
+                        const uint64_t ih = hash_bytes(ibytes.data(), ibytes.size());
+                        cur_img_hashes.push_back(ih);
+                        auto itc = image_cache.find(ih);
+                        if (itc != image_cache.end()) {
+                            itc->second.stamp = ++image_stamp;
+                            const vision::EncodedImage& enc = itc->second.enc;
+                            const int start = (int)expanded.size();
+                            expanded.insert(expanded.end(), (size_t)enc.rows, 248056);
+                            spans.push_back(GpuModel::VisionSpan{start, enc.rows, row_start});
+                            all_rows.insert(all_rows.end(), enc.embeddings.begin(), enc.embeddings.end());
+                            row_start += enc.rows;
+                            grids.push_back(Grid{enc.rows, enc.gx, enc.gy});
+                            ++img_i;
+                            continue;
+                        }
+                        vision::EncodedImage enc;
+                        if (!model.encode_image_file(ipath, enc, ierr)) {
+                            iok = false;
+                            break;
+                        }
+                        const int start = (int)expanded.size();
+                        expanded.insert(expanded.end(), (size_t)enc.rows, 248056);
+                        spans.push_back(GpuModel::VisionSpan{start, enc.rows, row_start});
+                        all_rows.insert(all_rows.end(), enc.embeddings.begin(), enc.embeddings.end());
+                        row_start += enc.rows;
+                        grids.push_back(Grid{enc.rows, enc.gx, enc.gy});
+                        ++img_i;
+                        // Cache encoded rows (bounded: 8 images / 16384 rows).
+                        if ((int)enc.rows > 0 && enc.rows <= 16384) {
+                            CachedImage ci;
+                            ci.enc = std::move(enc);
+                            ci.stamp = ++image_stamp;
+                            image_cache_rows += (size_t)ci.enc.rows;
+                            image_cache[ih] = std::move(ci);
+                            while (image_cache.size() > 8 || image_cache_rows > 16384) {
+                                auto ev = image_cache.end();
+                                uint64_t best = UINT64_MAX;
+                                for (auto it = image_cache.begin(); it != image_cache.end(); ++it) {
+                                    if (it->second.stamp < best) { best = it->second.stamp; ev = it; }
+                                }
+                                if (ev == image_cache.end()) break;
+                                image_cache_rows -= (size_t)ev->second.enc.rows;
+                                image_cache.erase(ev);
+                            }
+                        }
+                    } else {
+                        expanded.push_back(id);
+                    }
+                }
+                if (!iok) {
+                    model.reset();
+                    std::printf("ERR image: %s\n", ierr.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int64_t cells = max_context + 64;
+                std::vector<int32_t> mrope((size_t)cells * 3, 0);
+                int64_t p = 0;
+                size_t ci = 0, gi = 0;
+                bool mok = true;
+                while (ci < expanded.size()) {
+                    if (expanded[ci] != 248056) {
+                        mrope[ci * 3] = mrope[ci * 3 + 1] = mrope[ci * 3 + 2] = (int32_t)p;
+                        ++p;
+                        ++ci;
+                        continue;
+                    }
+                    if (gi >= grids.size()) { mok = false; break; }
+                    const Grid& g = grids[gi++];
+                    if (ci + (size_t)g.rows > expanded.size()) { mok = false; break; }
+                    for (int j = 0; j < g.rows; ++j) {
+                        if (expanded[ci + (size_t)j] != 248056) { mok = false; break; }
+                        mrope[(ci + (size_t)j) * 3] = (int32_t)p;
+                        mrope[(ci + (size_t)j) * 3 + 1] = (int32_t)(p + j / g.gx);
+                        mrope[(ci + (size_t)j) * 3 + 2] = (int32_t)(p + j % g.gx);
+                    }
+                    if (!mok) break;
+                    ci += (size_t)g.rows;
+                    p += std::max(g.gx, g.gy);
+                }
+                if (!mok || gi != grids.size()) {
+                    model.reset();
+                    std::printf("ERR image: malformed image placeholder run\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                for (int64_t c = (int64_t)expanded.size(); c < cells; ++c)
+                    mrope[(size_t)c * 3] = mrope[(size_t)c * 3 + 1] = mrope[(size_t)c * 3 + 2] =
+                        (int32_t)(p + (c - (int64_t)expanded.size()));
+                vision_mrope = std::move(mrope);
+                vision_mrope_cells = cells;
+                prompt.swap(expanded);
+            }
             if ((int64_t)prompt.size() >= max_context) {
                 std::printf("ERR prompt does not fit (%zu >= %lld)\n", prompt.size(), (long long)max_context);
                 std::fflush(stdout);
@@ -344,7 +532,8 @@ int main(int argc, char** argv) {
             // replay the prompt from token 0 (state reset).  (Checkpointed partial rewind is future work.)
             int reused = 0;
             int common = 0;
-            if (st.cache_prompt) {
+            const bool img_state_ok = (cur_img_hashes == last_state_img_hashes);
+            if (st.cache_prompt && img_state_ok) {
                 size_t lim = std::min(prompt.size(), processed_tokens.size());
                 while ((size_t)common < lim && prompt[(size_t)common] == processed_tokens[(size_t)common]) ++common;
             }
@@ -356,6 +545,11 @@ int main(int argc, char** argv) {
                 model.reset();
                 processed_tokens.clear();
             }
+            if (has_images) {
+                model.set_vision_context(std::move(vision_rows), std::move(vision_spans),
+                                         vision_mrope, vision_mrope_cells);
+            }
+            last_state_img_hashes = cur_img_hashes;
 
             auto t_start = now_ms();
             double t_prefill0 = now_ms();

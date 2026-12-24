@@ -163,6 +163,14 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--kv-file", default="", help="KV file path used by disk/mmap KV backends")
     ap.add_argument("--gpu-kv-tokens", type=int, default=-1)
     ap.add_argument("--mtp", nargs="?", const=1, type=int, default=0, help="greedy MTP draft width (1 = recommended)")
+    ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
+                    help="enable the built-in Qwen4 vision tower (--no-vision for text only)")
+    try:
+        _vmp_default = int(os.environ.get("XXQ_VISION_MAX_PIXELS", "4194304"))
+    except ValueError:
+        _vmp_default = 4194304
+    ap.add_argument("--vision-max-pixels", type=int, default=_vmp_default,
+                    help="cap image pixels fed to the vision tower (default 4194304; max 16777216)")
     ap.add_argument("--engine", help="path to xxq-engine binary")
     ap.add_argument("--api-key", default="", help="optional API key (also read from XXQ_API_KEY)")
     a = ap.parse_args(argv)
@@ -200,6 +208,9 @@ def cmd_serve(argv: list[str]) -> int:
         args += ["--gpu-kv-tokens", str(a.gpu_kv_tokens)]
     if a.mtp > 0:
         args += ["--mtp", str(a.mtp)]
+    args += ["--vision" if a.vision else "--no-vision"]
+    vision_max_pixels = max(65536, min(16 * 1024 * 1024, int(a.vision_max_pixels)))
+    args += ["--vision-max-pixels", str(vision_max_pixels)]
 
     cfg = {
         "exe": str(engine),
@@ -212,6 +223,8 @@ def cmd_serve(argv: list[str]) -> int:
         "host": a.host,
         "port": a.port,
         "mtp": a.mtp > 0,
+        "xxq_vision": bool(a.vision),
+        "xxq_vision_max_pixels": vision_max_pixels,
     }
     api_key = a.api_key or os.environ.get("XXQ_API_KEY", "")
     if api_key:
@@ -231,6 +244,7 @@ def cmd_serve(argv: list[str]) -> int:
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
     env["XXQ_KV_MODE"] = env.get("XXQ_KV_MODE", "auto")
+    env["XXQ_VISION_MAX_PIXELS"] = str(vision_max_pixels)
     cmd = [py, "-m", "serve.server", "--engine", "xxq", "--config", str(cfg_path), "--port", str(a.port)]
     sys.stderr.write(f"xxq {VERSION}: serving {model_dir.name} on http://{a.host}:{a.port}/v1"
                      f" (context {a.max_context}, MTP {'on' if a.mtp else 'off'})\n")

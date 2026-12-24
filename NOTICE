@@ -13,3 +13,7 @@ template, under the same MIT license.
 
 The model weights are not included. Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB is distributed under
 Apache-2.0 by its publisher; Qwen4 is by the Qwen team.
+
+src/vision/stb_image.h is stb_image by Sean Barrett (public domain / MIT).
+Image preprocessing and the Qwen4 vision tower implementation are adapted from Basalt
+(Basalt, MIT License, Copyright (c) 2026 Jesús Gulfo).

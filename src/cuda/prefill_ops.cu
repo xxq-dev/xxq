@@ -32,8 +32,10 @@ __device__ __forceinline__ float silu_d(float x) { return x / (1.0f + expf(-x));
 __device__ __forceinline__ float rsqrt_mean(float sum, float dim, float eps) {
     return 1.0f / sqrtf(sum / dim + eps);
 }
-__device__ __forceinline__ float rope_sin_q(int i, const float* inv_freq, int64_t pos) {
-    float x = inv_freq[i] * (float)pos;
+__device__ __forceinline__ float rope_sin_q(int i, const float* inv_freq, int64_t pos,
+                                            const int32_t* mrope = nullptr) {
+    int64_t ep = mrope ? (int64_t)__ldg(mrope + pos * 3 + (i % 3)) : pos;
+    float x = inv_freq[i] * (float)ep;
     float k = rintf(x * 0.15915494309189535f);
     float r = fmaf(-k, 6.28318548202514648f, x);
     r = fmaf(-k, -1.74845553e-7f, r);
@@ -41,8 +43,10 @@ __device__ __forceinline__ float rope_sin_q(int i, const float* inv_freq, int64_
     sincosf(r, &s, &c);
     return s;
 }
-__device__ __forceinline__ float rope_cos_q(int i, const float* inv_freq, int64_t pos) {
-    float x = inv_freq[i] * (float)pos;
+__device__ __forceinline__ float rope_cos_q(int i, const float* inv_freq, int64_t pos,
+                                            const int32_t* mrope = nullptr) {
+    int64_t ep = mrope ? (int64_t)__ldg(mrope + pos * 3 + (i % 3)) : pos;
+    float x = inv_freq[i] * (float)ep;
     float k = rintf(x * 0.15915494309189535f);
     float r = fmaf(-k, 6.28318548202514648f, x);
     r = fmaf(-k, -1.74845553e-7f, r);
@@ -62,7 +66,8 @@ template <bool WBF16>
 __global__ __launch_bounds__(128)
 void qsa_q_prep_batch_kernel(const float* __restrict__ qg_all, float* __restrict__ qrope_all,
                              float* __restrict__ gg_all, const uint16_t* __restrict__ q_norm,
-                             int64_t pos0, float eps, const float* __restrict__ inv_freq) {
+                             int64_t pos0, float eps, const float* __restrict__ inv_freq,
+                             const int32_t* __restrict__ mrope) {
     const int t = (int)blockIdx.x;
     const int h = (int)blockIdx.y;
     const int tid = threadIdx.x;
@@ -100,7 +105,7 @@ void qsa_q_prep_batch_kernel(const float* __restrict__ qg_all, float* __restrict
     const int64_t pos = pos0 + t;
     for (int i = tid; i < half; i += 128) {
         const float v1 = sh[i], v2 = sh[i + half];
-        const float s = rope_sin_q(i, inv_freq, pos), c = rope_cos_q(i, inv_freq, pos);
+        const float s = rope_sin_q(i, inv_freq, pos, mrope), c = rope_cos_q(i, inv_freq, pos, mrope);
         dst[i] = hval(v1 * c - v2 * s);
         dst[i + half] = hval(v2 * c + v1 * s);
     }
@@ -111,7 +116,7 @@ __global__ __launch_bounds__(128)
 void qsa_kv_prep_batch_kernel(const float* __restrict__ kp_all, const float* __restrict__ vp_all,
                               const uint16_t* __restrict__ k_norm, uint16_t* __restrict__ k_dst,
                               uint16_t* __restrict__ v_dst, int64_t pos0, int kv_dim, float eps,
-                              const float* __restrict__ inv_freq) {
+                              const float* __restrict__ inv_freq, const int32_t* __restrict__ mrope) {
     const int t = (int)blockIdx.x;
     const int kvh = (int)blockIdx.y;
     const int tid = threadIdx.x;
@@ -149,12 +154,12 @@ void qsa_kv_prep_batch_kernel(const float* __restrict__ kp_all, const float* __r
         uint16_t outb;
         if (d < half) {
             const float v1 = sh[d], v2 = sh[d + half];
-            const float s = rope_sin_q(d, inv_freq, pos), c = rope_cos_q(d, inv_freq, pos);
+            const float s = rope_sin_q(d, inv_freq, pos, mrope), c = rope_cos_q(d, inv_freq, pos, mrope);
             outb = f16b(hval(v1 * c - v2 * s));
         } else if (d < 64) {
             const int i = d - half;
             const float v1 = sh[i], v2 = sh[i + half];
-            const float s = rope_sin_q(i, inv_freq, pos), c = rope_cos_q(i, inv_freq, pos);
+            const float s = rope_sin_q(i, inv_freq, pos, mrope), c = rope_cos_q(i, inv_freq, pos, mrope);
             outb = f16b(hval(v2 * c + v1 * s));
         } else {
             outb = f16b(sh[d]);
@@ -169,7 +174,8 @@ void qsa_pool_batch_kernel(const float* __restrict__ qk_all, const uint16_t* __r
                            const uint16_t* __restrict__ k_layernorm,
                            uint16_t* __restrict__ pooled, int64_t pos0, int64_t bi_first,
                            int qk_stride, int ih, float eps,
-                           const float* __restrict__ inv_freq) {
+                           const float* __restrict__ inv_freq,
+                           const int32_t* __restrict__ mrope) {
     constexpr int ID = 128;
     constexpr int CR = 4;
     const int tid = threadIdx.x;
@@ -211,12 +217,12 @@ void qsa_pool_batch_kernel(const float* __restrict__ qk_all, const uint16_t* __r
     uint16_t outb;
     if (dm < half) {
         const float v1 = sh_p[dm], v2 = sh_p[dm + half];
-        const float s = rope_sin_q(dm, inv_freq, p0), c = rope_cos_q(dm, inv_freq, p0);
+        const float s = rope_sin_q(dm, inv_freq, p0, mrope), c = rope_cos_q(dm, inv_freq, p0, mrope);
         outb = f16b(hval(v1 * c - v2 * s));
     } else if (dm < 64) {
         const int i = dm - half;
         const float v1 = sh_p[i], v2 = sh_p[i + half];
-        const float s = rope_sin_q(i, inv_freq, p0), c = rope_cos_q(i, inv_freq, p0);
+        const float s = rope_sin_q(i, inv_freq, p0, mrope), c = rope_cos_q(i, inv_freq, p0, mrope);
         outb = f16b(hval(v2 * c + v1 * s));
     } else {
         outb = f16b(sh_p[dm]);
@@ -241,7 +247,8 @@ __global__ __launch_bounds__(128)
 void qsa_index_q_prep_kernel(const float* __restrict__ qk_all,
                              const uint16_t* __restrict__ q_layernorm,
                              float* __restrict__ qidx_base, int64_t pos0, int t0, int qk_stride,
-                             int ih, int id, float eps, const float* __restrict__ inv_freq) {
+                             int ih, int id, float eps, const float* __restrict__ inv_freq,
+                             const int32_t* __restrict__ mrope) {
     const int row = (int)blockIdx.x;
     const int h = (int)blockIdx.y;
     const int t = t0 + row;
@@ -271,12 +278,12 @@ void qsa_index_q_prep_kernel(const float* __restrict__ qk_all,
     const int d = tid;
     if (d < half) {
         const float v1 = sh[d], v2 = sh[d + half];
-        const float s = rope_sin_q(d, inv_freq, pos), c = rope_cos_q(d, inv_freq, pos);
+        const float s = rope_sin_q(d, inv_freq, pos, mrope), c = rope_cos_q(d, inv_freq, pos, mrope);
         dst[d] = hval(v1 * c - v2 * s);
     } else if (d < 64) {
         const int i = d - half;
         const float v1 = sh[i], v2 = sh[i + half];
-        const float s = rope_sin_q(i, inv_freq, pos), c = rope_cos_q(i, inv_freq, pos);
+        const float s = rope_sin_q(i, inv_freq, pos, mrope), c = rope_cos_q(i, inv_freq, pos, mrope);
         dst[d] = hval(v2 * c + v1 * s);
     } else {
         dst[d] = sh[d];
@@ -1848,7 +1855,7 @@ void matvec_raw_rows(const uint16_t* w, bool bf16, const float* x, int m, int n_
 void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, float* y, int n_out,
               cudaStream_t s) {
     if (m <= 0 || n_out <= 0) return;
-    if (n_in % 32 != 0) throw std::runtime_error("raw_gemm: n_in must be multiple of 32");
+    if (n_in % 8 != 0) throw std::runtime_error("raw_gemm: n_in must be multiple of 8");
     if (n_out == 4) {
         if (bf16) raw_gemm_out4_kernel<true><<<m, 128, 0, s>>>(w, x, y, m, n_in);
         else raw_gemm_out4_kernel<false><<<m, 128, 0, s>>>(w, x, y, m, n_in);
@@ -2387,48 +2394,50 @@ void mtp_add_broadcast(const float* h, const float* emb, float* out, int rows, i
 
 void qsa_q_prep_batch(const float* qg_all, float* qrope_all, float* gg_all,
                       const void* q_norm, bool norm_bf16, int64_t pos0, int m, int qh,
-                      float eps, const float* inv_freq, cudaStream_t s) {
+                      float eps, const float* inv_freq, const int32_t* mrope, cudaStream_t s) {
     if (m <= 0) return;
     dim3 grid((unsigned)m, (unsigned)qh, 1);
     if (norm_bf16)
         qsa_q_prep_batch_kernel<true><<<grid, 128, 0, s>>>(qg_all, qrope_all, gg_all,
-            reinterpret_cast<const uint16_t*>(q_norm), pos0, eps, inv_freq);
+            reinterpret_cast<const uint16_t*>(q_norm), pos0, eps, inv_freq, mrope);
     else
         qsa_q_prep_batch_kernel<false><<<grid, 128, 0, s>>>(qg_all, qrope_all, gg_all,
-            reinterpret_cast<const uint16_t*>(q_norm), pos0, eps, inv_freq);
+            reinterpret_cast<const uint16_t*>(q_norm), pos0, eps, inv_freq, mrope);
     ck(cudaGetLastError(), "qsa_q_prep_batch");
 }
 
 void qsa_kv_prep_batch(const float* kp_all, const float* vp_all, const void* k_norm,
                        bool norm_bf16, void* k_dst, void* v_dst, int64_t pos0, int m, int kvh,
-                       int kv_dim, float eps, const float* inv_freq, cudaStream_t s) {
+                       int kv_dim, float eps, const float* inv_freq, const int32_t* mrope,
+                       cudaStream_t s) {
     if (m <= 0) return;
     dim3 grid((unsigned)m, (unsigned)kvh, 1);
     if (norm_bf16)
         qsa_kv_prep_batch_kernel<true><<<grid, 128, 0, s>>>(kp_all, vp_all,
             reinterpret_cast<const uint16_t*>(k_norm), reinterpret_cast<uint16_t*>(k_dst),
-            reinterpret_cast<uint16_t*>(v_dst), pos0, kv_dim, eps, inv_freq);
+            reinterpret_cast<uint16_t*>(v_dst), pos0, kv_dim, eps, inv_freq, mrope);
     else
         qsa_kv_prep_batch_kernel<false><<<grid, 128, 0, s>>>(kp_all, vp_all,
             reinterpret_cast<const uint16_t*>(k_norm), reinterpret_cast<uint16_t*>(k_dst),
-            reinterpret_cast<uint16_t*>(v_dst), pos0, kv_dim, eps, inv_freq);
+            reinterpret_cast<uint16_t*>(v_dst), pos0, kv_dim, eps, inv_freq, mrope);
     ck(cudaGetLastError(), "qsa_kv_prep_batch");
 }
 
 void qsa_pool_batch(const float* qk_all, const void* raw_old, const void* k_layernorm,
                     bool norm_bf16, void* pooled, int64_t pos0, int64_t bi_first, int64_t nb_done,
-                    int qk_stride, int ih, float eps, const float* inv_freq, cudaStream_t s) {
+                    int qk_stride, int ih, float eps, const float* inv_freq,
+                    const int32_t* mrope, cudaStream_t s) {
     if (nb_done <= 0) return;
     if (norm_bf16)
         qsa_pool_batch_kernel<true><<<(unsigned)nb_done, 128, 0, s>>>(qk_all,
             reinterpret_cast<const uint16_t*>(raw_old),
             reinterpret_cast<const uint16_t*>(k_layernorm), reinterpret_cast<uint16_t*>(pooled),
-            pos0, bi_first, qk_stride, ih, eps, inv_freq);
+            pos0, bi_first, qk_stride, ih, eps, inv_freq, mrope);
     else
         qsa_pool_batch_kernel<false><<<(unsigned)nb_done, 128, 0, s>>>(qk_all,
             reinterpret_cast<const uint16_t*>(raw_old),
             reinterpret_cast<const uint16_t*>(k_layernorm), reinterpret_cast<uint16_t*>(pooled),
-            pos0, bi_first, qk_stride, ih, eps, inv_freq);
+            pos0, bi_first, qk_stride, ih, eps, inv_freq, mrope);
     ck(cudaGetLastError(), "qsa_pool_batch");
 }
 
@@ -2443,17 +2452,18 @@ void qsa_raw_tail(const float* qk_all, void* raw_block, int64_t pos0, int m, int
 
 void qsa_index_q_prep(const float* qk_all, const void* q_layernorm, bool norm_bf16,
                       float* qidx_base, int64_t pos0, int t0, int rows, int qk_stride, int ih,
-                      int id, float eps, const float* inv_freq, cudaStream_t s) {
+                      int id, float eps, const float* inv_freq, const int32_t* mrope,
+                      cudaStream_t s) {
     if (rows <= 0) return;
     dim3 grid((unsigned)rows, (unsigned)ih, 1);
     if (norm_bf16)
         qsa_index_q_prep_kernel<true><<<grid, 128, 0, s>>>(qk_all,
             reinterpret_cast<const uint16_t*>(q_layernorm), qidx_base, pos0, t0, qk_stride, ih,
-            id, eps, inv_freq);
+            id, eps, inv_freq, mrope);
     else
         qsa_index_q_prep_kernel<false><<<grid, 128, 0, s>>>(qk_all,
             reinterpret_cast<const uint16_t*>(q_layernorm), qidx_base, pos0, t0, qk_stride, ih,
-            id, eps, inv_freq);
+            id, eps, inv_freq, mrope);
     ck(cudaGetLastError(), "qsa_index_q_prep");
 }
 

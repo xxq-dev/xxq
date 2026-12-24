@@ -244,10 +244,12 @@ public:
         auto is_embed = [](const std::string& n) { return n == "model.language_model.embed_tokens.weight"; };
         auto is_lm_head = [](const std::string& n) { return n.rfind("lm_head.", 0) == 0; };
         auto is_mtp = [](const std::string& n) { return n.rfind("mtp.", 0) == 0; };
+        auto is_vision = [](const std::string& n) { return n.rfind("model.visual.", 0) == 0; };
         build_section("dense", model_tensors, is_dense);
         build_section("embed", model_tensors, is_embed);
         build_section("lm_head", model_tensors, is_lm_head);
         build_section("mtp", model_tensors, is_mtp);
+        build_section("vision", model_tensors, is_vision);
 
         // PLE aux tensors (small JSON-indexed tensors in ngram_embedding.safetensors)
         if (!ngram_tensors.empty()) {

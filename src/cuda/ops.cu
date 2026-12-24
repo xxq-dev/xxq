@@ -36,8 +36,12 @@ __device__ __forceinline__ float rsqrt_mean(float sum, float dim, float eps) {
     return 1.0f / sqrtf(sum / dim + eps);
 }
 
-__device__ __forceinline__ float rope_sin(int i, const float* inv_freq, int64_t pos) {
-    float x = inv_freq[i] * (float)pos;
+__device__ __forceinline__ int64_t mrope_pos_dev(const int32_t* tab, int64_t pos, int pair) {
+    return tab ? (int64_t)__ldg(tab + pos * 3 + (pair % 3)) : pos;
+}
+__device__ __forceinline__ float rope_sin(int i, const float* inv_freq, int64_t pos,
+                                          const int32_t* mrope = nullptr) {
+    float x = inv_freq[i] * (float)mrope_pos_dev(mrope, pos, i);
     float k = rintf(x * 0.15915494309189535f);
     float r = fmaf(-k, 6.28318548202514648f, x);
     r = fmaf(-k, -1.74845553e-7f, r);
@@ -45,8 +49,9 @@ __device__ __forceinline__ float rope_sin(int i, const float* inv_freq, int64_t 
     sincosf(r, &s, &c);
     return s;
 }
-__device__ __forceinline__ float rope_cos(int i, const float* inv_freq, int64_t pos) {
-    float x = inv_freq[i] * (float)pos;
+__device__ __forceinline__ float rope_cos(int i, const float* inv_freq, int64_t pos,
+                                          const int32_t* mrope = nullptr) {
+    float x = inv_freq[i] * (float)mrope_pos_dev(mrope, pos, i);
     float k = rintf(x * 0.15915494309189535f);
     float r = fmaf(-k, 6.28318548202514648f, x);
     r = fmaf(-k, -1.74845553e-7f, r);
@@ -150,7 +155,8 @@ __global__ void gated_rms_norm_kernel(const float* __restrict__ x, const uint16_
 }
 
 __global__ void rope_apply_kernel(const float* __restrict__ in, float* __restrict__ out, int head_dim,
-                                  int rotary_dim, int64_t pos, const float* __restrict__ inv_freq) {
+                                  int rotary_dim, int64_t pos, const float* __restrict__ inv_freq,
+                                  const int32_t* __restrict__ mrope) {
     int head = blockIdx.x;
     const float* src = in + (size_t)head * head_dim;
     float* dst = out + (size_t)head * head_dim;
@@ -159,7 +165,7 @@ __global__ void rope_apply_kernel(const float* __restrict__ in, float* __restric
     int half = rotary_dim / 2;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float v1 = src[i], v2 = src[i + half];
-        float s = rope_sin(i, inv_freq, pos), c = rope_cos(i, inv_freq, pos);
+        float s = rope_sin(i, inv_freq, pos, mrope), c = rope_cos(i, inv_freq, pos, mrope);
         dst[i] = hval(v1 * c - v2 * s);
         dst[i + half] = hval(v2 * c + v1 * s);
     }
@@ -168,7 +174,8 @@ __global__ void rope_apply_kernel(const float* __restrict__ in, float* __restric
 __global__ void norm_rope_fused_kernel(const float* __restrict__ raw, float* __restrict__ out,
                                        int head_dim, int rotary_dim,
                                        const uint16_t* __restrict__ w_bf16, float bias, float eps,
-                                       int64_t pos, const float* __restrict__ inv_freq) {
+                                       int64_t pos, const float* __restrict__ inv_freq,
+                                       const int32_t* __restrict__ mrope) {
     int head = blockIdx.x;
     const float* src = raw + (size_t)head * head_dim;
     float* dst = out + (size_t)head * head_dim;
@@ -199,7 +206,7 @@ __global__ void norm_rope_fused_kernel(const float* __restrict__ raw, float* __r
     int half = rotary_dim / 2;
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
         float v1 = sh[i], v2 = sh[i + half];
-        float s = rope_sin(i, inv_freq, pos), c = rope_cos(i, inv_freq, pos);
+        float s = rope_sin(i, inv_freq, pos, mrope), c = rope_cos(i, inv_freq, pos, mrope);
         dst[i] = hval(v1 * c - v2 * s);
         dst[i + half] = hval(v2 * c + v1 * s);
     }
@@ -1526,16 +1533,16 @@ void gated_rms_norm_sigmoid(const float* x, const uint16_t* w_bf16, const float*
     check_cuda(cudaGetLastError(), "gated_rms_norm_sigmoid");
 }
 void rope_apply(const float* in, float* out, int n_heads, int head_dim, int rotary_dim, int64_t pos,
-                const float* inv_freq, cudaStream_t s) {
-    rope_apply_kernel<<<n_heads, 128, 0, s>>>(in, out, head_dim, rotary_dim, pos, inv_freq);
+                const float* inv_freq, const int32_t* mrope, cudaStream_t s) {
+    rope_apply_kernel<<<n_heads, 128, 0, s>>>(in, out, head_dim, rotary_dim, pos, inv_freq, mrope);
     check_cuda(cudaGetLastError(), "rope_apply");
 }
 void norm_rope_fused(const float* raw, float* out, int n_heads, int head_dim, int rotary_dim,
                      const uint16_t* norm_w_bf16, float bias, float eps, int64_t pos,
-                     const float* inv_freq, cudaStream_t s) {
+                     const float* inv_freq, const int32_t* mrope, cudaStream_t s) {
     size_t smem = (size_t)head_dim * sizeof(float);
     norm_rope_fused_kernel<<<n_heads, 128, smem, s>>>(raw, out, head_dim, rotary_dim, norm_w_bf16, bias,
-                                                      eps, pos, inv_freq);
+                                                      eps, pos, inv_freq, mrope);
     check_cuda(cudaGetLastError(), "norm_rope_fused");
 }
 void deinterleave_qg(const float* qg, float* q, float* g, int heads, int head_dim, cudaStream_t s) {

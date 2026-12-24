@@ -27,12 +27,12 @@ void gated_rms_norm_sigmoid(const float* x, const uint16_t* w_bf16, const float*
 
 // Partial NEOX rope on half-rounded fp32 values (rounds outputs to half values).
 void rope_apply(const float* in, float* out, int n_heads, int head_dim, int rotary_dim, int64_t pos,
-                const float* inv_freq, cudaStream_t s = 0);
+                const float* inv_freq, const int32_t* mrope = nullptr, cudaStream_t s = 0);
 
 // Fused RMSNorm(+bias) + partial NEOX rope (rope.cu ordering x*rmf*(w+bias)).
 void norm_rope_fused(const float* raw, float* out, int n_heads, int head_dim, int rotary_dim,
                      const uint16_t* norm_w_bf16, float bias, float eps, int64_t pos,
-                     const float* inv_freq, cudaStream_t s = 0);
+                     const float* inv_freq, const int32_t* mrope = nullptr, cudaStream_t s = 0);
 
 void deinterleave_qg(const float* qg, float* q, float* g, int heads, int head_dim, cudaStream_t s = 0);
 

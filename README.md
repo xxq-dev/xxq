@@ -9,7 +9,8 @@ A native C++/CUDA inference engine for **Qwen4-35B-A3B-EXL3** (Mia-AiLab `Qwen4-
 - **Low-VRAM operation**: experts are tiered across VRAM, pinned host RAM and the checkpoint files, so a ~29 GiB model runs on a 6 GiB GPU (tested on RTX 4050 Laptop 6 GB).
 - **Long context**: QSA sparse attention with RAM or disk KV, up to 1M context capacity (200K is the practical default); default Q8 KV needs ~2.0 GiB at 200K.
 - **Exact greedy MTP speculative decoding**: opt-in with `--mtp 1`; byte-identical output to normal greedy decoding, with adaptive pause when acceptance is low.
-- **OpenAI / Anthropic compatible HTTP server**: `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, streaming, tools, prefix reuse, and a small built-in chat page at `/`. Text only; the vision tower in the checkpoint is not used.
+- **Built-in Qwen4 vision**: reads images directly into the original BF16 vision tower from the checkpoint (no mmproj or external encoder), with image/dimension caching and cached prompt reuse. Enable/disable with `--vision` / `--no-vision`; `--vision-max-pixels` caps input size.
+- **OpenAI / Anthropic compatible HTTP server**: `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, streaming, tools, prefix reuse, and a small built-in chat page at `/`.
 
 ## Requirements
 
@@ -60,7 +61,7 @@ curl -s http://127.0.0.1:8097/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b-xxq","messages":[{"role":"user","content":"Say hello."}],"max_tokens":64,"temperature":0}'
 ```
 
-See [USAGE.md](USAGE.md) for options, context and memory sizing, MTP, direct engine mode and API details.
+See [USAGE.md](USAGE.md) for options, context and memory sizing, vision, MTP, direct engine mode and API details.
 
 ## Acknowledgements
 
@@ -70,7 +71,8 @@ xxq builds on the work of these projects; they are not affiliated with xxq.
 - **Mia-AiLab** — EXL3 v3 quantization (`Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB`).
 - **ExLlamaV3** by turboderp and contributors (MIT) — EXL3 format and math reference.
 - **llama.cpp** (MIT) — QSA sparse KV semantics and tokenizer pre-tokenizer rules reference.
-- **basalt** (MIT) — disk KV and ring/doorbell design ideas.
+- **basalt** (MIT) — disk KV and ring/doorbell design ideas; Qwen4 vision preprocessing and tower layout reference.
+- **stb_image** (public domain) — image decoding in `src/vision/stb_image.h`.
 - **Strata** by Niko1221 and contributors (MIT) — the Python HTTP/API server layer, tokenizer helper and chat template, adapted and vendored under `server/` (`server/LICENSE.strata` and `server/NOTICE`).
 - **Jinja2** and **MarkupSafe** (BSD-3-Clause) — vendored under `server/vendor/` (`server/vendor/LICENSES/`).
 - **NVIDIA CUDA Toolkit** and **liburing**.
