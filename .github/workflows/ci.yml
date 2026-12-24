@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     container:
       image: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
@@ -17,7 +17,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates git make g++ liburing-dev python3
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Build engine and tests
         run: |
           export CUDA_HOME=/usr/local/cuda
