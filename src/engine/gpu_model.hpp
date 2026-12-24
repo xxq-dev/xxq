@@ -100,7 +100,8 @@ public:
     void ensure_gpu_kv_mirror();
     void ram_release_after_copy(int rslot, int key);
     int lfu_evict_slot(std::vector<int>& prev, std::vector<int>& next, int& head, int& tail,
-                       const std::vector<int>& slot_key, const std::vector<uint32_t>& freq);
+                       const std::vector<int>& slot_key, const std::vector<uint32_t>& freq,
+                       int protect_layer, int num_experts);
     int gpu_kv_cache_tokens() const { return gpu_kv_cap_; }
     // Long-context checkpoint: saves/restores recurrent states + GPU pooled/raw QSA sidecars to a
     // host file; the KV/pooled disk files stay authoritative and must be preserved across processes
@@ -361,7 +362,7 @@ private:
     void init_expert_cache_meta();
     void init_ram_cache_meta();
     void select_prefill_admit(int layer);
-    void fill_hot_ram_from_vram(int layer);
+    void fill_hot_ram_from_prefetch(int layer, bool do_select);
     void gemv_exl3_ptrs(const uint16_t* tr, const uint16_t* suh, const uint16_t* svh, int kt, int nt,
                         int words16, const float* x, float* y, int round_half_out);
     void gemv_exl3_dense(const Exl3Ref& r, const std::string& section, const float* x, float* y,

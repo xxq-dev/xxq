@@ -59,7 +59,18 @@ The checkpoint is about 29 GiB, so experts are cached/streamed across VRAM, pinn
 
 KV is INT8 (symmetric per-token, per-KV-head, per-32-dim block with FP16 scales) by default: it halves KV memory/bandwidth and is statistically near-lossless, but it is not bit-exact. `XXQ_KV_Q8=0` or `XXQ_KV_FP16=1` restores the original FP16 KV path with exact greedy parity. Decode uses a two-tier expert cache: VRAM slots (auto-sized from free VRAM) plus an auto-sized pinned host RAM cache (default when `--ram-experts 0`, sized from available RAM after reserving the RAM KV store and ~2.5 GiB headroom; explicit positive `--ram-experts N` sets the slot count, and `XXQ_RAM_EXPERTS=0` or `XXQ_RAM_CACHE_DISABLE=1` disables it). Decode missing experts are prefetched concurrently with io_uring and copied H2D asynchronously.
 
-Other useful environment overrides: `XXQ_KV_MODE=ram|disk|mmap|auto`, `XXQ_KV_FILE=/path/kv.bin`, `XXQ_RAM_RESERVE_MB=N`, `XXQ_EXPERT_NO_ODIRECT=1` (buffered reads everywhere), `XXQ_EXPERT_ODIRECT_ALWAYS=1` (O_DIRECT also for short prefills), `XXQ_HC_TC=0` (disable tensor-core HC fast path in INT8 KV mode), `XXQ_HC_FP16_ACC=1` (K-blocked FP16 accumulation in HC), and `XXQ_QSA_ATTN_PROFILE=1` (attention kernel timing). The launcher also preserves other `XXQ_*` engine/server settings.
+Other useful environment overrides:
+- `XXQ_KV_MODE=ram|disk|mmap|auto`, `XXQ_KV_FILE=/path/kv.bin`, `XXQ_RAM_RESERVE_MB=N`
+- `XXQ_PREFILL_BATCH=4096|8192|12288` — prefill MoE/attention batch size override (default auto: 8192, or 12288 when the temporary VRAM arena fits; larger batches are faster and bit-exact)
+- `XXQ_EXPERT_NO_ODIRECT=1` (buffered reads everywhere), `XXQ_EXPERT_ODIRECT_ALWAYS=1` (O_DIRECT also for short prefills)
+- `XXQ_RAM_EXCLUSIVE=0` — keep the pinned RAM copy of an expert after promoting it to VRAM (default releases it to make room)
+- `XXQ_PLE_RAW_PREFETCH=0` — disable asynchronous prefetch of PLE embedding rows
+- `XXQ_QSA_INDEXER_OLD=1` — fall back to the scalar QSA block indexer instead of the tensor-core indexer (bit-identical selection, slower)
+- `XXQ_HC_TC=0` (disable tensor-core HC fast path in INT8 KV mode), `XXQ_HC_FP16_ACC=1` (K-blocked FP16 accumulation in HC)
+- `XXQ_EXL3_FP16_ACC=1` — optional FP16 accumulation inside dense/MoE EXL3 GEMMs (faster, but lossy: it can change greedy tokens; not enabled by default)
+- Profiling: `XXQ_PREFILL_PROFILE=1`, `XXQ_PREFILL_PROFILE_DETAIL=1`, `XXQ_QSA_ATTN_PROFILE=1`
+
+The launcher also preserves other `XXQ_*` engine/server settings.
 
 ## 4. MTP speculative decoding
 

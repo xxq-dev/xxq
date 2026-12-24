@@ -90,21 +90,29 @@ void GpuModel::tick_freq() {
 }
 
 int GpuModel::lfu_evict_slot(std::vector<int>& prev, std::vector<int>& next, int& head, int& tail,
-                             const std::vector<int>& slot_key, const std::vector<uint32_t>& freq) {
+                             const std::vector<int>& slot_key, const std::vector<uint32_t>& freq,
+                             int protect_layer, int num_experts) {
+    // Never evict a slot belonging to the layer currently being computed: all experts used by the
+    // active MoE call must stay resident until the call finishes (and a layer has at most
+    // num_experts keys, which always fit in the expert cache). Prefer LFU among other layers.
     static const bool evict_lru = std::getenv("XXQ_EVICT_LRU") != nullptr;
-    const int kSample = evict_lru ? 0 : 32;
-    int best = tail;
-    int key = slot_key[(size_t)best];
-    uint32_t bestf = (key >= 0) ? freq[(size_t)key] : UINT32_MAX;
+    const int kSample = evict_lru ? 1 : 32;
+    int best = -1;
+    uint32_t bestf = UINT32_MAX;
     int cur = tail;
-    for (int n = 1; n < kSample && cur >= 0; ++n) {
-        cur = prev[(size_t)cur];
-        if (cur < 0) break;
+    int seen = 0;
+    while (cur >= 0 && seen < kSample) {
         const int k = slot_key[(size_t)cur];
-        if (k < 0) continue;
-        const uint32_t f = freq[(size_t)k];
-        if (f < bestf) { bestf = f; best = cur; }
+        const bool eligible =
+            !(k >= 0 && num_experts > 0 && protect_layer >= 0 && k / num_experts == protect_layer);
+        if (eligible) {
+            const uint32_t f = (k >= 0) ? freq[(size_t)k] : UINT32_MAX;
+            if (best < 0 || f < bestf) { bestf = f; best = cur; }
+            ++seen;
+        }
+        cur = prev[(size_t)cur];
     }
+    if (best < 0) best = tail;
     const int p = prev[(size_t)best], nx = next[(size_t)best];
     if (p >= 0) next[(size_t)p] = nx; else head = nx;
     if (nx >= 0) prev[(size_t)nx] = p; else tail = p;
@@ -1464,6 +1472,9 @@ void GpuModel::select_prefill_admit(int layer) {
     const int L = W_.cfg.num_hidden_layers;
     const int E = W_.cfg.num_experts;
     if (layer < 0 || layer >= L) return;
+    if (ram_slots_ <= 0 || prefill_admit_done_.size() < (size_t)L ||
+        prefill_counts_.size() < (size_t)L * (size_t)E)
+        return;
     if (prefill_admit_done_[(size_t)layer]) return;
     std::vector<std::pair<uint32_t, int>> cand;
     cand.reserve((size_t)E);
@@ -1492,29 +1503,28 @@ void GpuModel::select_prefill_admit(int layer) {
     prefill_admit_done_[(size_t)layer] = 1;
 }
 
-void GpuModel::fill_hot_ram_from_vram(int layer) {
+void GpuModel::fill_hot_ram_from_prefetch(int layer, bool do_select) {
     if (!prefill_ram_fill_ || layer < 0 || layer >= W_.cfg.num_hidden_layers) return;
-    if (!ram_pinned_ || ram_slots_ <= 0 || prefill_admit_done_[(size_t)layer]) return;
-    select_prefill_admit(layer);
+    if (!ram_pinned_ || ram_slots_ <= 0 || prefill_admit_done_.size() <= (size_t)layer)
+        return;
+    if (do_select) select_prefill_admit(layer);
+    if (!exp_prefetch_buf_ || exp_prefetch_ready_layer_ != layer) return;
     const int E = W_.cfg.num_experts;
     const size_t rec = (size_t)exp_record_size_;
     const size_t base_key = (size_t)layer * (size_t)E;
+    const uint8_t* base_buf = reinterpret_cast<const uint8_t*>(exp_prefetch_buf_);
     for (int e = 0; e < E; ++e) {
         const size_t key = base_key + (size_t)e;
         if (key >= prefill_admit_.size() || !prefill_admit_[key]) continue;
         if (ram_map_[key] >= 0) continue;
-        const int slot = exp_map_[key];
-        if (slot < 0 || ram_free_.empty()) continue;
+        if (ram_free_.empty()) continue;
         const int rslot = ram_free_.back();
         ram_free_.pop_back();
         ram_slot_mapidx_[(size_t)rslot] = (int)key;
         ram_map_[key] = rslot;
         ram_protected_[(size_t)rslot] = 0;
         lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-        const uint8_t* src = exp_cache_dev_ + (size_t)slot * rec;
-        uint8_t* dst = ram_cache_ + (size_t)rslot * rec;
-        cuda_ok(cudaMemcpyAsync(dst, src, rec, cudaMemcpyDeviceToHost, aux_stream_),
-                "prefill hot expert D2H");
+        std::memcpy(ram_cache_ + (size_t)rslot * rec, base_buf + (size_t)e * rec, rec);
     }
 }
 
@@ -1558,7 +1568,8 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
         exp_free_.pop_back();
         exp_loaded_++;
     } else {
-        slot = lfu_evict_slot(exp_prev_, exp_next_, exp_head_, exp_tail_, exp_slot_mapidx_, exp_freq_);
+        slot = lfu_evict_slot(exp_prev_, exp_next_, exp_head_, exp_tail_, exp_slot_mapidx_,
+                              exp_freq_, layer, E);
         const int old = exp_slot_mapidx_[(size_t)slot];
         if (old >= 0) exp_map_[(size_t)old] = -1;
     }
@@ -2263,47 +2274,83 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
     const ExpertLayout& L = W_.source.layout;
     const int kt_gu = H / 16, nt_gu = I / 16;
     const int kt_d = I / 16, nt_d = H / 16;
-    if (!in_prefill_) prefetch_experts_host_decode(layer_idx, sel, K);
-    uint8_t* bases[64];
-    for (int k = 0; k < K; ++k) bases[k] = expert_slot_base(layer_idx, sel[k]);
-    finish_expert_copies(layer_idx);
-    double t3 = pnow(); mt_load += t3 - t2;
-
     const bool grouped = (K <= 16 && kt_gu == 128 && nt_gu == 32 && kt_d == 32 && nt_d == 128);
+    uint8_t* bases[64];
     float* dy_all = nullptr;
     float* routed = nullptr;
+    double t3 = t2;
     if (grouped) {
-        cuda::MoeGateUpExpert gu[16];
+        for (int k = 0; k < K; ++k) bases[k] = nullptr;
+        std::vector<int> hit_k, miss_k;
+        hit_k.reserve((size_t)K);
+        miss_k.reserve((size_t)K);
         for (int k = 0; k < K; ++k) {
-            uint8_t* base = bases[k];
-            auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
-            gu[k].gate_trellis = u16(L.gate_trellis);
-            gu[k].gate_suh = u16(L.gate_suh);
-            gu[k].gate_svh = u16(L.gate_svh);
-            gu[k].up_trellis = u16(L.up_trellis);
-            gu[k].up_suh = u16(L.up_suh);
-            gu[k].up_svh = u16(L.up_svh);
+            const int midx = layer_idx * E + sel[k];
+            const bool in_vram = (midx >= 0 && midx < (int)exp_map_.size() &&
+                                  exp_map_[(size_t)midx] >= 0);
+            if (in_vram) {
+                bases[k] = expert_slot_base(layer_idx, sel[k]);
+                hit_k.push_back(k);
+            } else {
+                miss_k.push_back(k);
+            }
         }
-        float* gu_gate = alloc_f32((size_t)K * I);
-        float* gu_up = alloc_f32((size_t)K * I);
-        const int ks_gu = (K <= 8 && ((kt_gu / 8) % 8) == 0 && (size_t)2 * K * 8 * (nt_gu * 16) <= 65536) ? 8 : 4;
-        cuda::moe_gate_up_grouped(gu, K, kt_gu, nt_gu, ks_gu, x_half, gu_gate, gu_up, I, exl3_ws_, 0);
-        cuda::silu_mul_half(gu_gate, gu_up, gu_gate, K * I);
         dy_all = alloc_f32((size_t)K * H);
-        cuda::MoeDownExpert dn[16];
-        for (int k = 0; k < K; ++k) {
-            uint8_t* base = bases[k];
-            auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
-            dn[k].down_trellis = u16(L.down_trellis);
-            dn[k].down_suh = u16(L.down_suh);
-            dn[k].down_svh = u16(L.down_svh);
-            dn[k].x = gu_gate + (size_t)k * I;
-            dn[k].y = dy_all + (size_t)k * H;
-            (void)rw[k];
+        const int ks_gu = (K <= 8 && ((kt_gu / 8) % 8) == 0 &&
+                           (size_t)2 * K * 8 * (nt_gu * 16) <= 65536) ? 8 : 4;
+        const int ks_dn = (K <= 8 && ((kt_d / 8) % 4) == 0 &&
+                           (size_t)K * 4 * (nt_d * 16) <= 65536) ? 4 : 2;
+        auto run_subset = [&](const std::vector<int>& ks) {
+            const int n = (int)ks.size();
+            if (n <= 0) return;
+            cuda::MoeGateUpExpert gu[16];
+            for (int e = 0; e < n; ++e) {
+                uint8_t* base = bases[ks[(size_t)e]];
+                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+                gu[e].gate_trellis = u16(L.gate_trellis);
+                gu[e].gate_suh = u16(L.gate_suh);
+                gu[e].gate_svh = u16(L.gate_svh);
+                gu[e].up_trellis = u16(L.up_trellis);
+                gu[e].up_suh = u16(L.up_suh);
+                gu[e].up_svh = u16(L.up_svh);
+            }
+            float* gu_gate = alloc_f32((size_t)n * I);
+            float* gu_up = alloc_f32((size_t)n * I);
+            cuda::moe_gate_up_grouped(gu, n, kt_gu, nt_gu, ks_gu, x_half, gu_gate, gu_up, I, exl3_ws_,
+                                      0);
+            cuda::silu_mul_half(gu_gate, gu_up, gu_gate, n * I);
+            cuda::MoeDownExpert dn[16];
+            for (int e = 0; e < n; ++e) {
+                const int k = ks[(size_t)e];
+                uint8_t* base = bases[k];
+                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+                dn[e].down_trellis = u16(L.down_trellis);
+                dn[e].down_suh = u16(L.down_suh);
+                dn[e].down_svh = u16(L.down_svh);
+                dn[e].x = gu_gate + (size_t)e * I;
+                dn[e].y = dy_all + (size_t)k * H;
+            }
+            cuda::moe_down_grouped(dn, n, kt_d, nt_d, ks_dn, exl3_ws_, 0);
+        };
+        // Start VRAM-hit experts immediately (overlapped with shared expert on stream0); load
+        // missing experts while hit kernels execute, then append miss kernel work after copies.
+        run_subset(hit_k);
+        if (!miss_k.empty()) {
+            std::vector<int32_t> miss_sel(miss_k.size());
+            for (size_t i = 0; i < miss_k.size(); ++i)
+                miss_sel[i] = sel[miss_k[i]];
+            if (!in_prefill_)
+                prefetch_experts_host_decode(layer_idx, miss_sel.data(), (int)miss_k.size());
+            for (int k : miss_k) bases[k] = expert_slot_base(layer_idx, sel[k]);
+            finish_expert_copies(layer_idx);
+            run_subset(miss_k);
         }
-        const int ks_dn = (K <= 8 && ((kt_d / 8) % 4) == 0 && (size_t)K * 4 * (nt_d * 16) <= 65536) ? 4 : 2;
-        cuda::moe_down_grouped(dn, K, kt_d, nt_d, ks_dn, exl3_ws_, 0);
+        t3 = pnow(); mt_load += t3 - t2;
     } else {
+        if (!in_prefill_) prefetch_experts_host_decode(layer_idx, sel, K);
+        for (int k = 0; k < K; ++k) bases[k] = expert_slot_base(layer_idx, sel[k]);
+        finish_expert_copies(layer_idx);
+        t3 = pnow(); mt_load += t3 - t2;
         routed = alloc_f32(H);
         cuda_ok(cudaMemset(routed, 0, H * sizeof(float)), "memset routed");
         for (int k = 0; k < K; ++k) {
@@ -3586,16 +3633,19 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     std::vector<int> cnt((size_t)E, 0), off((size_t)E + 1, 0), cur((size_t)E, 0);
     for (int i = 0; i < total_assign; ++i) cnt[(size_t)hsel[(size_t)i]]++;
     if (prefill_track_counts_ && layer_idx >= 0 &&
-        layer_idx < W_.cfg.num_hidden_layers) {
+        layer_idx < W_.cfg.num_hidden_layers &&
+        !prefill_admit_done_.empty() &&
+        prefill_admit_done_.size() >= (size_t)W_.cfg.num_hidden_layers &&
+        prefill_counts_.size() >= (size_t)W_.cfg.num_hidden_layers * (size_t)E) {
         const size_t base_key = (size_t)layer_idx * (size_t)E;
         for (int e = 0; e < E; ++e) {
             if (cnt[(size_t)e] == 0) continue;
-            if (base_key + (size_t)e < prefill_counts_.size())
-                prefill_counts_[base_key + (size_t)e] += (uint32_t)cnt[(size_t)e];
+            prefill_counts_[base_key + (size_t)e] += (uint32_t)cnt[(size_t)e];
         }
-        if (prefill_ram_fill_ && !prefill_defer_fill_ &&
-            !prefill_admit_done_[(size_t)layer_idx])
+        if (prefill_ram_fill_ && !prefill_admit_done_[(size_t)layer_idx] &&
+            !(prefill_defer_fill_ && layer_idx > 0)) {
             select_prefill_admit(layer_idx);
+        }
     }
     for (int e = 0; e < E; ++e) off[(size_t)e + 1] = off[(size_t)e] + cnt[(size_t)e];
     std::vector<int32_t> htoken((size_t)total_assign), hassign((size_t)m * K);
@@ -3659,6 +3709,17 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     }
     sync_expert_copies();
     double p_t2 = pnow(); p_load += p_t2 - p_t1;
+    std::thread hot_copy_thread;
+    if (prefill_ram_fill_ && prefill_defer_fill_ && layer_idx > 0 &&
+        !prefill_admit_done_.empty() &&
+        layer_idx < W_.cfg.num_hidden_layers &&
+        !prefill_admit_done_[(size_t)layer_idx]) {
+        select_prefill_admit(layer_idx);
+        if (exp_prefetch_buf_ && exp_prefetch_ready_layer_ == layer_idx && ram_pinned_)
+            hot_copy_thread = std::thread([this, layer_idx]() {
+                fill_hot_ram_from_prefetch(layer_idx, false);
+            });
+    }
 
     std::vector<int16_t> slot_all((size_t)total_assign);
     for (int e = 0; e < E; ++e) {
@@ -3798,9 +3859,12 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         cuda_ok(cudaStreamSynchronize(0), "moepf detail sync2");
         double p_t4 = pnow();
         p_shared = p_t4 - p_t3;
+        if (hot_copy_thread.joinable()) hot_copy_thread.join();
         std::fprintf(stderr, "moepf_det[layer %d m=%d]: route=%.4f load=%.4f gu=%.4f dn+shared=%.4f total=%.4f tasks=%zu\n",
                      layer_idx, m, p_route, p_load, p_tasks, p_shared, p_t4 - p_t0, gu_all.size());
         std::fflush(stderr);
+    } else if (hot_copy_thread.joinable()) {
+        hot_copy_thread.join();
     }
     p_load += exp_load_s_ - load0;
 }
@@ -4152,8 +4216,27 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                     // async H2D overlaps HC/attention compute; stream 0 must be idle before any
                     // previous-layer slots can be overwritten.
                     cuda_ok(cudaStreamSynchronize(0), "layer prefetch preload sync");
-                    for (int e = 0; e < cfg.num_experts; ++e)
-                        (void)expert_slot_base(i, e);
+                    if (prefill_defer_fill_ && exp_slots_ == cfg.num_experts &&
+                        exp_prefetch_pinned_) {
+                        init_expert_cache_meta();
+                        const size_t rec = (size_t)exp_record_size_;
+                        for (int e = 0; e < cfg.num_experts; ++e) {
+                            const int key = i * cfg.num_experts + e;
+                            exp_map_[(size_t)key] = e;
+                            exp_slot_mapidx_[(size_t)e] = key;
+                            lru_push_front(e, exp_prev_, exp_next_, exp_head_, exp_tail_);
+                            exp_loaded_++;
+                        }
+                        exp_free_.clear();
+                        cuda_ok(cudaMemcpyAsync(exp_cache_dev_, exp_prefetch_buf_,
+                                                (size_t)cfg.num_experts * rec,
+                                                cudaMemcpyHostToDevice, aux_stream_),
+                                "bulk expert layer H2D");
+                        expert_copies_pending_ = true;
+                    } else {
+                        for (int e = 0; e < cfg.num_experts; ++e)
+                            (void)expert_slot_base(i, e);
+                    }
                 }
                 tp_preload += pnow() - pw1;
             }
@@ -4173,6 +4256,8 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             int kMoeBatchTokens = 4096;
             if (kBatchOverride == 4096 || kBatchOverride == 8192 || kBatchOverride == 12288) {
                 kMoeBatchTokens = kBatchOverride;
+            } else if (batch_fits(12288)) {
+                kMoeBatchTokens = 12288;
             } else if (batch_fits(8192)) {
                 kMoeBatchTokens = 8192;
             }
@@ -4259,8 +4344,6 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 psync(); tp_apply += pnow() - tap1;
                 arena_used_ = persist_end;
             }
-            if (prefill_ram_fill_ && prefill_defer_fill_)
-                fill_hot_ram_from_vram(i);
             if (i == last_ple_layer && ple_pf_started) {
                 wait_ple_prefetch_chunk();
                 ple_pf_started = false;

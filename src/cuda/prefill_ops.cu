@@ -285,17 +285,16 @@ void qsa_index_q_prep_kernel(const float* __restrict__ qk_all,
 
 
 template <bool BF16>
-__global__ __launch_bounds__(64)
+__global__ __launch_bounds__(128)
 void raw_gemm_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
                      float* __restrict__ y, int m, int n_in, int n_out) {
-    // Bit-exact FP32 micro-kernel: 64x64 output tile, BK=8, 64 threads (8x8 groups).
-    // Each thread owns 8x8 outputs and each output accumulates k=0..n_in-1 in the
-    // same sequential __fmaf_rn order as the original 32x32 kernel.
-    constexpr int BM = 64, BN = 64, BK = 8;
+    // Bit-exact FP32 micro-kernel: 64x128 output tile, BK=8, 128 threads (8x16 groups of 8x8).
+    // Each output accumulates k=0..n_in-1 in the same sequential __fmaf_rn order.
+    constexpr int BM = 64, BN = 128, BK = 8;
     __shared__ float shA[2][BK][BM + 4];
     __shared__ float shB[2][BK][BN + 4];
-    const int tid = threadIdx.x;  // 0..63
-    const int tx = tid & 7, ty = tid >> 3;
+    const int tid = threadIdx.x;  // 0..127
+    const int tx = tid & 15, ty = tid >> 4;
     const int row_base = (int)blockIdx.y * BM;
     const int col_base = (int)blockIdx.x * BN;
     float acc[8][8];
@@ -304,20 +303,19 @@ void raw_gemm_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
     auto load_tile = [&](int buf, int k0) {
-        const int row = row_base + tid;
+        const int row = row_base + (tid >> 1);
+        const int half = tid & 1;
         float v[8];
         if (row < m) {
-            const float* xr = x + (size_t)row * n_in + k0;
+            const float* xr = x + (size_t)row * n_in + k0 + half * 4;
             const float4 a = *reinterpret_cast<const float4*>(xr);
-            const float4 b = *reinterpret_cast<const float4*>(xr + 4);
             v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
-            v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
         } else {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) v[i] = 0.0f;
+            for (int i = 0; i < 4; ++i) v[i] = 0.0f;
         }
 #pragma unroll
-        for (int kk = 0; kk < 8; ++kk) shA[buf][kk][tid] = v[kk];
+        for (int i = 0; i < 4; ++i) shA[buf][half * 4 + i][tid >> 1] = v[i];
         const int col = col_base + tid;
         if (col < n_out) {
             const uint4 q = *reinterpret_cast<const uint4*>(w + (size_t)col * n_in + k0);
@@ -346,7 +344,7 @@ void raw_gemm_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x
             const float4 a0 = *reinterpret_cast<const float4*>(&shA[buf][kk][ty * 4]);
             const float4 a1 = *reinterpret_cast<const float4*>(&shA[buf][kk][ty * 4 + 32]);
             const float4 b0 = *reinterpret_cast<const float4*>(&shB[buf][kk][tx * 4]);
-            const float4 b1 = *reinterpret_cast<const float4*>(&shB[buf][kk][tx * 4 + 32]);
+            const float4 b1 = *reinterpret_cast<const float4*>(&shB[buf][kk][tx * 4 + 64]);
             const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
             const float bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 #pragma unroll
@@ -369,7 +367,7 @@ void raw_gemm_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int col = col_base + tx * 4 + 32 + j;
+                const int col = col_base + tx * 4 + 64 + j;
                 if (col < n_out) y[(size_t)row * n_out + col] = acc[i][j + 4];
             }
         }
@@ -385,7 +383,7 @@ void raw_gemm_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int col = col_base + tx * 4 + 32 + j;
+                const int col = col_base + tx * 4 + 64 + j;
                 if (col < n_out) y[(size_t)row * n_out + col] = acc[i + 4][j + 4];
             }
         }
@@ -1778,7 +1776,7 @@ qsa_batch_scores_q8_tc_kernel(const float* __restrict__ qrope,
 
 __global__ void moe_route_batch_kernel(const float* __restrict__ logits, int m, int E, int K,
                                        int32_t* __restrict__ sel, float* __restrict__ rw) {
-    const int tok = blockIdx.x;
+    const int tok = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     if (tok >= m) return;
     const float* row = logits + (size_t)tok * E;
     unsigned char chosen[256];
@@ -1856,9 +1854,9 @@ void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, flo
         else raw_gemm_out4_kernel<false><<<m, 128, 0, s>>>(w, x, y, m, n_in);
     } else if (m >= 64 && n_out >= 64 && !(m < 512 && n_out <= 512) &&
                ((reinterpret_cast<uintptr_t>(x) & 15u) == 0)) {
-        dim3 grid((n_out + 63) / 64, (m + 63) / 64, 1);
-        if (bf16) raw_gemm_kernel<true><<<grid, 64, 0, s>>>(w, x, y, m, n_in, n_out);
-        else raw_gemm_kernel<false><<<grid, 64, 0, s>>>(w, x, y, m, n_in, n_out);
+        dim3 grid((n_out + 127) / 128, (m + 63) / 64, 1);
+        if (bf16) raw_gemm_kernel<true><<<grid, 128, 0, s>>>(w, x, y, m, n_in, n_out);
+        else raw_gemm_kernel<false><<<grid, 128, 0, s>>>(w, x, y, m, n_in, n_out);
     } else {
         dim3 grid((n_out + 31) / 32, (m + 31) / 32, 1);
         if (bf16) raw_gemm_scalar_kernel<true><<<grid, 128, 0, s>>>(w, x, y, m, n_in, n_out);
@@ -2609,7 +2607,7 @@ void ple_conv_chunk(const uint16_t* conv_w, uint16_t* state, const float* normed
 void moe_route_batch(const float* logits, int m, int E, int K, int32_t* sel, float* rw,
                      cudaStream_t s) {
     if (E > 256 || K > 64) throw std::runtime_error("moe_route_batch: E/K out of range");
-    moe_route_batch_kernel<<<m, 1, 0, s>>>(logits, m, E, K, sel, rw);
+    moe_route_batch_kernel<<<(m + 127) / 128, 128, 0, s>>>(logits, m, E, K, sel, rw);
     ck(cudaGetLastError(), "moe_route_batch");
 }
 
