@@ -205,6 +205,9 @@ public:
         if (fs::exists(ngram_path)) {
             ple_file = add_file(ngram_path);
             parse_safetensors_header(ple_file, ngram_path, &ngram_tensors, nullptr);
+            // PLE rows are random 66-byte gathers; disable readahead so they do not drag
+            // 128 KiB chunks into page cache and evict expert/OS cache.
+            (void)::posix_fadvise(ple_file, 0, 0, POSIX_FADV_RANDOM);
         }
 
         // Build virtual sections. Offsets are 256-byte aligned inside one VRAM buffer per section.

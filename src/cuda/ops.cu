@@ -876,7 +876,7 @@ void qsa_block_scores_batch_tiled_kernel(const float* __restrict__ q_idx_base, i
                                          float* __restrict__ scores, int64_t pos_base,
                                          int score_stride, int rows, int ih, int id, int cr,
                                          float scale) {
-    constexpr int KPB = 32;
+    constexpr int KPB = 128;
     const int row0 = (int)blockIdx.y * QT;
     const int nr = (rows - row0 < QT) ? (rows - row0) : QT;
     const int nb_tile = (int)((pos_base + row0 + nr) / cr);
@@ -933,6 +933,102 @@ void qsa_block_scores_batch_tiled_kernel(const float* __restrict__ q_idx_base, i
                 for (int h = 0; h < 4; ++h)
                     if (h < ih) sm += fmaxf(loc[h], 0.0f);
                 score_row[base + k] = sm * scale;
+            }
+        }
+    }
+}
+
+// Fast FP32 outer-product indexer block-score kernel. 8 queries x 64 keys x 128 dims,
+// 128 threads (16 threads/query, 4 keys/thread), double-buffered FP32 key tile in shared.
+// 24 KiB shared -> 4 blocks/SM; bit-identical sequential d=0..127 accumulation to the
+// previous 16-query version (each thread independently accumulates d in order).
+template <int K_ITERS = 8>
+__global__ __launch_bounds__(128)
+void qsa_block_scores_fast_kernel(const float* __restrict__ q_idx, int q_stride,
+                                  const uint16_t* __restrict__ pooled, float* __restrict__ scores,
+                                  int64_t pos_base, int max_nb, int rows, int score_stride,
+                                  float scale) {
+    constexpr int BMQ = 8, BN = 64, BK = 16;
+    __shared__ __align__(16) float sh_q[128][BMQ * 4];
+    __shared__ __align__(16) float sh_p[2][BK][BN];
+    const int tid = threadIdx.x;  // 128
+    const int q_base = (int)blockIdx.y * BMQ;
+    // Load 8 queries x 4 heads x 128 dims into transposed shared [d][q*4+h].
+    for (int f4 = tid; f4 < BMQ * 4 * 32; f4 += 128) {
+        const int rh = f4 >> 5;             // q_local*4 + h
+        const int q_local = rh >> 2;
+        const int h = rh & 3;
+        const int d4 = (f4 & 31) * 4;
+        const int q_glb = q_base + q_local;
+        float4 v = (q_glb < rows)
+            ? *reinterpret_cast<const float4*>(q_idx + (size_t)q_glb * q_stride + (size_t)h * 128 + d4)
+            : make_float4(0.f, 0.f, 0.f, 0.f);
+        const int col = q_local * 4 + h;
+        sh_q[d4 + 0][col] = v.x;
+        sh_q[d4 + 1][col] = v.y;
+        sh_q[d4 + 2][col] = v.z;
+        sh_q[d4 + 3][col] = v.w;
+    }
+    __syncthreads();
+    const int q_local = tid >> 4;           // 0..7
+    const int kg = tid & 15;                // 16 threads/query, 4 keys each
+    const int q_glb = q_base + q_local;
+    const int k_start = (int)blockIdx.x * (BN * K_ITERS);
+    const int k_limit = (max_nb < k_start + BN * K_ITERS) ? max_nb : (k_start + BN * K_ITERS);
+    auto load_p = [&](int buf, int k_base, int dim0) {
+        const int r = tid >> 1;
+        const int ksub = (tid & 1) * 8;
+        const int kg_row = k_base + r;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (kg_row < max_nb) {
+            v = *reinterpret_cast<const uint4*>(pooled + (size_t)kg_row * 128 + dim0 + ksub);
+        }
+        const uint32_t bits[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const __half2 hh = *reinterpret_cast<const __half2*>(&bits[t]);
+            const float2 f = __half22float2(hh);
+            sh_p[buf][ksub + 2 * t][r] = f.x;
+            sh_p[buf][ksub + 2 * t + 1][r] = f.y;
+        }
+    };
+    for (int k_base = k_start; k_base < k_limit; k_base += BN) {
+        float acc[4][4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int h = 0; h < 4; ++h) acc[k][h] = 0.0f;
+        load_p(0, k_base, 0);
+        __syncthreads();
+        int buf = 0;
+        for (int d0 = 0; d0 < 128; d0 += BK) {
+            if (d0 + BK < 128) load_p(buf ^ 1, k_base, d0 + BK);
+#pragma unroll
+            for (int kk = 0; kk < BK; ++kk) {
+                const float4 qv = *reinterpret_cast<const float4*>(&sh_q[d0 + kk][q_local * 4]);
+                const int kcol = kg * 4;
+                const float4 p0 = *reinterpret_cast<const float4*>(&sh_p[buf][kk][kcol]);
+                const float pv[4] = {p0.x, p0.y, p0.z, p0.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    acc[k][0] = __fmaf_rn(qv.x, pv[k], acc[k][0]);
+                    acc[k][1] = __fmaf_rn(qv.y, pv[k], acc[k][1]);
+                    acc[k][2] = __fmaf_rn(qv.z, pv[k], acc[k][2]);
+                    acc[k][3] = __fmaf_rn(qv.w, pv[k], acc[k][3]);
+                }
+            }
+            __syncthreads();
+            buf ^= 1;
+        }
+        if (q_glb < rows) {
+            float* srow = scores + (size_t)q_glb * score_stride + k_base + kg * 4;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (k_base + kg * 4 + k < max_nb) {
+                    float sm = fmaxf(acc[k][0], 0.f) + fmaxf(acc[k][1], 0.f) +
+                               fmaxf(acc[k][2], 0.f) + fmaxf(acc[k][3], 0.f);
+                    srow[k] = sm * scale;
+                }
             }
         }
     }
@@ -1366,10 +1462,18 @@ void qsa_block_scores_batch(const float* q_idx_base, int q_stride, const uint16_
     if (ih != 4 || id != 128) throw std::runtime_error("qsa_block_scores_batch expects ih=4 id=128");
     const int max_nb = (int)((pos_base + rows) / cr);
     if (max_nb <= 0) return;
-    static const bool tiled_off = std::getenv("XXQ_QSA_SCORES_OLD") && std::atoi(std::getenv("XXQ_QSA_SCORES_OLD")) == 1;
-    if (!tiled_off && ih == 4 && id == 128) {
-        constexpr int QT = 8;
-        dim3 grid((max_nb + 31) / 32, (unsigned)((rows + QT - 1) / QT), 1);
+    static const bool old_exact = []() {
+        const char* e = std::getenv("XXQ_QSA_SCORES_OLD");
+        return e && std::atoi(e) == 1;
+    }();
+    if (!old_exact && ih == 4 && id == 128) {
+        constexpr int K_ITERS = 8;
+        dim3 grid((max_nb + 64 * K_ITERS - 1) / (64 * K_ITERS), (unsigned)((rows + 7) / 8), 1);
+        qsa_block_scores_fast_kernel<K_ITERS><<<grid, 128, 0, s>>>(q_idx_base, q_stride, pooled,
+            scores, pos_base, max_nb, rows, score_stride, scale);
+    } else if (ih == 4 && id == 128) {
+        constexpr int QT = 16;
+        dim3 grid((max_nb + 127) / 128, (unsigned)((rows + QT - 1) / QT), 1);
         qsa_block_scores_batch_tiled_kernel<QT><<<grid, 256, 0, s>>>(q_idx_base, q_stride, pooled,
             scores, pos_base, score_stride, rows, ih, id, cr, scale);
     } else {

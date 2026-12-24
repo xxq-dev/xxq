@@ -1,10 +1,12 @@
 // GPU Qwen4 engine: static dense/lm_head weights in VRAM, expert LRU cache in VRAM, host
 // n-gram row fetch/decode, and original CUDA kernels for the decode path.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <functional>
+#include <thread>
 #include <vector>
 #include <cuda_runtime_api.h>
 
@@ -60,6 +62,7 @@ public:
     int64_t cache_len() const { return cache_len_; }
     size_t vram_bytes_used() const { return vram_bytes_; }
     int expert_cache_slots() const { return exp_slots_; }
+    int ram_cache_slots() const { return ram_slots_; }
     bool mtp_probe_enabled() const { return mtp_probe_; }
     bool mtp_spec_enabled() const { return mtp_spec_; }
     int64_t mtp_length() const { return mtp_len_; }
@@ -182,6 +185,8 @@ private:
 
     uint16_t* exl3_ws_ = nullptr;  // 8 * max n_in half workspace
     size_t exl3_ws_bytes_ = 0;
+    uint8_t* exl3_preh_dev_ = nullptr;
+    size_t exl3_preh_bytes_ = 0;
     uint16_t* exl3_multi_ws_ = nullptr;  // fixed 8-row multi-row exact GEMV workspace
     size_t exl3_multi_ws_bytes_ = 0;
     float* argmax_scratch_ = nullptr;    // [max_verify_rows * kArgmaxBlocks * 2] floats/ints
@@ -232,6 +237,19 @@ private:
     std::vector<int> odirect_fds_;
     uint8_t* exp_bounce_ = nullptr;
     size_t exp_bounce_size_ = 0;
+    void* moe_preh_pin_ = nullptr;
+    size_t moe_preh_pin_bytes_ = 0;
+    // Long-prefill background host prefetch: final-layout records for one layer.
+    uint8_t* exp_prefetch_buf_ = nullptr;
+    bool exp_prefetch_pinned_ = false;
+    uint8_t* exp_prefetch_bounce_ = nullptr;
+    int exp_prefetch_ready_layer_ = -1;
+    int exp_prefetch_target_ = -1;
+    std::thread exp_prefetch_thread_;
+    std::string exp_prefetch_error_;
+    std::thread ple_prefetch_thread_;
+    uint16_t* ple_mul1_dev_ = nullptr;
+    uint16_t* ple_head_bias_dev_ = nullptr;
     uint8_t* route_pin_ = nullptr;  // 64 B pinned host buffer for router sel+weights
     void* route_map_host_ = nullptr;   // 256 B mapped pinned router output + completion flag
     uint8_t* route_map_dev_ = nullptr;
@@ -263,6 +281,8 @@ private:
     void open_odirect_fds();
     void close_odirect_fds();
     bool using_odirect() const;
+    void prefetch_expert_layer_host(int layer);
+    void prefetch_ple_pages(const int64_t* toks, int n, int64_t id0, int64_t id1);
     void load_expert_record(uint8_t* dst, int layer, int expert, bool use_direct);
     void alloc_state();
     float* alloc_f32(int n);

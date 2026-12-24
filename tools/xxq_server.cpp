@@ -275,7 +275,7 @@ int main(int argc, char** argv) {
         reader.detach();  // never joinable: unwind on a generation exception must not std::terminate
 
         std::printf("INFO engine=xxq-" XXQ_VERSION_STR " kv=fp16 expert_slots=%d ram_expert_slots=%d mtp=%d images=0\n",
-                    model.expert_cache_slots(), ram_experts,
+                    model.expert_cache_slots(), model.ram_cache_slots(),
                     (model.mtp_spec_enabled() && mtp_width > 0) ? mtp_width : 0);
         std::printf("READY %lld stop\n", (long long)max_context);
         std::fflush(stdout);

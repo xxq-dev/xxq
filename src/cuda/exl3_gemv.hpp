@@ -26,6 +26,12 @@ void exl3_gemv(const uint16_t* trellis, const void* suh_half, const void* svh_ha
 void exl3_gemv_rows(const uint16_t* trellis, const void* suh_half, const void* svh_half,
                     int kt, int nt, int words16, const float* x, int ldx, float* y, int ldy, int m,
                     bool round_out, void* workspace, cudaStream_t stream);
+// Precomputed-H128 variant for m in [16,4096]; preh_scratch must hold m*n_in halfs. Returns false
+// if the shape is unsupported (caller falls back to exl3_gemv_rows). Bit-identical math.
+bool exl3_gemv_rows_preh(const uint16_t* trellis, const void* suh_half, const void* svh_half,
+                         int kt, int nt, int words16, const float* x, int ldx, float* y, int ldy,
+                         int m, bool round_out, void* workspace, void* preh_scratch,
+                         cudaStream_t stream);
 
 // Exact multi-row EXL3 GEMV for small m (2..8): decodes each weight tile once and applies it to
 // all rows, preserving the single-row accumulation order per row (bit-identical to per-row
@@ -46,6 +52,26 @@ struct MoeGemmTask {
     int row_start;
     int rows;
 };
+struct MoePrehTask {
+    int32_t a_row_start;
+    int32_t out_row_start;
+    int16_t row_count;
+    int16_t n_block;
+    int32_t expert_slot;
+};
+void moe_preh_precompute_dual(const float* x, int ldx, const int32_t* wave_tok,
+                              const uint8_t* exp_base, size_t exp_stride,
+                              size_t gate_suh_off, size_t up_suh_off,
+                              const int16_t* row_slot, void* A_gate, void* A_up,
+                              int n_wave, int K, cudaStream_t stream);
+void moe_preh_precompute_down(const float* x, int ldx, int x_row_base,
+                              const uint8_t* exp_base, size_t exp_stride, size_t suh_off,
+                              const int16_t* row_slot, void* A_down, int n_wave, int K,
+                              cudaStream_t stream);
+void moe_preh_gemm_tasks(const MoePrehTask* task_dev, int n_tasks, int kbits, int K, int N,
+                         const uint8_t* exp_base, size_t exp_stride,
+                         size_t trellis_off, size_t svh_off, const void* A_h128,
+                         float* Y_out, bool round_out, cudaStream_t stream);
 void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt, int ldx,
                            int out_stride, const float* x, const int32_t* row_src, bool round_out,
                            void* task_dev, cudaStream_t stream);

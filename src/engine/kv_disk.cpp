@@ -204,6 +204,32 @@ void KvDiskStore::append_token(int slot, int64_t token_pos, const uint16_t* k_bi
     }
 }
 
+void KvDiskStore::append_range(int slot, int64_t pos0, int n, const uint16_t* k_bits,
+                               const uint16_t* v_bits) {
+    if (n <= 0) return;
+    if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv append_range: bad slot");
+    if (pos0 < 0 || pos0 + n > (int64_t)max_blocks_ * 4)
+        throw std::runtime_error("kv append_range: context exceeds max_blocks");
+    if (backend_ == Backend::Disk) {
+        for (int t = 0; t < n; ++t)
+            append_token(slot, pos0 + t, k_bits + (size_t)t * kv_dim_,
+                         v_bits + (size_t)t * kv_dim_);
+        return;
+    }
+    const size_t hb = (size_t)kv_dim_ * 2;
+    const size_t plane_b = (size_t)block_bytes_ / 2;
+    for (int t = 0; t < n; ++t) {
+        const int64_t pos = pos0 + t;
+        const int64_t block = pos / 4;
+        const int local = (int)(pos % 4);
+        const size_t key = (size_t)slot * (size_t)max_blocks_ + (size_t)block;
+        uint8_t* blk = map_ + key * (size_t)block_bytes_;
+        std::memcpy(blk + (size_t)local * hb, k_bits + (size_t)t * kv_dim_, hb);
+        std::memcpy(blk + plane_b + (size_t)local * hb, v_bits + (size_t)t * kv_dim_, hb);
+        if (local == 3) block_writes_++;
+    }
+}
+
 void KvDiskStore::write_pooled(int slot, int64_t block, const uint16_t* pooled_bits) {
     (void)pooled_bits;
     if (slot < 0 || slot >= n_slots_) throw std::runtime_error("kv pooled: bad slot");

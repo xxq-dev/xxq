@@ -9,6 +9,13 @@ namespace xxq::cuda {
 // Requires n_in % 32 == 0. x row stride = n_in, y row stride = n_out.
 void raw_gemm(const uint16_t* w, bool bf16, const float* x, int m, int n_in, float* y, int n_out,
               cudaStream_t s = 0);
+// Fused HC up-GEMM + hc_mixed_batch epilogue (H=4, D=2048, n_in multiple of 8, m>=64).
+void raw_gemm_up_mixed(const uint16_t* w, bool bf16, const float* x, const float* normed,
+                       float* mixed, int m, int n_in, int H, int D, cudaStream_t s = 0);
+// Fused HC RMSNorm + inject projection (H=4, D=2048) with bit-exact reductions.
+void hc_rmsnorm_inject_fused(const float* streams, const void* wnorm, bool wn_bf16,
+                             const void* winj, bool wi_bf16, float* normed, float* dinj,
+                             int m, float eps, cudaStream_t s = 0);
 
 // Single-row raw F16/BF16 row-major matvec (decode path): one warp per output row, vectorized
 // 8-element uint4 weight loads, fp32 accumulation. Requires n_in % 8 == 0 and 16B-aligned w/x.
@@ -94,6 +101,14 @@ void qsa_index_q_prep(const float* qk_all, const void* q_layernorm, bool norm_bf
 // device memory, K/V stored in a full-context device buffer (token-major). Fixed model layout:
 // q_heads=16, kv_heads=2 (8 q heads per kv head), head_dim=256. Scores/softmax/probs use a scratch
 // buffer [m][q_heads][nmax] floats (overwritten in place by softmax probabilities).
+void ple_decode_rows(const uint16_t* raw_rows, const int32_t* row_to_uniq,
+                     const uint16_t* mul1_table, const uint16_t* head_bias, float* emb,
+                     int total_rows, int row_bytes, int num_heads, cudaStream_t s = 0);
+void ple_gate_batch(const float* key_n, const float* query_n, const float* value, float* gated,
+                    int m, int H, int D, float gate_scale, cudaStream_t s = 0);
+void ple_conv_chunk(const uint16_t* conv_w, uint16_t* state, const float* normed,
+                    const float* gated, float* streams, int m, int channels, int win, int dil,
+                    cudaStream_t s = 0);
 void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16_t* v_buf,
                          const int32_t* indices, const int32_t* ntok, int m, int nmax,
                          float* o_pre, float* tmp_probs, int kv_dim, cudaStream_t s = 0);

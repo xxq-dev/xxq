@@ -1390,6 +1390,174 @@ void moe_expert_gemm_tc_w4_kernel(const MoeGemmTaskDev* __restrict__ tasks,
 }
 
 
+// Large-tile (BM=128, BN=128) K=4 MoE prefill kernel with cooperative trellis decode into shared
+// B-fragment storage. 512 threads = 16 warps arranged 4x4 (warp_m x warp_n); each warp computes
+// 32 rows x 32 cols with 32 FP32 accumulators/thread (same mma.m16n8k16 k-order and per-output
+// FMA sequence as the 32x128 kernel -> bit-identical results).  Per 128-input chunk each warp
+// decodes only 4 trellis blocks (vs 16 in the 32x128 kernel), amortized over 128 rows.
+constexpr int kMoeW16BM = 128;
+constexpr int kMoeW16BN = 128;
+constexpr int kMoeW16AStride = 136;  // padded A row stride in halfs (same bank pattern as kTcAStride)
+constexpr int kMoeW16Smem = kMoeW16BM * kMoeW16AStride * 2 + 8 * 16 * 2 * 32 * 4;
+
+template <bool ROUND_OUT, bool INDIRECT>
+__global__ __launch_bounds__(512)
+void moe_expert_gemm_tc_w16_kernel(const MoeGemmTaskDev* __restrict__ tasks,
+                                   const float* __restrict__ x, int ldx,
+                                   const int32_t* __restrict__ row_src, int kt, int nt,
+                                   int out_stride) {
+    constexpr int K = 4;
+    constexpr int W = 32;
+    constexpr int BM = kMoeW16BM;
+    constexpr int BN = kMoeW16BN;
+    constexpr int S = kMoeW16AStride;
+    const MoeGemmTaskDev task = tasks[blockIdx.y];
+    if (task.rows <= 0) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, tlane = lane & 3;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int nb = blockIdx.x;
+    const int row_base = task.row_start;
+    const int col_base = nb * BN;
+    const int rows_valid = min(BM, task.rows);
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    __half* sh_a = reinterpret_cast<__half*>(smem);
+    uint32_t* sh_b = reinterpret_cast<uint32_t*>(smem + (size_t)BM * S * sizeof(__half));
+    float* sh_out = reinterpret_cast<float*>(smem);
+
+    float c[2][4][4];
+#pragma unroll
+    for (int mm = 0; mm < 2; ++mm)
+#pragma unroll
+        for (int nn = 0; nn < 4; ++nn)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) c[mm][nn][q] = 0.0f;
+
+    const int chunks = kt / 8;
+    for (int ch = 0; ch < chunks; ++ch) {
+        // 16 warps x 8 rows = 128 rows: x*suh -> H128 -> half into shared A.
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int r = warp * 8 + it;
+            uint2 out{0u, 0u};
+            if (r < rows_valid) {
+                const int src_row = INDIRECT ? row_src[row_base + r] : (row_base + r);
+                const int base_i = lane * 4;
+                const float* xr = x + (size_t)src_row * ldx + ch * 128 + base_i;
+                const __half* sr = task.suh + ch * 128 + base_i;
+                float v0 = xr[0] * __half2float(sr[0]);
+                float v1 = xr[1] * __half2float(sr[1]);
+                float v2 = xr[2] * __half2float(sr[2]);
+                float v3 = xr[3] * __half2float(sr[3]);
+                hadamard128_warp(v0, v1, v2, v3, lane);
+                const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+                const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+                const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+                const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+                out.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                out.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+            }
+            *reinterpret_cast<uint2*>(sh_a + r * S + lane * 4) = out;
+        }
+        // Cooperative decode: 16 warps cover 8 trellis tiles x 8 k-blocks; each warp owns one
+        // trellis tile (t16 = warp & 7) and 4 k-blocks (kl = (warp>>3)*4 + j).
+        {
+            const int t16 = warp & 7;
+            const int kl0 = (warp >> 3) * 4;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int kl = kl0 + j;
+                const int kg = ch * 8 + kl;
+                const uint32_t* base = task.tr + ((size_t)kg * nt + (nb * 8 + t16)) * W;
+                uint32_t st[8];
+                tc_extract8<K>(base, lane, st);
+                const uint32_t b0 = mul1_half2_bits(st[0], st[1]);
+                const uint32_t b1 = mul1_half2_bits(st[2], st[3]);
+                const uint32_t b2 = mul1_half2_bits(st[4], st[5]);
+                const uint32_t b3 = mul1_half2_bits(st[6], st[7]);
+                uint32_t* dst0 = sh_b + (size_t)(kl * 16 + 2 * t16) * 64;
+                uint32_t* dst1 = sh_b + (size_t)(kl * 16 + 2 * t16 + 1) * 64;
+                dst0[lane] = b0;
+                dst0[32 + lane] = b1;
+                dst1[lane] = b2;
+                dst1[32 + lane] = b3;
+            }
+        }
+        __syncthreads();
+        for (int kl = 0; kl < 8; ++kl) {
+            const int kin = kl * 16;
+            uint32_t a[2][4];
+#pragma unroll
+            for (int mm = 0; mm < 2; ++mm) {
+                const int r0 = wm * 32 + mm * 16 + gid;
+                const int r1 = r0 + 8;
+                a[mm][0] = *reinterpret_cast<const uint32_t*>(sh_a + r0 * S + kin + 2 * tlane);
+                a[mm][1] = *reinterpret_cast<const uint32_t*>(sh_a + r1 * S + kin + 2 * tlane);
+                a[mm][2] = *reinterpret_cast<const uint32_t*>(sh_a + r0 * S + kin + 8 + 2 * tlane);
+                a[mm][3] = *reinterpret_cast<const uint32_t*>(sh_a + r1 * S + kin + 8 + 2 * tlane);
+            }
+#pragma unroll
+            for (int nn = 0; nn < 4; ++nn) {
+                const uint32_t* bf = sh_b + (size_t)(kl * 16 + wn * 4 + nn) * 64;
+                const uint32_t b0 = bf[lane], b1 = bf[32 + lane];
+#pragma unroll
+                for (int mm = 0; mm < 2; ++mm) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(c[mm][nn][0]), "+f"(c[mm][nn][1]), "+f"(c[mm][nn][2]), "+f"(c[mm][nn][3])
+                        : "r"(a[mm][0]), "r"(a[mm][1]), "r"(a[mm][2]), "r"(a[mm][3]),
+                          "r"(b0), "r"(b1));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: scatter accumulators to shared [128][128] f32, then H128 over columns per row.
+#pragma unroll
+    for (int mm = 0; mm < 2; ++mm) {
+        const int r0 = wm * 32 + mm * 16 + gid;
+        const int r1 = r0 + 8;
+        const int cbase = wn * 32;
+#pragma unroll
+        for (int nn = 0; nn < 4; ++nn) {
+            const int c0 = cbase + nn * 8 + 2 * tlane;
+            sh_out[r0 * 128 + c0] = c[mm][nn][0];
+            sh_out[r0 * 128 + c0 + 1] = c[mm][nn][1];
+            sh_out[r1 * 128 + c0] = c[mm][nn][2];
+            sh_out[r1 * 128 + c0 + 1] = c[mm][nn][3];
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int r = warp * 8 + it;
+        if (r >= rows_valid) continue;
+        float4 v = *reinterpret_cast<const float4*>(sh_out + r * 128 + lane * 4);
+        hadamard128_warp(v.x, v.y, v.z, v.w, lane);
+        const int cglob = col_base + lane * 4;
+        const uint32_t lo = *reinterpret_cast<const uint32_t*>(task.svh + cglob);
+        const uint32_t hi = *reinterpret_cast<const uint32_t*>(task.svh + cglob + 2);
+        const __half2 sh0 = *reinterpret_cast<const __half2*>(&lo);
+        const __half2 sh1 = *reinterpret_cast<const __half2*>(&hi);
+        float o0 = v.x * __low2float(sh0);
+        float o1 = v.y * __high2float(sh0);
+        float o2 = v.z * __low2float(sh1);
+        float o3 = v.w * __high2float(sh1);
+        if constexpr (ROUND_OUT) {
+            o0 = __half2float(__float2half_rn(o0));
+            o1 = __half2float(__float2half_rn(o1));
+            o2 = __half2float(__float2half_rn(o2));
+            o3 = __half2float(__float2half_rn(o3));
+        }
+        float* dst = task.out + (size_t)r * out_stride + cglob;
+        dst[0] = o0; dst[1] = o1; dst[2] = o2; dst[3] = o3;
+    }
+}
+
 template <bool ROUND_OUT, bool INDIRECT>
 __global__ __launch_bounds__(256)
 void moe_expert_gemm_tc_kernel(const MoeGemmTaskDev* __restrict__ tasks,
@@ -1849,6 +2017,508 @@ void exl3_gemv_rows(const uint16_t* trellis, const void* suh_half, const void* s
     if (e != cudaSuccess) throw std::runtime_error(std::string("exl3_gemv_rows launch: ") + cudaGetErrorString(e));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Precomputed-H128 EXL3 TC path (dense): transform x*suh -> H128 once into L2-hot half scratch,
+// then run a low-shared-memory BM=64 x BN=128 BK=32 double-buffered GEMM.
+__device__ __forceinline__ int preh_swz32(int r, int c) {
+    return (((c >> 3) ^ ((r >> 1) & 3)) << 3) | (c & 7);
+}
+__device__ __forceinline__ uint32_t preh_smem_u32(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+__device__ __forceinline__ void preh_cp_async16z(void* dst, const void* src, int bytes) {
+    uint32_t a = preh_smem_u32(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(bytes));
+}
+__device__ __forceinline__ void preh_ldmatrix_x4(uint32_t r[4], const void* p) {
+    uint32_t a = preh_smem_u32(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void preh_mma(float d[4], const uint32_t a[4], uint2 b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+}
+
+__device__ __forceinline__ void load_half4(const __half* p, float& a, float& b, float& c, float& d) {
+    a = __half2float(p[0]);
+    b = __half2float(p[1]);
+    c = __half2float(p[2]);
+    d = __half2float(p[3]);
+}
+__global__ __launch_bounds__(128)
+void exl3_precompute_h128_f32_kernel(const float* __restrict__ x, int ldx,
+                                     const __half* __restrict__ suh,
+                                     __half* __restrict__ A_h128, int M, int K) {
+    const int kb_per_row = K >> 7;
+    const int wid = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    if (wid >= M * kb_per_row) return;
+    const int row = wid / kb_per_row;
+    const int k0 = (wid - row * kb_per_row) << 7;
+    const int lane = (int)threadIdx.x & 31;
+    const float* xp = x + (size_t)row * ldx + k0 + lane * 4;
+    const __half* sp = suh + k0 + lane * 4;
+    const float4 xv = *reinterpret_cast<const float4*>(xp);
+    float s0x, s0y, s1x, s1y;
+    load_half4(sp, s0x, s0y, s1x, s1y);
+    float v0 = xv.x * s0x, v1 = xv.y * s0y, v2 = xv.z * s1x, v3 = xv.w * s1y;
+    hadamard128_warp(v0, v1, v2, v3, lane);
+    const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+    const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+    const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+    const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+    uint2 o;
+    o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+    o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+    *reinterpret_cast<uint2*>(A_h128 + (size_t)row * K + k0 + lane * 4) = o;
+}
+
+template <int KBits, bool ROUND_OUT>
+__global__ __launch_bounds__(256, 4)
+void exl3_gemm_tc_preh_dense_kernel(const __half* __restrict__ A_h128,
+                                    const uint32_t* __restrict__ trellis,
+                                    const __half* __restrict__ svh,
+                                    float* __restrict__ Y_out, int M, int K, int N) {
+    union SmemUnion {
+        struct {
+            __half shA[2][64][32];       // 8192 B
+            uint2  shB[2][2][16][32];    // 16384 B
+        } loop;
+        float shOut[32][128];            // 16384 B overlay
+    };
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    SmemUnion& sm = *reinterpret_cast<SmemUnion*>(smem_raw);
+    const int m_base = (int)blockIdx.y * 64;
+    const int n_base = (int)blockIdx.x * 128;
+    const int m_cnt = min(64, M - m_base);
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int warp_m = warp >> 2, warp_n = warp & 3;
+    const int nt = N >> 4;
+    constexpr int kTileU32 = 8 * KBits;
+
+    auto load_A = [&](int buf, int kb) {
+        int r = tid >> 2, c8 = (tid & 3) << 3;
+        bool ok = (r < m_cnt);
+        const void* src = ok ? (const void*)(A_h128 + (size_t)(m_base + r) * K + kb + c8)
+                             : (const void*)A_h128;
+        preh_cp_async16z(&sm.loop.shA[buf][r][preh_swz32(r, c8)], src, ok ? 16 : 0);
+        asm volatile("cp.async.commit_group;\n");
+    };
+    auto decode_B = [&](int buf, int kb) {
+        const int n16 = (n_base >> 4) + warp;
+        const int k16_0 = kb >> 4;
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            uint32_t st[8];
+            tc_extract8<KBits>(trellis + (size_t)((k16_0 + kk) * nt + n16) * kTileU32, lane, st);
+            const uint32_t b0 = mul1_half2_bits(st[0], st[1]);
+            const uint32_t b1 = mul1_half2_bits(st[2], st[3]);
+            const uint32_t b2 = mul1_half2_bits(st[4], st[5]);
+            const uint32_t b3 = mul1_half2_bits(st[6], st[7]);
+            sm.loop.shB[buf][kk][warp * 2 + 0][lane] = make_uint2(b0, b1);
+            sm.loop.shB[buf][kk][warp * 2 + 1][lane] = make_uint2(b2, b3);
+        }
+    };
+
+    float acc[2][4][4] = {};
+    load_A(0, 0);
+    decode_B(0, 0);
+    asm volatile("cp.async.wait_group 0;\n");
+    __syncthreads();
+    const int n_ksteps = K >> 5;
+    for (int ks = 0; ks < n_ksteps; ++ks) {
+        const int buf = ks & 1, nxt = buf ^ 1;
+        if (ks + 1 < n_ksteps) {
+            load_A(nxt, (ks + 1) << 5);
+            decode_B(nxt, (ks + 1) << 5);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t a[4];
+                int ar = warp_m * 32 + mi * 16 + (lane & 15);
+                int ac = kk * 16 + ((lane >> 4) << 3);
+                preh_ldmatrix_x4(a, &sm.loop.shA[buf][ar][preh_swz32(ar, ac)]);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    uint2 b = sm.loop.shB[buf][kk][warp_n * 4 + ni][lane];
+                    preh_mma(acc[mi][ni], a, b);
+                }
+            }
+        }
+        if (ks + 1 < n_ksteps) asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+    }
+
+    const int g = lane >> 2, c0 = (lane & 3) * 2;
+    float sv0x, sv0y, sv1x, sv1y;
+    load_half4(svh + n_base + lane * 4, sv0x, sv0y, sv1x, sv1y);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        if (warp_m == half) {
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                int r0 = mi * 16 + g, r1 = r0 + 8;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int col = warp_n * 32 + ni * 8 + c0;
+                    sm.shOut[r0][col + 0] = acc[mi][ni][0];
+                    sm.shOut[r0][col + 1] = acc[mi][ni][1];
+                    sm.shOut[r1][col + 0] = acc[mi][ni][2];
+                    sm.shOut[r1][col + 1] = acc[mi][ni][3];
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            int r_loc = ri * 8 + warp, r_tot = half * 32 + r_loc;
+            if (r_tot >= m_cnt) continue;
+            float4 f = *reinterpret_cast<const float4*>(&sm.shOut[r_loc][lane * 4]);
+            float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+            hadamard128_warp(v0, v1, v2, v3, lane);
+            float o0 = v0 * sv0x, o1 = v1 * sv0y, o2 = v2 * sv1x, o3 = v3 * sv1y;
+            if constexpr (ROUND_OUT) {
+                o0 = __half2float(__float2half_rn(o0));
+                o1 = __half2float(__float2half_rn(o1));
+                o2 = __half2float(__float2half_rn(o2));
+                o3 = __half2float(__float2half_rn(o3));
+            }
+            float4* dst = reinterpret_cast<float4*>(
+                Y_out + (size_t)(m_base + r_tot) * N + n_base + lane * 4);
+            *dst = make_float4(o0, o1, o2, o3);
+        }
+        __syncthreads();
+    }
+}
+
+// MoE preH helpers: float x -> per-expert H128 half scratch and 64x128 task GEMM.
+template <bool GATHER_X>
+__global__ __launch_bounds__(128)
+void exl3_precompute_h128_moe_kernel(const float* __restrict__ X_src, int ldx, int x_row_base,
+                                     const int32_t* __restrict__ wave_tok,
+                                     const uint8_t* __restrict__ exp_base,
+                                     size_t exp_stride, size_t suh_off,
+                                     const int16_t* __restrict__ row_slot,
+                                     __half* __restrict__ A_h128, int n_wave, int K) {
+    const int kb_per_row = K >> 7;
+    const int wid = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    if (wid >= n_wave * kb_per_row) return;
+    const int row = wid / kb_per_row;
+    const int k0 = (wid - row * kb_per_row) << 7;
+    const int lane = (int)threadIdx.x & 31;
+    const int src_row = GATHER_X ? wave_tok[row] : (x_row_base + row);
+    const uint8_t* ep = exp_base + (size_t)(uint16_t)row_slot[row] * exp_stride;
+    const __half* suh = reinterpret_cast<const __half*>(ep + suh_off);
+    const float4 xv = *reinterpret_cast<const float4*>(X_src + (size_t)src_row * ldx + k0 + lane * 4);
+    float s0x, s0y, s1x, s1y;
+    load_half4(suh + k0 + lane * 4, s0x, s0y, s1x, s1y);
+    float v0 = xv.x * s0x, v1 = xv.y * s0y, v2 = xv.z * s1x, v3 = xv.w * s1y;
+    hadamard128_warp(v0, v1, v2, v3, lane);
+    const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+    const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+    const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+    const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+    uint2 o;
+    o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+    o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+    *reinterpret_cast<uint2*>(A_h128 + (size_t)row * K + k0 + lane * 4) = o;
+}
+
+__global__ __launch_bounds__(128)
+void exl3_precompute_h128_moe_dual_kernel(const float* __restrict__ X_src, int ldx,
+                                          const int32_t* __restrict__ wave_tok,
+                                          const uint8_t* __restrict__ exp_base,
+                                          size_t exp_stride,
+                                          size_t gate_suh_off, size_t up_suh_off,
+                                          const int16_t* __restrict__ row_slot,
+                                          __half* __restrict__ A_gate,
+                                          __half* __restrict__ A_up, int n_wave, int K) {
+    const int kb_per_row = K >> 7;
+    const int wid = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    if (wid >= n_wave * kb_per_row) return;
+    const int row = wid / kb_per_row;
+    const int k0 = (wid - row * kb_per_row) << 7;
+    const int lane = (int)threadIdx.x & 31;
+    const uint8_t* ep = exp_base + (size_t)(uint16_t)row_slot[row] * exp_stride;
+    const float4 xv = *reinterpret_cast<const float4*>(
+        X_src + (size_t)wave_tok[row] * ldx + k0 + lane * 4);
+#pragma unroll
+    for (int proj = 0; proj < 2; ++proj) {
+        const __half* suh = reinterpret_cast<const __half*>(ep + (proj == 0 ? gate_suh_off : up_suh_off));
+        float s0x, s0y, s1x, s1y;
+        load_half4(suh + k0 + lane * 4, s0x, s0y, s1x, s1y);
+        float v0 = xv.x * s0x, v1 = xv.y * s0y, v2 = xv.z * s1x, v3 = xv.w * s1y;
+        hadamard128_warp(v0, v1, v2, v3, lane);
+        const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+        const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+        const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+        const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+        uint2 o;
+        o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+        o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+        __half* A = proj == 0 ? A_gate : A_up;
+        *reinterpret_cast<uint2*>(A + (size_t)row * K + k0 + lane * 4) = o;
+    }
+}
+
+template <int KBits, bool ROUND_OUT>
+__global__ __launch_bounds__(256, 4)
+void exl3_gemm_tc_preh_moe_kernel(const MoePrehTask* __restrict__ tasks, int num_tasks,
+                                  const __half* __restrict__ A_h128,
+                                  const uint8_t* __restrict__ exp_base, size_t exp_stride,
+                                  size_t trellis_off, size_t svh_off,
+                                  float* __restrict__ Y_out, int K, int N) {
+    if ((int)blockIdx.x >= num_tasks) return;
+    const MoePrehTask tk = tasks[blockIdx.x];
+    const int a_base = tk.a_row_start;
+    const int out_base = tk.out_row_start;
+    const int m_cnt = tk.row_count;
+    const int n_base = (int)tk.n_block * 128;
+    const uint8_t* ep = exp_base + (size_t)tk.expert_slot * exp_stride;
+    const uint32_t* trellis = reinterpret_cast<const uint32_t*>(ep + trellis_off);
+    const __half* svh = reinterpret_cast<const __half*>(ep + svh_off);
+
+    union SmemUnion {
+        struct {
+            __half shA[2][64][32];
+            uint2  shB[2][2][16][32];
+        } loop;
+        float shOut[32][128];
+    };
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    SmemUnion& sm = *reinterpret_cast<SmemUnion*>(smem_raw);
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int warp_m = warp >> 2, warp_n = warp & 3;
+    const int nt = N >> 4;
+    constexpr int kTileU32 = 8 * KBits;
+
+    auto load_A = [&](int buf, int kb) {
+        int r = tid >> 2, c8 = (tid & 3) << 3;
+        bool ok = (r < m_cnt);
+        const void* src = ok ? (const void*)(A_h128 + (size_t)(a_base + r) * K + kb + c8)
+                             : (const void*)A_h128;
+        preh_cp_async16z(&sm.loop.shA[buf][r][preh_swz32(r, c8)], src, ok ? 16 : 0);
+        asm volatile("cp.async.commit_group;\n");
+    };
+    auto decode_B = [&](int buf, int kb) {
+        const int n16 = (n_base >> 4) + warp;
+        const int k16_0 = kb >> 4;
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            uint32_t st[8];
+            tc_extract8<KBits>(trellis + (size_t)((k16_0 + kk) * nt + n16) * kTileU32, lane, st);
+            const uint32_t b0 = mul1_half2_bits(st[0], st[1]);
+            const uint32_t b1 = mul1_half2_bits(st[2], st[3]);
+            const uint32_t b2 = mul1_half2_bits(st[4], st[5]);
+            const uint32_t b3 = mul1_half2_bits(st[6], st[7]);
+            sm.loop.shB[buf][kk][warp * 2 + 0][lane] = make_uint2(b0, b1);
+            sm.loop.shB[buf][kk][warp * 2 + 1][lane] = make_uint2(b2, b3);
+        }
+    };
+
+    float acc[2][4][4] = {};
+    load_A(0, 0);
+    decode_B(0, 0);
+    asm volatile("cp.async.wait_group 0;\n");
+    __syncthreads();
+    const int n_ksteps = K >> 5;
+    for (int ks = 0; ks < n_ksteps; ++ks) {
+        const int buf = ks & 1, nxt = buf ^ 1;
+        if (ks + 1 < n_ksteps) {
+            load_A(nxt, (ks + 1) << 5);
+            decode_B(nxt, (ks + 1) << 5);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                uint32_t a[4];
+                int ar = warp_m * 32 + mi * 16 + (lane & 15);
+                int ac = kk * 16 + ((lane >> 4) << 3);
+                preh_ldmatrix_x4(a, &sm.loop.shA[buf][ar][preh_swz32(ar, ac)]);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    uint2 b = sm.loop.shB[buf][kk][warp_n * 4 + ni][lane];
+                    preh_mma(acc[mi][ni], a, b);
+                }
+            }
+        }
+        if (ks + 1 < n_ksteps) asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+    }
+
+    const int g = lane >> 2, c0 = (lane & 3) * 2;
+    float sv0x, sv0y, sv1x, sv1y;
+    load_half4(svh + n_base + lane * 4, sv0x, sv0y, sv1x, sv1y);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        if (warp_m == half) {
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                int r0 = mi * 16 + g, r1 = r0 + 8;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int col = warp_n * 32 + ni * 8 + c0;
+                    sm.shOut[r0][col + 0] = acc[mi][ni][0];
+                    sm.shOut[r0][col + 1] = acc[mi][ni][1];
+                    sm.shOut[r1][col + 0] = acc[mi][ni][2];
+                    sm.shOut[r1][col + 1] = acc[mi][ni][3];
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            int r_loc = ri * 8 + warp, r_tot = half * 32 + r_loc;
+            if (r_tot >= m_cnt) continue;
+            float4 f = *reinterpret_cast<const float4*>(&sm.shOut[r_loc][lane * 4]);
+            float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+            hadamard128_warp(v0, v1, v2, v3, lane);
+            float o0 = v0 * sv0x, o1 = v1 * sv0y, o2 = v2 * sv1x, o3 = v3 * sv1y;
+            if constexpr (ROUND_OUT) {
+                o0 = __half2float(__float2half_rn(o0));
+                o1 = __half2float(__float2half_rn(o1));
+                o2 = __half2float(__float2half_rn(o2));
+                o3 = __half2float(__float2half_rn(o3));
+            }
+            float4* dst = reinterpret_cast<float4*>(
+                Y_out + (size_t)(out_base + r_tot) * N + n_base + lane * 4);
+            *dst = make_float4(o0, o1, o2, o3);
+        }
+        __syncthreads();
+    }
+}
+
+void moe_preh_precompute_dual(const float* x, int ldx, const int32_t* wave_tok,
+                              const uint8_t* exp_base, size_t exp_stride,
+                              size_t gate_suh_off, size_t up_suh_off,
+                              const int16_t* row_slot, void* A_gate, void* A_up,
+                              int n_wave, int K, cudaStream_t stream) {
+    const int chunks = n_wave * (K >> 7);
+    const int blocks = (chunks + 3) / 4;
+    if (blocks <= 0) return;
+    exl3_precompute_h128_moe_dual_kernel<<<blocks, 128, 0, stream>>>(
+        x, ldx, wave_tok, exp_base, exp_stride, gate_suh_off, up_suh_off,
+        row_slot, reinterpret_cast<__half*>(A_gate), reinterpret_cast<__half*>(A_up),
+        n_wave, K);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("moe precompute dual launch: ") + cudaGetErrorString(e));
+}
+
+void moe_preh_precompute_down(const float* x, int ldx, int x_row_base,
+                              const uint8_t* exp_base, size_t exp_stride, size_t suh_off,
+                              const int16_t* row_slot, void* A_down, int n_wave, int K,
+                              cudaStream_t stream) {
+    const int chunks = n_wave * (K >> 7);
+    const int blocks = (chunks + 3) / 4;
+    if (blocks <= 0) return;
+    exl3_precompute_h128_moe_kernel<false><<<blocks, 128, 0, stream>>>(
+        x, ldx, x_row_base, nullptr, exp_base, exp_stride, suh_off, row_slot,
+        reinterpret_cast<__half*>(A_down), n_wave, K);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("moe precompute down launch: ") + cudaGetErrorString(e));
+}
+
+void moe_preh_gemm_tasks(const MoePrehTask* task_dev, int n_tasks, int kbits, int K, int N,
+                         const uint8_t* exp_base, size_t exp_stride,
+                         size_t trellis_off, size_t svh_off, const void* A_h128,
+                         float* Y_out, bool round_out, cudaStream_t stream) {
+    if (n_tasks <= 0) return;
+    static const bool mpreh_attr = []() {
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<4, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<4, false>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<5, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<5, false>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<6, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_moe_kernel<6, false>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaGetLastError();
+        return true;
+    }();
+    (void)mpreh_attr;
+    dim3 grid((unsigned)n_tasks);
+    const __half* A = reinterpret_cast<const __half*>(A_h128);
+    constexpr int kSmem = 24576;
+#define XXQ_LAUNCH_MPREH(KB, RR) \
+    exl3_gemm_tc_preh_moe_kernel<KB, RR><<<grid, 256, kSmem, stream>>>( \
+        task_dev, n_tasks, A, exp_base, exp_stride, trellis_off, svh_off, Y_out, K, N)
+    if (kbits == 4) { if (round_out) XXQ_LAUNCH_MPREH(4, true); else XXQ_LAUNCH_MPREH(4, false); }
+    else if (kbits == 5) { if (round_out) XXQ_LAUNCH_MPREH(5, true); else XXQ_LAUNCH_MPREH(5, false); }
+    else if (kbits == 6) { if (round_out) XXQ_LAUNCH_MPREH(6, true); else XXQ_LAUNCH_MPREH(6, false); }
+    else throw std::runtime_error("moe_preh_gemm_tasks: bad kbits");
+#undef XXQ_LAUNCH_MPREH
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("moe preh gemm launch: ") + cudaGetErrorString(e));
+}
+
+bool exl3_gemv_rows_preh(const uint16_t* trellis, const void* suh_half, const void* svh_half,
+                           int kt, int nt, int words16, const float* x, int ldx, float* y, int ldy,
+                           int m, bool round_out, void* workspace, void* preh_scratch,
+                           cudaStream_t stream) {
+    (void)workspace;
+    if (!preh_scratch || m < 16 || m > 4096) return false;
+    const int k2 = exl3::k2_from_words(words16);
+    if (k2 != 8 && k2 != 10 && k2 != 12) return false;
+    if (nt % 8 != 0 || kt % 8 != 0) return false;
+    const int K = kt * 16, N = nt * 16;
+    if (K <= 0 || (K & 127) != 0 || N <= 0) return false;
+    const __half* suh = reinterpret_cast<const __half*>(suh_half);
+    const __half* svh = reinterpret_cast<const __half*>(svh_half);
+    __half* A = reinterpret_cast<__half*>(preh_scratch);
+    const int chunks = m * (K >> 7);
+    const int pblocks = (chunks + 3) / 4;
+    exl3_precompute_h128_f32_kernel<<<pblocks, 128, 0, stream>>>(x, ldx, suh, A, m, K);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("exl3 precompute h128 launch: ") + cudaGetErrorString(e));
+    static const bool preh_attr = []() {
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<4, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<4, false>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<5, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<5, false>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<6, true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaFuncSetAttribute(exl3_gemm_tc_preh_dense_kernel<6, false>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        (void)cudaGetLastError();
+        return true;
+    }();
+    (void)preh_attr;
+    dim3 grid(N / 128, (m + 63) / 64, 1);
+    constexpr int kSmem = 24576;
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(trellis);
+#define XXQ_LAUNCH_PREH(KB, RR) \
+    exl3_gemm_tc_preh_dense_kernel<KB, RR><<<grid, 256, kSmem, stream>>>(A, tr, svh, y, m, K, N)
+    if (k2 == 8) {
+        if (round_out) XXQ_LAUNCH_PREH(4, true); else XXQ_LAUNCH_PREH(4, false);
+    } else if (k2 == 10) {
+        if (round_out) XXQ_LAUNCH_PREH(5, true); else XXQ_LAUNCH_PREH(5, false);
+    } else {
+        if (round_out) XXQ_LAUNCH_PREH(6, true); else XXQ_LAUNCH_PREH(6, false);
+    }
+#undef XXQ_LAUNCH_PREH
+    e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("exl3 preh gemm launch: ") + cudaGetErrorString(e));
+    return true;
+}
+
 void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt, int ldx,
                            int out_stride, const float* x, const int32_t* row_src, bool round_out,
                            void* task_dev, cudaStream_t stream) {
@@ -1868,8 +2538,46 @@ void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt
     static const bool tc_disable_moe = std::getenv("XXQ_MOE_TC") != nullptr && std::atoi(std::getenv("XXQ_MOE_TC")) == 0;
     if (!tc_disable_moe && nt % 8 == 0 && kt % 8 == 0) {
         const int blocks_n = nt / 8;
-        const size_t smem = kMoeTcBM * kMoeTcBN * sizeof(float) + 16;
         dim3 grid(blocks_n, n_tasks, 1);
+        static const bool use_w16 = []() {
+            const char* e = std::getenv("XXQ_MOE_TC_W16");
+            return e && std::atoi(e) == 1;
+        }();
+        if (use_w16) {
+            static const bool w16_init = []() {
+                (void)cudaFuncSetAttribute(moe_expert_gemm_tc_w16_kernel<true, true>,
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize, kMoeW16Smem);
+                (void)cudaFuncSetAttribute(moe_expert_gemm_tc_w16_kernel<false, true>,
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize, kMoeW16Smem);
+                (void)cudaFuncSetAttribute(moe_expert_gemm_tc_w16_kernel<true, false>,
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize, kMoeW16Smem);
+                (void)cudaFuncSetAttribute(moe_expert_gemm_tc_w16_kernel<false, false>,
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize, kMoeW16Smem);
+                (void)cudaGetLastError();
+                return true;
+            }();
+            (void)w16_init;
+            if (row_src) {
+                if (round_out)
+                    moe_expert_gemm_tc_w16_kernel<true, true><<<grid, 512, kMoeW16Smem, stream>>>(
+                        reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, row_src, kt, nt, out_stride);
+                else
+                    moe_expert_gemm_tc_w16_kernel<false, true><<<grid, 512, kMoeW16Smem, stream>>>(
+                        reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, row_src, kt, nt, out_stride);
+            } else {
+                if (round_out)
+                    moe_expert_gemm_tc_w16_kernel<true, false><<<grid, 512, kMoeW16Smem, stream>>>(
+                        reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, nullptr, kt, nt, out_stride);
+                else
+                    moe_expert_gemm_tc_w16_kernel<false, false><<<grid, 512, kMoeW16Smem, stream>>>(
+                        reinterpret_cast<const MoeGemmTaskDev*>(task_dev), x, ldx, nullptr, kt, nt, out_stride);
+            }
+            cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("moe_expert_gemm_tasks w16 launch: ") + cudaGetErrorString(e));
+            return;
+        }
+        const size_t smem = kMoeTcBM * kMoeTcBN * sizeof(float) + 16;
         static const bool use_w4m = []() {
             const char* e = std::getenv("XXQ_MOE_TC_W4");
             return !(e && std::atoi(e) == 0);

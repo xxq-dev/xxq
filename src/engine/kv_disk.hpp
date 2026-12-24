@@ -41,6 +41,9 @@ public:
     // Append one token's half-rounded K/V (each kv_dim fp16 = kv_dim*2 bytes). Writes the 4-token
     // block through to the kv file when token_pos % 4 == 3.
     void append_token(int slot, int64_t token_pos, const uint16_t* k_bits, const uint16_t* v_bits);
+    // Append a contiguous token range [pos0, pos0+n) from host token-major K/V buffers. RAM/mmap
+    // backends write straight into the mapped store without per-token syscall or block churn.
+    void append_range(int slot, int64_t pos0, int n, const uint16_t* k_bits, const uint16_t* v_bits);
     // Write one completed block's pooled indexer key.
     void write_pooled(int slot, int64_t block, const uint16_t* pooled_bits);
     // Gather K/V rows for the given token indices into contiguous [n][kv_dim] buffers (row-major).
