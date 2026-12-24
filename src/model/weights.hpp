@@ -1,4 +1,4 @@
-// Model weight addressing and raw tensor loading for the packed xxq checkpoint.
+// Model weight addressing and raw tensor loading for the original EXL3 safetensors checkpoint.
 #pragma once
 #include <cerrno>
 #include <cstdint>
@@ -10,44 +10,12 @@
 #include <unistd.h>
 #include <vector>
 
-#include "../loader/xxq_model.hpp"
+#include "../loader/model_source.hpp"
 #include "../quant/exl3.hpp"
 #include "../quant/fp16.hpp"
 #include "config.hpp"
 
 namespace xxq {
-
-struct PackFile {
-    int fd = -1;
-    std::string path;
-    uint64_t size = 0;
-    void open(const std::string& p) {
-        close();
-        path = p;
-        fd = ::open(p.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("open pack failed: " + p + ": " + strerror(errno));
-        struct stat st{};
-        if (fstat(fd, &st) != 0) { close(); throw std::runtime_error("stat pack failed"); }
-        size = (uint64_t)st.st_size;
-    }
-    void close() { if (fd >= 0) { ::close(fd); fd = -1; } }
-    ~PackFile() { close(); }
-    void pread(void* dst, size_t n, uint64_t off) const {
-        if (off + n > size) throw std::runtime_error("pack pread out of range");
-        size_t got = 0;
-        while (got < n) {
-            ssize_t r = ::pread(fd, (char*)dst + got, n - got, (off_t)(off + got));
-            if (r < 0) { if (errno == EINTR) continue; throw std::runtime_error(std::string("pack pread failed: ") + strerror(errno)); }
-            if (r == 0) throw std::runtime_error("unexpected EOF in pack");
-            got += (size_t)r;
-        }
-    }
-    std::vector<uint8_t> read(uint64_t off, size_t n) const {
-        std::vector<uint8_t> b(n);
-        if (n) pread(b.data(), n, off);
-        return b;
-    }
-};
 
 struct TensorRef {
     bool valid = false;
@@ -55,8 +23,10 @@ struct TensorRef {
     std::string name;
     std::string dtype;
     std::vector<int64_t> shape;
-    uint64_t offset = 0;
+    uint64_t offset = 0;       // virtual offset within its VRAM section
     uint64_t size = 0;
+    int src_file = -1;         // source shard index
+    uint64_t src_offset = 0;   // absolute offset in the source shard
     uint64_t numel() const {
         uint64_t n = 1;
         for (auto d : shape) n *= (uint64_t)d;
@@ -66,7 +36,9 @@ struct TensorRef {
 
 struct Exl3Ref {
     bool valid = false;
-    uint64_t trellis_off = 0, suh_off = 0, svh_off = 0;
+    uint64_t trellis_off = 0, suh_off = 0, svh_off = 0;  // virtual offsets for VRAM sections / cache record
+    int src_file = -1;                                  // source shard for CPU/dequant reads
+    uint64_t src_trellis_off = 0, src_suh_off = 0, src_svh_off = 0;
     int kt = 0, nt = 0, words16 = 0, k2 = 0;
     int n_in = 0, n_out = 0;
     size_t trellis_bytes() const { return (size_t)kt * nt * words16 * 2; }
@@ -141,8 +113,7 @@ struct MtpWeights {
 
 class ModelWeights {
 public:
-    XxqModel pack;
-    PackFile file;
+    ModelSource source;
     ModelConfig cfg;
     TensorRef embed;
     HCWeights mixer;
@@ -152,17 +123,16 @@ public:
     PleWeights ple;
     MtpWeights mtp;
 
-    void open(const std::string& pack_dir) {
-        pack.open(pack_dir);
-        file.open(pack.pack_path);
-        cfg = ModelConfig::from_manifest(pack.manifest);
+    void open(const std::string& model_dir) {
+        source.open(model_dir);
+        cfg = ModelConfig::from_manifest(source.manifest);
         embed = resolve("embed", "model.language_model.embed_tokens.weight");
         mixer = load_hc("model.language_model.hyper_connection_mixer", false);
         lm_head = load_exl3("lm_head", "lm_head");
         layers.resize(cfg.num_hidden_layers);
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {
             std::string prefix = "model.language_model.layers." + std::to_string(i);
-            layers[i] = load_layer(prefix, "dense", i, false, pack.manifest.contains("config"));
+            layers[i] = load_layer(prefix, "dense", i, false, true);
         }
         if (cfg.has_ple) {
             has_ple = true;
@@ -181,7 +151,7 @@ public:
             ple.aux.num_heads = (int)ple.aux.head_vocab_sizes.size();
             ple.aux.head_dim = cfg.ple_embed_dim / ple.aux.num_heads;
         }
-        if (pack.has_section("mtp") && cfg.mtp_num_hidden_layers > 0) {
+        if (source.has_section("mtp") && cfg.mtp_num_hidden_layers > 0) {
             mtp.present = true;
             mtp.pre_fc_norm_hidden = resolve("mtp", "mtp.pre_fc_norm_hidden.weight");
             mtp.pre_fc_norm_embedding = resolve("mtp", "mtp.pre_fc_norm_embedding.weight");
@@ -194,11 +164,13 @@ public:
 
     TensorRef resolve(const std::string& section, const std::string& name) const {
         TensorRef r;
-        const PackSection& s = pack.section(section);
-        auto it = s.tensors.find(name);
-        if (it == s.tensors.end()) return r;
+        auto sit = source.sections.find(section);
+        if (sit == source.sections.end()) return r;
+        auto it = sit->second.tensors.find(name);
+        if (it == sit->second.tensors.end()) return r;
         r.valid = true; r.section = section; r.name = name; r.dtype = it->second.dtype;
         r.shape = it->second.shape; r.offset = it->second.offset; r.size = it->second.size;
+        r.src_file = it->second.src_file; r.src_offset = it->second.src_offset;
         return r;
     }
 
@@ -216,6 +188,8 @@ public:
         if ((int)su.shape[0] != r.n_in || (int)sv.shape[0] != r.n_out)
             throw std::runtime_error("exl3 scale length mismatch: " + prefix);
         r.trellis_off = tr.offset; r.suh_off = su.offset; r.svh_off = sv.offset;
+        r.src_file = tr.src_file;
+        r.src_trellis_off = tr.src_offset; r.src_suh_off = su.src_offset; r.src_svh_off = sv.src_offset;
         r.valid = true;
         return r;
     }
@@ -234,20 +208,23 @@ public:
                 r.n_in = I; r.n_out = H;
             }
             r.kt = r.n_in / 16; r.nt = r.n_out / 16;
-            uint64_t base = pack.expert_offset(layer, expert);
+            uint64_t base = source.expert_offset(layer, expert);
             if (proj == "gate") {
-                r.trellis_off = base + pack.layout.gate_trellis;
-                r.suh_off = base + pack.layout.gate_suh;
-                r.svh_off = base + pack.layout.gate_svh;
+                r.trellis_off = base + source.layout.gate_trellis;
+                r.suh_off = base + source.layout.gate_suh;
+                r.svh_off = base + source.layout.gate_svh;
             } else if (proj == "up") {
-                r.trellis_off = base + pack.layout.up_trellis;
-                r.suh_off = base + pack.layout.up_suh;
-                r.svh_off = base + pack.layout.up_svh;
+                r.trellis_off = base + source.layout.up_trellis;
+                r.suh_off = base + source.layout.up_suh;
+                r.svh_off = base + source.layout.up_svh;
             } else {
-                r.trellis_off = base + pack.layout.down_trellis;
-                r.suh_off = base + pack.layout.down_suh;
-                r.svh_off = base + pack.layout.down_svh;
+                r.trellis_off = base + source.layout.down_trellis;
+                r.suh_off = base + source.layout.down_suh;
+                r.svh_off = base + source.layout.down_svh;
             }
+            auto src = source.expert_exl3_src(layer, expert, proj);
+            r.src_file = src.file;
+            r.src_trellis_off = src.trellis_off; r.src_suh_off = src.suh_off; r.src_svh_off = src.svh_off;
             return r;
         }
         std::string pre = "mtp.layers.0.mlp.experts." + std::to_string(expert) + "." + proj + "_proj";
@@ -260,22 +237,22 @@ public:
     }
 
     void read_bytes_into(const TensorRef& t, std::vector<uint8_t>& out) const {
-        if (!t.valid) throw std::runtime_error("missing tensor for raw read");
+        if (!t.valid || t.src_file < 0) throw std::runtime_error("missing tensor for raw read");
         out.resize(t.size);
-        file.pread(out.data(), t.size, t.offset);
+        source.read_at(t.src_file, out.data(), out.size(), t.src_offset);
     }
     void read_i64(const TensorRef& t, std::vector<int64_t>& out) const {
         if (!t.valid) throw std::runtime_error("missing i64 tensor");
         if (t.size % 8) throw std::runtime_error("bad i64 tensor size");
         out.resize(t.size / 8);
-        file.pread(out.data(), t.size, t.offset);
+        source.read_at(t.src_file, out.data(), t.size, t.src_offset);
     }
     std::vector<uint16_t> read_u16(const TensorRef& t, uint64_t count = 0) const {
         if (!t.valid) throw std::runtime_error("missing u16 tensor");
         uint64_t n = count ? count : t.size / 2;
         if (n * 2 > t.size) throw std::runtime_error("u16 read past tensor");
         std::vector<uint16_t> v(n);
-        file.pread(v.data(), n * 2, t.offset);
+        source.read_at(t.src_file, v.data(), n * 2, t.src_offset);
         return v;
     }
     std::vector<float> read_f16_f32(const TensorRef& t, uint64_t count = 0) const {
@@ -289,7 +266,7 @@ public:
         if (!t.valid) throw std::runtime_error("missing half tensor");
         uint64_t n = count ? count : t.size / 2;
         std::vector<uint16_t> u(n);
-        file.pread(u.data(), n * 2, t.offset);
+        source.read_at(t.src_file, u.data(), n * 2, t.src_offset);
         std::vector<float> v(n);
         if (t.dtype == "BF16") for (size_t i = 0; i < n; ++i) v[i] = bf16_to_f32(u[i]);
         else for (size_t i = 0; i < n; ++i) v[i] = f16_to_f32(u[i]);
@@ -298,16 +275,16 @@ public:
     std::vector<float> read_f32(const TensorRef& t) const {
         if (!t.valid) throw std::runtime_error("missing f32 tensor");
         std::vector<float> v(t.size / 4);
-        file.pread(v.data(), t.size, t.offset);
+        source.read_at(t.src_file, v.data(), t.size, t.src_offset);
         return v;
     }
 
     // Decode an EXL3 matrix to original-basis fp32 weights Wt[n_out][n_in].
     std::vector<float> dequant(const Exl3Ref& r) const {
-        if (!r.valid) throw std::runtime_error("invalid exl3 ref");
-        auto tr = file.read(r.trellis_off, r.trellis_bytes());
-        auto su = file.read(r.suh_off, r.suh_bytes());
-        auto sv = file.read(r.svh_off, r.svh_bytes());
+        if (!r.valid || r.src_file < 0) throw std::runtime_error("invalid exl3 ref");
+        auto tr = source.read_at(r.src_file, r.src_trellis_off, r.trellis_bytes());
+        auto su = source.read_at(r.src_file, r.src_suh_off, r.suh_bytes());
+        auto sv = source.read_at(r.src_file, r.src_svh_off, r.svh_bytes());
         std::vector<float> w((size_t)r.n_in * r.n_out);
         exl3::dequant_weight((const uint16_t*)tr.data(), (const uint16_t*)su.data(), (const uint16_t*)sv.data(),
                              r.n_in, r.n_out, r.k2, w.data());
@@ -318,7 +295,8 @@ public:
         if (!embed.valid) throw std::runtime_error("missing embed tensor");
         if (token < 0 || token >= embed.shape[0]) throw std::runtime_error("token id out of range");
         std::vector<uint16_t> raw(cfg.hidden_size);
-        file.pread(raw.data(), raw.size() * 2, embed.offset + (uint64_t)token * raw.size() * 2);
+        source.read_at(embed.src_file, raw.data(), raw.size() * 2,
+                       embed.src_offset + (uint64_t)token * raw.size() * 2);
         std::vector<float> out(cfg.hidden_size);
         // embed is BF16 in this checkpoint; fall back to fp16 if a variant stores F16
         if (embed.dtype == "BF16") for (int i = 0; i < cfg.hidden_size; ++i) out[i] = bf16_to_f32(raw[i]);

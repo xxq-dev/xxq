@@ -1,0 +1,93 @@
+# Using xxq
+
+## 1. Serve the model
+
+From the release install:
+
+```bash
+xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
+```
+
+From a source checkout, use `./xxq` in place of `xxq`. The server listens on `http://127.0.0.1:8097`; API base URL is `http://127.0.0.1:8097/v1`, and opening `http://127.0.0.1:8097/` in a browser gives a minimal chat page.
+
+No paths are baked into the build. `--model DIR` is optional when the current directory is the model directory, when the model is at `./Qwen4-35B-A3B-EXL3-v3-24GB` or `~/models/Qwen4-35B-A3B-EXL3-v3-24GB`, or when `XXQ_MODEL=/path/to/model` is set. The model must be the full original `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` directory (`config.json`, `model-*.safetensors`, index, `tokenizer.json`, `ngram_embedding.safetensors`).
+
+### Server options
+
+| Option | Meaning |
+|---|---|
+| `--model DIR` | Model directory (required unless `XXQ_MODEL` is set). |
+| `--host HOST` | Bind address, default `127.0.0.1`. Keep loopback unless you add a tunnel/firewall and API key. |
+| `--port PORT` | HTTP port, default `8097`. |
+| `--max-context N` | Context capacity in tokens, default `200000`. |
+| `--experts N` | VRAM expert cache slots; `0` = auto-size from free VRAM. |
+| `--ram-experts N` | Pinned RAM expert cache slots; `0` = auto-size from available RAM. |
+| `--kv-file PATH` | KV file for disk/mmap KV modes. Default is `~/.cache/xxq/kv.bin`. RAM KV needs no file. |
+| `--gpu-kv-tokens N` | GPU KV mirror size, default auto (capped at 8192). `0` disables the mirror. |
+| `--mtp [W]` | Greedy MTP speculative draft width; omitted/`0` = off, `1` = recommended. |
+| `--api-key KEY` | Require this key on `/v1/*` (also `XXQ_API_KEY`). |
+| `--engine PATH` | Override the engine binary path. |
+
+The server needs only Python 3.10+ and its standard library (Jinja2/MarkupSafe are vendored under `server/vendor/`). There is no pip install step. Set `XXQ_PYTHON=/path/to/python` to choose an interpreter. The tokenizer is rebuilt automatically into `~/.cache/xxq/tokenizer` (or `$XDG_CACHE_HOME/xxq/tokenizer`) when the model tokenizer changes.
+
+## 2. Test the API
+
+OpenAI-compatible:
+
+```bash
+curl -s http://127.0.0.1:8097/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen4-35b-a3b-xxq",
+    "messages": [{"role": "user", "content": "Say hello."}],
+    "max_tokens": 64,
+    "temperature": 0
+  }'
+```
+
+Add `"stream": true` for server-sent events. Other endpoints: `POST /v1/messages` (Anthropic), `POST /v1/responses`, `GET /v1/models`, `GET /health`, `GET /slots`. Point OpenAI-compatible clients at `http://127.0.0.1:8097/v1`; Anthropic clients use `http://127.0.0.1:8097` as their base URL.
+
+The server handles one generation at a time (later requests wait in a queue). For remote/LAN access use `--host 0.0.0.0 --api-key YOUR_KEY` behind a firewall or reverse proxy with TLS; without an API key, non-loopback requests are refused by default (`XXQ_ALLOWED_HOSTS` can override this, but do so only on a trusted network).
+
+## 3. Memory and context
+
+The checkpoint is about 29 GiB, so experts are cached/streamed across VRAM, pinned host RAM and the checkpoint files:
+
+- **Chat / short context**: `--experts 0 --ram-experts 0` auto-sizes both caches from free VRAM and available RAM.
+- **200K context**: fp16 KV uses roughly 3.8 GiB. On a 14–16 GiB RAM machine, keep the default `--max-context 200000` with auto caches.
+- **Longer context**: up to 1M tokens fits a disk/mmap KV file (roughly 20 GiB at 1M). `XXQ_KV_MODE=disk` forces a disk KV file; the default `auto` picks RAM when it fits. Long prefills on a 6 GiB GPU are slow and read a lot of expert data from disk; 200K is the practical target.
+
+KV is fp16 with no extra quantization. Useful environment overrides: `XXQ_KV_MODE=ram|disk|mmap|auto`, `XXQ_KV_FILE=/path/kv.bin`, `XXQ_RAM_RESERVE_MB=N`, `XXQ_EXPERT_NO_ODIRECT=1` (buffered reads everywhere), `XXQ_EXPERT_ODIRECT_ALWAYS=1` (O_DIRECT also for short prefills). The launcher also preserves other `XXQ_*` engine/server settings.
+
+## 4. MTP speculative decoding
+
+```bash
+xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --mtp 1
+```
+
+For greedy requests (`temperature: 0`), the built-in MTP layer drafts tokens that are verified exactly against the target model, so accepted text is identical to non-speculative decoding. It helps most on high-acceptance workloads and can be slower when acceptance is low; the server pauses speculation automatically after low-acceptance batches. Non-greedy requests use ordinary decoding. Off by default because the benefit is prompt-dependent.
+
+## 5. Direct engine mode
+
+The engine also speaks a small line protocol, useful for scripts and tests:
+
+```bash
+xxq engine --serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --max-context 200000
+```
+
+It prints `READY <max_context> stop`, reads `GEN <max_new> [key=value ...] <ids,...>` / `STOP` / `QUIT`, and replies with `T <token>` lines followed by `DONE ...`. Most users should use `xxq serve`.
+
+## 6. Inspect the checkpoint
+
+```bash
+xxq info --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
+```
+
+Prints the detected sections, expert layout, PLE table and model config read from the original safetensors directory.
+
+## 7. Troubleshooting
+
+- **"engine binary not found"**: build with `make` first, or set `XXQ_ENGINE=/path/to/xxq-engine`.
+- **Out of memory at startup**: lower `--max-context`, pass `--experts 0 --ram-experts 0`, or close other GPU programs. A 6 GiB card needs roughly 3 GiB free for the engine's static allocations.
+- **Slow long prefills**: expected on small GPUs; the engine reads expert blocks from disk when they do not fit in VRAM/RAM caches. Keep the model directory on a fast local SSD, not a network mount.
+- **HTTP 401/403**: check `XXQ_API_KEY`/`--api-key` and `XXQ_ALLOWED_HOSTS`; loopback needs no key unless one was set.

@@ -1,7 +1,7 @@
 // Greedy speculative MTP test/benchmark: compares speculative token sequence/timing against the
 // ordinary target token loop on the same prompt, and reports draft acceptance/timing breakdown,
 // expert cache and disk-IO statistics, and per-token latency medians.
-// usage: xxq-test-mtp-spec <pack> <ids_file> <n_gen> <draft_w> <max_ctx> [experts] [ram_experts]
+// usage: xxq-test-mtp-spec <model_dir> <ids_file> <n_gen> <draft_w> <max_ctx> [experts] [ram_experts]
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -67,11 +67,11 @@ struct Res {
 int main(int argc, char** argv) {
     if (argc < 6) {
         std::fprintf(stderr,
-                     "usage: %s <pack> <ids_file> <n_gen> <draft_w> <max_ctx> [experts] [ram_experts]\n",
+                     "usage: %s <model_dir> <ids_file> <n_gen> <draft_w> <max_ctx> [experts] [ram_experts]\n",
                      argv[0]);
         return 2;
     }
-    std::string pack = argv[1], ids_path = argv[2];
+    std::string model_dir = argv[1], ids_path = argv[2];
     int ngen = std::atoi(argv[3]), draft_w = std::atoi(argv[4]);
     int64_t maxctx = std::atoll(argv[5]);
     int experts = argc > 6 ? std::atoi(argv[6]) : 0;
@@ -91,13 +91,13 @@ int main(int argc, char** argv) {
     if (prompt.empty()) { std::fprintf(stderr, "empty prompt\n"); return 2; }
     try {
         ModelWeights Wm;
-        Wm.open(pack);
+        Wm.open(model_dir);
         // Baseline target decode (no MTP).
         unsetenv("XXQ_MTP_SPEC");
         unsetenv("XXQ_MTP");
         Res base;
         if (mode != 2) {
-            GpuModel g(Wm, experts, maxctx, ram, "/dev/shm/mtp_spec_test_kv.bin");
+            GpuModel g(Wm, experts, maxctx, ram, "");
             g.reset();
             double t0 = now_s();
             std::vector<int64_t> bulk(prompt.begin(), prompt.end() - 1);
@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
         setenv("XXQ_MTP_SPEC", "1", 1);
         Res spec;
         if (mode != 1) {
-            GpuModel g(Wm, experts, maxctx, ram, "/dev/shm/mtp_spec_test_kv.bin");
+            GpuModel g(Wm, experts, maxctx, ram, "");
             g.reset();
             double t0 = now_s();
             std::vector<int64_t> bulk(prompt.begin(), prompt.end() - 1);

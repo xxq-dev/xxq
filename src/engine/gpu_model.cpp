@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <filesystem>
 #include <stdexcept>
 
 #include <cuda_runtime.h>
@@ -21,6 +23,17 @@
 #include "../quant/fp16.hpp"
 
 namespace xxq {
+
+static std::string default_kv_file() {
+    namespace fs = std::filesystem;
+    fs::path dir;
+    if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) dir = fs::path(x) / "xxq";
+    else if (const char* h = std::getenv("HOME"); h && *h) dir = fs::path(h) / ".cache" / "xxq";
+    else dir = fs::path(std::filesystem::temp_directory_path()) / "xxq";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return (dir / "kv.bin").string();
+}
 
 
 namespace {
@@ -260,7 +273,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         std::string kp = kv_path;
         if (kp.empty()) {
             const char* e = std::getenv("XXQ_KV_FILE");
-            kp = e ? e : "/tmp/opencode/xxq_kv.bin";
+            kp = e ? e : default_kv_file();
         }
         int cache_blocks = 8192;
         if (const char* e = std::getenv("XXQ_KV_CACHE_BLOCKS")) cache_blocks = std::atoi(e);
@@ -271,7 +284,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         if (mode == "auto") {
             const size_t avail = read_mem_available_bytes();
             if (ram_expert_slots > 0) {
-                const size_t ram_b = (size_t)ram_expert_slots * (size_t)W_.pack.expert_record_size;
+                const size_t ram_b = (size_t)ram_expert_slots * (size_t)W_.source.expert_record_size;
                 mode = (ram_b + kv_bytes + (2ull << 30) <= avail) ? "ram" : "disk";
             } else {
                 mode = (kv_bytes + (3ull << 30) + (256ull << 20) <= avail) ? "ram" : "disk";
@@ -301,19 +314,11 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         mtp_spec_ = false;
     }
     if (mtp_probe_ || mtp_spec_) {
-        const PackSection& msec = W_.pack.section("mtp");
+        const SectionMeta& msec = W_.source.section("mtp");
         mtp_size_ = (size_t)msec.size;
-        mtp_pack_off_ = msec.offset;
         cuda_ok(cudaMalloc(&mtp_dev_, mtp_size_), "cudaMalloc mtp section");
         vram_bytes_ += mtp_size_;
-        std::vector<uint8_t> mbuf(std::min<size_t>(mtp_size_, 8u << 20));
-        size_t done = 0;
-        while (done < mtp_size_) {
-            size_t n = std::min<size_t>(mbuf.size(), mtp_size_ - done);
-            W_.file.pread(mbuf.data(), n, mtp_pack_off_ + done);
-            cuda_ok(cudaMemcpy(mtp_dev_ + done, mbuf.data(), n, cudaMemcpyHostToDevice), "upload mtp");
-            done += n;
-        }
+        upload_section_to_vram("mtp", mtp_dev_, mtp_size_);
         if (mtp_probe_) {
             cuda_ok(cudaMalloc(&mtp_last_hidden_dev_, (size_t)H_ * D_ * sizeof(float)),
                      "cudaMalloc mtp hidden");
@@ -380,7 +385,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         vram_bytes_ += gbytes * 2;
     }
 
-    exp_record_size_ = W_.pack.expert_record_size;
+    exp_record_size_ = W_.source.expert_record_size;
     if (exp_record_size_ == 0) throw std::runtime_error("expert record size missing");
     if (exp_slots_ <= 0) {
         size_t free_b = 0, total_b = 0;
@@ -460,8 +465,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     cuda_ok(cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking), "cudaStreamCreate aux");
     cuda_ok(cudaEventCreateWithFlags(&route_kernel_ev_, cudaEventDisableTiming), "cudaEventCreate route");
     cuda_ok(cudaEventCreateWithFlags(&route_copy_ev_, cudaEventDisableTiming), "cudaEventCreate route copy");
-    if (!std::getenv("XXQ_EXPERT_NO_ODIRECT"))
-        odirect_fd_ = ::open(W_.file.path.c_str(), O_RDONLY | O_DIRECT);
+    if (!std::getenv("XXQ_EXPERT_NO_ODIRECT")) open_odirect_fds();
     cuda_ok(cudaHostAlloc(&route_pin_, 128, cudaHostAllocDefault), "cudaHostAlloc route staging");
     cuda_ok(cudaHostAlloc(&route_map_host_, 256, cudaHostAllocMapped), "cudaHostAlloc route mapped");
     cuda_ok(cudaHostGetDevicePointer((void**)&route_map_dev_, route_map_host_, 0), "route mapped devptr");
@@ -510,7 +514,8 @@ GpuModel::~GpuModel() {
     if (route_kernel_ev_) cudaEventDestroy(route_kernel_ev_);
     if (route_copy_ev_) cudaEventDestroy(route_copy_ev_);
     if (aux_stream_) cudaStreamDestroy(aux_stream_);
-    if (odirect_fd_ >= 0) ::close(odirect_fd_);
+    close_odirect_fds();
+    if (exp_bounce_) { free(exp_bounce_); exp_bounce_ = nullptr; exp_bounce_size_ = 0; }
     for (auto ev : expert_copy_ev_) if (ev) cudaEventDestroy(ev);
     if (route_map_host_) cudaFreeHost(route_map_host_);
     if (route_pin_) cudaFreeHost(route_pin_);
@@ -632,24 +637,98 @@ bool GpuModel::ensure_mtp_kv_registered(int64_t block_needed) {
     return true;
 }
 
+void GpuModel::upload_section_to_vram(const std::string& name, uint8_t* dev, size_t size) {
+    const SectionMeta& sec = W_.source.section(name);
+    (void)size;
+    std::vector<uint8_t> buf(8u << 20);
+    for (const auto& kv : sec.tensors) {
+        const TensorMeta& t = kv.second;
+        uint64_t done = 0;
+        while (done < t.size) {
+            const size_t n = (size_t)std::min<uint64_t>(buf.size(), t.size - done);
+            W_.source.read_at(t.src_file, buf.data(), n, t.src_offset + done);
+            cuda_ok(cudaMemcpy(dev + t.offset + done, buf.data(), n, cudaMemcpyHostToDevice),
+                     ("upload tensor " + t.name).c_str());
+            done += n;
+        }
+    }
+}
+
 void GpuModel::upload_sections() {
     auto upload = [&](const std::string& name, uint8_t** out_dev, size_t& out_size) {
-        const PackSection& sec = W_.pack.section(name);
+        const SectionMeta& sec = W_.source.section(name);
         out_size = (size_t)sec.size;
         cuda_ok(cudaMalloc(out_dev, out_size), ("cudaMalloc section " + name).c_str());
         vram_bytes_ += out_size;
-        std::vector<uint8_t> buf(std::min<size_t>(out_size, 8u << 20));
-        size_t done = 0;
-        while (done < out_size) {
-            size_t n = std::min<size_t>(buf.size(), out_size - done);
-            W_.file.pread(buf.data(), n, sec.offset + done);
-            cuda_ok(cudaMemcpy(*out_dev + done, buf.data(), n, cudaMemcpyHostToDevice),
-                     ("upload section " + name).c_str());
-            done += n;
-        }
+        upload_section_to_vram(name, *out_dev, out_size);
     };
     upload("dense", &dense_dev_, dense_size_);
     upload("lm_head", &lmhead_dev_, lmhead_size_);
+}
+
+void GpuModel::open_odirect_fds() {
+    close_odirect_fds();
+    const int n = W_.source.source_file_count();
+    odirect_fds_.assign((size_t)n, -1);
+    for (int i = 0; i < n; ++i) {
+        odirect_fds_[(size_t)i] =
+            ::open(W_.source.file_path(i).c_str(), O_RDONLY | O_DIRECT);
+    }
+}
+
+void GpuModel::close_odirect_fds() {
+    for (int& fd : odirect_fds_) {
+        if (fd >= 0) { ::close(fd); fd = -1; }
+    }
+}
+
+bool GpuModel::using_odirect() const {
+    for (int fd : odirect_fds_) if (fd >= 0) return true;
+    return false;
+}
+
+void GpuModel::load_expert_record(uint8_t* dst, int layer, int expert, bool use_direct) {
+    const ExpertBlock& b = W_.source.expert_block(layer, expert);
+    if (b.bytes == 0) throw std::runtime_error("expert source block missing");
+    const size_t need = (size_t)b.bytes + 8192;
+    if (!exp_bounce_ || exp_bounce_size_ < need) {
+        if (exp_bounce_) free(exp_bounce_);
+        void* p = nullptr;
+        if (posix_memalign(&p, 4096, (need + 4095) / 4096 * 4096) != 0)
+            throw std::runtime_error("expert bounce allocation failed");
+        exp_bounce_ = reinterpret_cast<uint8_t*>(p);
+        exp_bounce_size_ = (need + 4095) / 4096 * 4096;
+    }
+    bool done = false;
+    if (use_direct && b.file >= 0 && b.file < (int)odirect_fds_.size() &&
+        odirect_fds_[(size_t)b.file] >= 0) {
+        const uint64_t lo = b.offset & ~(uint64_t)4095;
+        const uint64_t hi = (b.offset + b.bytes + 4095) & ~(uint64_t)4095;
+        if (hi <= W_.source.file_size(b.file)) {
+            const size_t len = (size_t)(hi - lo);
+            size_t got = 0;
+            bool ok = true;
+            while (got < len) {
+                ssize_t r = ::pread(odirect_fds_[(size_t)b.file], exp_bounce_ + got, len - got,
+                                    (off_t)(lo + got));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                if (r == 0) { ok = false; break; }
+                got += (size_t)r;
+            }
+            if (ok) {
+                W_.source.remap_expert_block(dst, exp_bounce_ + (b.offset - lo));
+                done = true;
+            }
+        }
+    }
+    if (!done) {
+        W_.source.read_at(b.file, exp_bounce_, (size_t)b.bytes, b.offset);
+        W_.source.remap_expert_block(dst, exp_bounce_);
+    }
 }
 
 void GpuModel::alloc_state() {
@@ -821,7 +900,7 @@ float* GpuModel::alloc_f32(int n) {
 
 uint8_t* GpuModel::tensor_dev_ptr(const TensorRef& t) const {
     if (!t.valid) throw std::runtime_error("invalid tensor ref");
-    const PackSection& sec = W_.pack.section(t.section);
+    const SectionMeta& sec = W_.source.section(t.section);
     uint8_t* base = nullptr;
     if (t.section == "dense") base = dense_dev_;
     else if (t.section == "lm_head") base = lmhead_dev_;
@@ -835,7 +914,7 @@ const uint16_t* GpuModel::tensor_dev_u16(const TensorRef& t) const {
 }
 
 const uint16_t* GpuModel::exl3_ptr(const std::string& section, uint64_t abs_off) const {
-    const PackSection& sec = W_.pack.section(section);
+    const SectionMeta& sec = W_.source.section(section);
     uint8_t* base = nullptr;
     if (section == "dense") base = dense_dev_;
     else if (section == "lm_head") base = lmhead_dev_;
@@ -856,16 +935,7 @@ void GpuModel::reload_lmhead_vram() {
     if (lmhead_dev_ || lmhead_size_ == 0) return;
     cuda_ok(cudaMalloc(&lmhead_dev_, lmhead_size_), "cudaMalloc lmhead reload");
     vram_bytes_ += lmhead_size_;
-    const PackSection& sec = W_.pack.section("lm_head");
-    std::vector<uint8_t> buf(std::min<size_t>(lmhead_size_, 8u << 20));
-    size_t done = 0;
-    while (done < lmhead_size_) {
-        size_t n = std::min<size_t>(buf.size(), lmhead_size_ - done);
-        W_.file.pread(buf.data(), n, sec.offset + done);
-        cuda_ok(cudaMemcpy(lmhead_dev_ + done, buf.data(), n, cudaMemcpyHostToDevice),
-                 "upload lmhead reload");
-        done += n;
-    }
+    upload_section_to_vram("lm_head", lmhead_dev_, lmhead_size_);
 }
 
 void GpuModel::release_gpu_kv_mirror() {
@@ -947,30 +1017,6 @@ void GpuModel::init_ram_cache_meta() {
     for (int s = ram_slots_ - 1; s >= 0; --s) ram_free_.push_back(s);
 }
 
-void GpuModel::pread_expert_record(void* dst, size_t n, uint64_t off) {
-    const bool aligned = ((uintptr_t)dst % 4096 == 0) && (off % 4096 == 0) && (n % 4096 == 0);
-    if (odirect_fd_ >= 0 && aligned) {
-        size_t got = 0;
-        while (got < n) {
-            ssize_t r = ::pread(odirect_fd_, (char*)dst + got, n - got, (off_t)(off + got));
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EINVAL) {  // filesystem rejected O_DIRECT; fall back permanently
-                    ::close(odirect_fd_);
-                    odirect_fd_ = -1;
-                    W_.file.pread((char*)dst + got, n - got, off + got);
-                    return;
-                }
-                throw std::runtime_error(std::string("pack O_DIRECT pread failed: ") + strerror(errno));
-            }
-            if (r == 0) throw std::runtime_error("unexpected EOF in pack");
-            got += (size_t)r;
-        }
-        return;
-    }
-    W_.file.pread(dst, n, off);
-}
-
 void GpuModel::sync_expert_copies() {
     if (aux_stream_ && expert_copies_pending_) {
         cuda_ok(cudaStreamSynchronize(aux_stream_), "sync expert copies");
@@ -1020,9 +1066,10 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
     lru_push_front(slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
 
     auto tl0 = std::chrono::steady_clock::now();
-    const uint64_t off = W_.pack.expert_offset(layer, expert);
+    const ExpertBlock& blk = W_.source.expert_block(layer, expert);
     const size_t rec = (size_t)exp_record_size_;
     uint8_t* base = exp_cache_dev_ + (size_t)slot * rec;
+    const bool use_direct = using_odirect();
     const uint8_t* src = nullptr;
     if (ram_slots_ > 0) {
         int rslot = ram_map_[(size_t)midx];
@@ -1103,11 +1150,11 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
                     lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
                 }
                 uint8_t* rbuf = ram_cache_ + (size_t)rslot * rec;
-                pread_expert_record(rbuf, rec, off);
+                load_expert_record(rbuf, layer, expert, use_direct);
                 src = rbuf;
-                if (!in_prefill_ && odirect_fd_ < 0) {
-                    (void)::posix_fadvise(W_.file.fd, (off_t)off, (off_t)rec,
-                                          POSIX_FADV_DONTNEED);
+                if (!in_prefill_ && !use_direct) {
+                    (void)::posix_fadvise(W_.source.file_fd(blk.file), (off_t)blk.offset,
+                                          (off_t)blk.bytes, POSIX_FADV_DONTNEED);
                 }
             }
         }
@@ -1125,7 +1172,7 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
         }
         uint8_t* pin = pin_ring_ + (size_t)ps * rec;
         if (src) std::memcpy(pin, src, rec);
-        else pread_expert_record(pin, rec, off);
+        else load_expert_record(pin, layer, expert, use_direct);
         cuda_ok(cudaMemcpyAsync(base, pin, rec, cudaMemcpyHostToDevice, aux_stream_),
                  "copy expert record async");
         cuda_ok(cudaEventRecord(pin_ring_ev_[(size_t)ps], aux_stream_), "record pin ring event");
@@ -1143,8 +1190,9 @@ void GpuModel::drop_page_cache_for_ram_keys() {
     for (int key = 0; key < (int)ram_map_.size(); ++key) {
         const bool hot = ram_map_[(size_t)key] >= 0 || exp_map_[(size_t)key] >= 0;
         if (!hot) continue;
-        const uint64_t off = W_.pack.expert_offset(key / E, key % E);
-        (void)::posix_fadvise(W_.file.fd, (off_t)off, (off_t)rec, POSIX_FADV_DONTNEED);
+        const ExpertBlock& blk = W_.source.expert_block(key / E, key % E);
+        (void)::posix_fadvise(W_.source.file_fd(blk.file), (off_t)blk.offset,
+                              (off_t)blk.bytes, POSIX_FADV_DONTNEED);
     }
 }
 
@@ -1172,11 +1220,12 @@ void GpuModel::ple_prefetch_async(int64_t token) {
                         W_.ple.aux.head_vocab_sizes.data(), cfg.eos_token_id, uids);
     for (int h = 0; h < 16 && h < (int)uids.size(); ++h) {
         const int64_t uid = uids[(size_t)h];
-        const uint64_t shard = (uint64_t)uid / W_.pack.ple_rows_per_shard;
-        const uint64_t row = (uint64_t)uid % W_.pack.ple_rows_per_shard;
-        const uint64_t off = W_.pack.ple_row_offset((int)shard, row);
+        const uint64_t shard = (uint64_t)uid / W_.source.ple_rows_per_shard;
+        const uint64_t row = (uint64_t)uid % W_.source.ple_rows_per_shard;
+        const uint64_t off = W_.source.ple_row_offset((int)shard, row);
         const uint64_t page = off & ~(uint64_t)4095;
-        (void)::posix_fadvise(W_.file.fd, (off_t)page, 4096, POSIX_FADV_WILLNEED);
+        (void)::posix_fadvise(W_.source.file_fd(W_.source.ple_file), (off_t)page, 4096,
+                              POSIX_FADV_WILLNEED);
     }
 }
 
@@ -1185,20 +1234,21 @@ void GpuModel::ple_prepare_emb(int64_t token, float* emb_dev) {
     const int head_dim = 128;
     const int num_heads = 16;
     const int ple_dim = cfg.ple_embed_dim;
-    if (W_.pack.ple_row_bytes != 66) throw std::runtime_error("PLE row bytes changed");
+    if (W_.source.ple_row_bytes != 66) throw std::runtime_error("PLE row bytes changed");
     int64_t hist[3] = {ple_ids_[0], ple_ids_[1], token};
     std::vector<int64_t> uids;
     ngram::compute_uids(hist, cfg.ngram_size, cfg.heads_per_ngram,
                         W_.ple.aux.layer_multipliers.data(), W_.ple.aux.head_offsets.data(),
                         W_.ple.aux.head_vocab_sizes.data(), cfg.eos_token_id, uids);
-    std::vector<uint16_t> words(W_.pack.ple_row_bytes / 2);
+    std::vector<uint16_t> words(W_.source.ple_row_bytes / 2);
     std::vector<float> emb((size_t)ple_dim);
     std::vector<uint16_t> row_bits;
     for (int h = 0; h < num_heads; ++h) {
         int64_t uid = uids[h];
-        uint64_t shard = (uint64_t)uid / W_.pack.ple_rows_per_shard;
-        uint64_t row = (uint64_t)uid % W_.pack.ple_rows_per_shard;
-        W_.file.pread(words.data(), words.size() * 2, W_.pack.ple_row_offset((int)shard, row));
+        uint64_t shard = (uint64_t)uid / W_.source.ple_rows_per_shard;
+        uint64_t row = (uint64_t)uid % W_.source.ple_rows_per_shard;
+        W_.source.read_at(W_.source.ple_file, words.data(), words.size() * 2,
+                          W_.source.ple_row_offset((int)shard, row));
         ngram::decode_row(words.data(), W_.ple.aux.head_bias.data() + (size_t)h * head_dim, head_dim, 4,
                           row_bits);
         for (int d = 0; d < head_dim; ++d) emb[(size_t)h * head_dim + d] = f16_to_f32(row_bits[d]);
@@ -1521,7 +1571,7 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
     std::memcpy(rw, reinterpret_cast<const char*>(route_map_host_) + 64, K * sizeof(float));
     if (sel_out) sel_out->assign(sel, sel + K);
 
-    const ExpertLayout& L = W_.pack.layout;
+    const ExpertLayout& L = W_.source.layout;
     const int kt_gu = H / 16, nt_gu = I / 16;
     const int kt_d = I / 16, nt_d = H / 16;
     uint8_t* bases[64];
@@ -1653,7 +1703,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
     gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy, m, sdown, false);
 
     cuda_ok(cudaEventSynchronize(route_copy_ev_), "verify route sync");
-    const ExpertLayout& L = W_.pack.layout;
+    const ExpertLayout& L = W_.source.layout;
     const int kt_gu = H / 16, nt_gu = I / 16;
     const int kt_d = I / 16, nt_d = H / 16;
     std::vector<uint8_t*> bases((size_t)m * K);
@@ -1884,7 +1934,7 @@ void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_de
     const int head_dim = 128;
     const int num_heads = 16;
     const int ple_dim = cfg.ple_embed_dim;
-    const int row_bytes = (int)W_.pack.ple_row_bytes;
+    const int row_bytes = (int)W_.source.ple_row_bytes;
     if (row_bytes != 66) throw std::runtime_error("PLE row bytes changed");
     std::vector<float> host((size_t)m * ple_dim);
     std::vector<int64_t> a_ids((size_t)m * num_heads);
@@ -1910,9 +1960,9 @@ void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_de
         std::vector<uint64_t> offs((size_t)total_rows);
         for (int i = 0; i < total_rows; ++i) {
             const int64_t uid = a_ids[(size_t)i];
-            const uint64_t shard = (uint64_t)uid / W_.pack.ple_rows_per_shard;
-            const uint64_t row = (uint64_t)uid % W_.pack.ple_rows_per_shard;
-            offs[(size_t)i] = W_.pack.ple_row_offset((int)shard, row);
+            const uint64_t shard = (uint64_t)uid / W_.source.ple_rows_per_shard;
+            const uint64_t row = (uint64_t)uid % W_.source.ple_rows_per_shard;
+            offs[(size_t)i] = W_.source.ple_row_offset((int)shard, row);
         }
         struct io_uring ring;
         constexpr unsigned kQDepth = 1024;
@@ -1925,7 +1975,8 @@ void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_de
                 struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
                 if (!sqe) break;
                 uint8_t* dst = reinterpret_cast<uint8_t*>(rows.data()) + (size_t)submitted * row_bytes;
-                io_uring_prep_read(sqe, W_.file.fd, dst, row_bytes, (off_t)offs[(size_t)submitted]);
+                io_uring_prep_read(sqe, W_.source.file_fd(W_.source.ple_file), dst, row_bytes,
+                                   (off_t)offs[(size_t)submitted]);
                 io_uring_sqe_set_data64(sqe, (uint64_t)submitted);
                 submitted++;
             }
@@ -1946,10 +1997,10 @@ void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_de
         std::vector<uint16_t> words((size_t)row_bytes / 2);
         for (int i = 0; i < total_rows; ++i) {
             const int64_t uid = a_ids[(size_t)i];
-            const uint64_t shard = (uint64_t)uid / W_.pack.ple_rows_per_shard;
-            const uint64_t row = (uint64_t)uid % W_.pack.ple_rows_per_shard;
-            W_.file.pread(words.data(), (size_t)row_bytes,
-                          W_.pack.ple_row_offset((int)shard, row));
+            const uint64_t shard = (uint64_t)uid / W_.source.ple_rows_per_shard;
+            const uint64_t row = (uint64_t)uid % W_.source.ple_rows_per_shard;
+            W_.source.read_at(W_.source.ple_file, words.data(), (size_t)row_bytes,
+                              W_.source.ple_row_offset((int)shard, row));
         }
     }
     std::vector<uint16_t> row_bits;
@@ -2345,7 +2396,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     cuda_ok(cudaMemcpyAsync(sel_assign_dev, hassign.data(), (size_t)m * K * 4,
                             cudaMemcpyHostToDevice, 0), "moe sel assign h2d");
 
-    const ExpertLayout& L = W_.pack.layout;
+    const ExpertLayout& L = W_.source.layout;
     const int kt_gu = H / 16, nt_gu = I / 16;
     const int kt_d = I / 16, nt_d = H / 16;
     float* gate_rows = alloc_f32((size_t)total_assign * I);
@@ -2471,9 +2522,9 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         (std::getenv("XXQ_EXPERT_PREFILL_BUFFERED") != nullptr ||
          (total_new <= 32768 && std::getenv("XXQ_EXPERT_ODIRECT_ALWAYS") == nullptr));
     if (buffered_prefill) {
-        if (odirect_fd_ >= 0) { ::close(odirect_fd_); odirect_fd_ = -1; }
-    } else if (odirect_fd_ < 0 && !std::getenv("XXQ_EXPERT_NO_ODIRECT")) {
-        odirect_fd_ = ::open(W_.file.path.c_str(), O_RDONLY | O_DIRECT);
+        close_odirect_fds();
+    } else if (!using_odirect() && !std::getenv("XXQ_EXPERT_NO_ODIRECT")) {
+        open_odirect_fds();
     }
     // Any prompt that would cross the GPU KV mirror starts directly in long-chunk mode (the mirror is
     // unused at that final context), avoiding a separate tiny short-chunk expert sweep.
@@ -2709,10 +2760,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     if (!std::getenv("XXQ_EXPERT_ODIRECT_ALWAYS")) {
         // After prefill, decode expert misses use buffered reads so the OS page cache becomes a
         // third (clean, reclaimable) expert tier: repeated misses become memory reads with no SSD I/O.
-        if (odirect_fd_ >= 0) {
-            ::close(odirect_fd_);
-            odirect_fd_ = -1;
-        }
+        close_odirect_fds();
         std::fprintf(stderr, "[xxq] expert reads: buffered decode (page-cache expert tier)\n");
         drop_page_cache_for_ram_keys();
     }

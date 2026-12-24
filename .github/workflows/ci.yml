@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git make g++ liburing-dev python3
+      - uses: actions/checkout@v4
+      - name: Build engine and tests
+        run: |
+          export CUDA_HOME=/usr/local/cuda
+          make -j"$(nproc)" CUDA_ARCH="80 89"
+          make -j"$(nproc)" CUDA_ARCH="80 89" tests
+          ./build/xxq-engine --version
+          ./build/xxq-info --version
+      - name: Check launcher and Python server (standard library only)
+        run: |
+          ./xxq version
+          cd server
+          python3 -c "import serve.server; print('xxq server import ok')"
+      - name: Assemble release folder and verify checksums
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          XXQ_REPO="$GITHUB_REPOSITORY" scripts/package-release.sh "$VERSION" dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)

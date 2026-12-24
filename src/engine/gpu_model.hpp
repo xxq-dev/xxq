@@ -138,7 +138,6 @@ private:
     bool mtp_probe_ = false;
     uint8_t* mtp_dev_ = nullptr;
     size_t mtp_size_ = 0;
-    uint64_t mtp_pack_off_ = 0;
     int mtp_state_idx_ = -1;
     bool skip_kv_write_ = false;
     float* mtp_last_hidden_dev_ = nullptr;
@@ -230,7 +229,9 @@ private:
     cudaStream_t aux_stream_ = nullptr;
     cudaEvent_t route_kernel_ev_ = nullptr;
     cudaEvent_t route_copy_ev_ = nullptr;
-    int odirect_fd_ = -1;
+    std::vector<int> odirect_fds_;
+    uint8_t* exp_bounce_ = nullptr;
+    size_t exp_bounce_size_ = 0;
     uint8_t* route_pin_ = nullptr;  // 64 B pinned host buffer for router sel+weights
     void* route_map_host_ = nullptr;   // 256 B mapped pinned router output + completion flag
     uint8_t* route_map_dev_ = nullptr;
@@ -258,6 +259,11 @@ private:
     int64_t pref_kv_cap_ = 0;
 
     void upload_sections();
+    void upload_section_to_vram(const std::string& name, uint8_t* dev, size_t size);
+    void open_odirect_fds();
+    void close_odirect_fds();
+    bool using_odirect() const;
+    void load_expert_record(uint8_t* dst, int layer, int expert, bool use_direct);
     void alloc_state();
     float* alloc_f32(int n);
     uint8_t* tensor_dev_ptr(const TensorRef& t) const;
@@ -266,7 +272,6 @@ private:
     uint8_t* expert_slot_base(int layer, int expert);
     void sync_expert_copies();
     void finish_expert_copies(int layer_idx);
-    void pread_expert_record(void* dst, size_t n, uint64_t off);
     void init_expert_cache_meta();
     void init_ram_cache_meta();
     void gemv_exl3_ptrs(const uint16_t* tr, const uint16_t* suh, const uint16_t* svh, int kt, int nt,

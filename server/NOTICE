@@ -1,0 +1,11 @@
+The Python HTTP/API server under server/ is derived from Strata (https://github.com/Niko1221/Strata),
+Copyright (c) Strata contributors, distributed under the MIT License (see server/LICENSE.strata).
+Modified for xxq: branding/logging renamed to xxq, the --engine xxq alias and XXQ_* environment variables
+added, a small branded start page, and an optional pure-Python Qwen35 tokenizer fallback.
+
+Bundled third-party libraries (server/vendor/):
+- Jinja2 3.1.6, Copyright (c) 2007 Pallets, BSD-3-Clause (server/vendor/LICENSES/jinja2.txt)
+- MarkupSafe 3.0.4, Copyright (c) 2010 by the Pallets team, BSD-3-Clause (server/vendor/LICENSES/markupsafe.txt)
+
+The Qwen4 chat template (server/chat_template.jinja) comes from Strata's Qwen4 compatibility
+template, included under the same MIT license (server/LICENSE.strata).

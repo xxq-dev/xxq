@@ -1,0 +1,78 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git make g++ liburing-dev python3
+      - uses: actions/checkout@v4
+      - name: Check version
+        id: meta
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            TAG="${GITHUB_REF_NAME#v}"
+            if [ "$TAG" != "$VERSION" ]; then
+              echo "tag v$TAG does not match VERSION ($VERSION)" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Packaging xxq $VERSION for CUDA 12.9 (sm_80, sm_86, sm_89, sm_90, sm_100, sm_120)"
+      - name: Build portable binaries
+        run: |
+          export CUDA_HOME=/usr/local/cuda
+          make -j"$(nproc)" CUDA_ARCH="80 86 89 90 100 120"
+          make -j"$(nproc)" CUDA_ARCH="80 86 89 90 100 120" tests
+      - name: Assemble release files
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          XXQ_REPO="$GITHUB_REPOSITORY" scripts/package-release.sh "$VERSION" dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          repo="$GITHUB_REPOSITORY"
+          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --repo "$repo" --clobber
+          else
+            gh release create "$tag" dist/* --repo "$repo" --target "$GITHUB_SHA" \
+              --title "xxq $VERSION" --generate-notes
+          fi
+          gh release view "$tag" --repo "$repo" --json url,assets

@@ -1,10 +1,10 @@
 build/
+dist/
 *.o
 *.so
 *.a
+*.tar.gz
 __pycache__/
+*.pyc
 .venv/
-experiments/raw/
-experiments/*.bin
-experiments/out/
-tokenizer_qwen4/
+*.bin

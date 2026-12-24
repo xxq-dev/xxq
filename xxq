@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""xxq launcher: runs the native engine directly or starts the xxq HTTP/API server."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent
+
+
+def _read_version() -> str:
+    for p in (ROOT / "VERSION", ROOT.parent / "VERSION"):
+        try:
+            v = p.read_text(encoding="utf-8").strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    return "dev"
+
+
+VERSION = _read_version()
+
+
+def die(msg: str) -> "None":
+    sys.stderr.write(f"xxq: {msg}\n")
+    raise SystemExit(1)
+
+
+def find_engine(explicit: str | None) -> Path:
+    cands: list[Path] = []
+    if explicit:
+        cands.append(Path(explicit))
+    if os.environ.get("XXQ_ENGINE"):
+        cands.append(Path(os.environ["XXQ_ENGINE"]))
+    cands += [
+        ROOT / "build" / "xxq-engine",
+        ROOT / "build" / "xxq",
+        ROOT / "bin" / "xxq-engine",
+        ROOT / "xxq-engine",
+    ]
+    for p in cands:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p.resolve()
+    die("engine binary not found. Build it first (see docs/BUILD.md), or set XXQ_ENGINE=/path/to/xxq-engine")
+
+
+def find_server_dir() -> Path:
+    for p in (ROOT / "server", ROOT.parent / "server"):
+        if (p / "serve" / "server.py").is_file():
+            return p.resolve()
+    die("Python server files not found next to xxq (expected server/serve/server.py)")
+
+
+def python_ok(py: str) -> bool:
+    try:
+        r = subprocess.run(
+            [py, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def ensure_python() -> str:
+    # The HTTP server needs only the Python standard library (Jinja2/MarkupSafe are vendored).
+    env_py = os.environ.get("XXQ_PYTHON")
+    if env_py:
+        if not python_ok(env_py):
+            die(f"XXQ_PYTHON={env_py} is not a working Python 3.10+ interpreter")
+        return env_py
+    for cand in (shutil.which("python3"), shutil.which("python")):
+        if cand and python_ok(cand):
+            return cand
+    die("Python 3.10+ is required for `xxq serve` (no extra packages needed). Install python3 or set XXQ_PYTHON.")
+
+
+def looks_like_model(p: Path) -> bool:
+    return ((p / "config.json").is_file()
+            and (p / "ngram_embedding.safetensors").is_file()
+            and ((p / "model.safetensors.index.json").is_file() or (p / "model.safetensors").is_file()))
+
+
+def find_model_dir(explicit: str | None) -> tuple[Path | None, str]:
+    if explicit:
+        return Path(explicit).expanduser().resolve(), "--model"
+    env = os.environ.get("XXQ_MODEL")
+    if env:
+        return Path(env).expanduser().resolve(), "XXQ_MODEL"
+    leaf = "Qwen4-35B-A3B-EXL3-v3-24GB"
+    for p in (Path.cwd(), Path.cwd() / leaf, Path.home() / "models" / leaf, Path.home() / leaf):
+        if looks_like_model(p):
+            return p.resolve(), "auto-detected"
+    return None, ""
+
+
+def cache_dir() -> Path:
+    if os.environ.get("XDG_CACHE_HOME"):
+        base = Path(os.environ["XDG_CACHE_HOME"])
+    elif os.environ.get("HOME"):
+        base = Path(os.environ["HOME"]) / ".cache"
+    else:
+        base = Path(os.environ.get("TMPDIR", "/tmp")) / "xxq-cache"
+    p = base / "xxq"
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        p.chmod(0o700)
+    except OSError:
+        pass
+    return p
+
+
+def ensure_tokenizer(py: str, server_dir: Path, model_dir: Path, cache: Path) -> Path:
+    tok_src = model_dir / "tokenizer.json"
+    if not tok_src.is_file():
+        die(f"tokenizer.json not found in model directory {model_dir}")
+    builder = server_dir / "build_tokenizer.py"
+    template = server_dir / "chat_template.jinja"
+    stamp = hashlib.sha256()
+    st = tok_src.stat()
+    stamp.update(f"{tok_src}:{st.st_size}:{st.st_mtime_ns}".encode())
+    stamp.update(template.read_bytes())
+    for extra in (builder, model_dir / "config.json"):
+        try:
+            stamp.update(extra.read_bytes())
+        except OSError:
+            pass
+    digest = stamp.hexdigest()[:16]
+    out = cache / "tokenizer"
+    marker = out / ".stamp"
+    if not (out / "vocab.json").is_file() or not marker.is_file() or marker.read_text().strip() != digest:
+        out.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            [py, str(builder), "--model-dir", str(model_dir), "--template", str(template), "--out", str(out)],
+            stdout=subprocess.DEVNULL,
+        )
+        if r.returncode != 0:
+            die("could not build the tokenizer cache from tokenizer.json (see error above)")
+        marker.write_text(digest + "\n")
+    return out
+
+
+def cmd_serve(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="xxq serve", description="Start the xxq OpenAI/Anthropic compatible HTTP server.")
+    ap.add_argument("--model", "-m",
+                    help="model directory (Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB); defaults to $XXQ_MODEL, "
+                         "then the current directory, ./Qwen4-35B-A3B-EXL3-v3-24GB or ~/models/Qwen4-35B-A3B-EXL3-v3-24GB")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8097)
+    ap.add_argument("--max-context", type=int, default=200000)
+    ap.add_argument("--experts", type=int, default=0, help="VRAM expert cache slots (0 = auto)")
+    ap.add_argument("--ram-experts", type=int, default=0, help="pinned RAM expert cache slots (0 = auto)")
+    ap.add_argument("--kv-file", default="", help="KV file path used by disk/mmap KV backends")
+    ap.add_argument("--gpu-kv-tokens", type=int, default=-1)
+    ap.add_argument("--mtp", nargs="?", const=1, type=int, default=0, help="greedy MTP draft width (1 = recommended)")
+    ap.add_argument("--engine", help="path to xxq-engine binary")
+    ap.add_argument("--api-key", default="", help="optional API key (also read from XXQ_API_KEY)")
+    a = ap.parse_args(argv)
+
+    model_dir, model_src = find_model_dir(a.model)
+    if model_dir is None:
+        die("no model specified. Pass --model /path/to/Qwen4-35B-A3B-EXL3-v3-24GB or set XXQ_MODEL.\n"
+            "Download the model with: hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB --local-dir ~/models/Qwen4-35B-A3B-EXL3-v3-24GB")
+    if not looks_like_model(model_dir):
+        die(f"{model_dir} is not a complete original EXL3 model directory "
+            "(need config.json, model*-*.safetensors/index, ngram_embedding.safetensors)")
+    if model_src == "auto-detected":
+        sys.stderr.write(f"xxq: using auto-detected model {model_dir}\n")
+
+    engine = find_engine(a.engine)
+    server_dir = find_server_dir()
+    py = ensure_python()
+    cache = cache_dir()
+    tokenizer_dir = ensure_tokenizer(py, server_dir, model_dir, cache)
+
+    if a.kv_file:
+        kv_path = Path(a.kv_file).expanduser().resolve()
+        kv_path.parent.mkdir(parents=True, exist_ok=True)
+        kv_file = str(kv_path)
+    else:
+        kv_file = str(cache / "kv.bin")
+    args = [
+        "--model", str(model_dir),
+        "--max-context", str(a.max_context),
+        "--experts", str(a.experts),
+        "--ram-experts", str(a.ram_experts),
+        "--kv-file", kv_file,
+    ]
+    if a.gpu_kv_tokens >= 0:
+        args += ["--gpu-kv-tokens", str(a.gpu_kv_tokens)]
+    if a.mtp > 0:
+        args += ["--mtp", str(a.mtp)]
+
+    cfg = {
+        "exe": str(engine),
+        "args": args,
+        "cwd": str(ROOT),
+        "tokenizer": str(tokenizer_dir),
+        "model_name": "qwen4-35b-a3b-xxq",
+        "arch": "qwen4",
+        "xxq_engine": True,
+        "host": a.host,
+        "port": a.port,
+        "mtp": a.mtp > 0,
+    }
+    api_key = a.api_key or os.environ.get("XXQ_API_KEY", "")
+    if api_key:
+        cfg["api_key"] = api_key
+
+    tag = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:12]
+    cfg_path = cache / f"serve-{tag}.json"
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+    try:
+        cfg_path.chmod(0o600)
+    except OSError:
+        pass
+
+    env = dict(os.environ)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env["XXQ_KV_MODE"] = env.get("XXQ_KV_MODE", "auto")
+    cmd = [py, "-m", "serve.server", "--engine", "xxq", "--config", str(cfg_path), "--port", str(a.port)]
+    sys.stderr.write(f"xxq {VERSION}: serving {model_dir.name} on http://{a.host}:{a.port}/v1"
+                     f" (context {a.max_context}, MTP {'on' if a.mtp else 'off'})\n")
+    if a.host not in ("127.0.0.1", "localhost", "::1"):
+        sys.stderr.write("xxq: warning: non-loopback host without TLS exposes the API on the network\n")
+    os.chdir(server_dir)
+    os.execvpe(cmd[0], cmd, env)
+    return 0
+
+
+def cmd_engine(argv: list[str]) -> int:
+    engine = find_engine(None)
+    os.execv(str(engine), [str(engine)] + argv)
+    return 0
+
+
+def cmd_info(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="xxq info")
+    ap.add_argument("--model", "-m", default=os.environ.get("XXQ_MODEL"))
+    a = ap.parse_args(argv)
+    if not a.model:
+        die("no model specified (--model or XXQ_MODEL)")
+    for tool in (ROOT / "build" / "xxq-info", ROOT / "xxq-info", ROOT / "bin" / "xxq-info"):
+        if tool.is_file():
+            return subprocess.call([str(tool), str(Path(a.model).expanduser().resolve())])
+    die("xxq-info binary not found; build the engine first (see docs/BUILD.md)")
+
+
+def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "serve":
+        return cmd_serve(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "engine":
+        return cmd_engine(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "info":
+        return cmd_info(sys.argv[2:])
+    if len(sys.argv) == 2 and sys.argv[1] in ("--version", "version"):
+        print(f"xxq {VERSION}")
+        return 0
+    print(
+        "usage: xxq serve --model DIR [options]\n"
+        "       xxq engine [engine options]\n"
+        "       xxq info --model DIR\n"
+        "       xxq version\n"
+        "\n"
+        "Run 'xxq serve --help' for server options.",
+        file=sys.stderr if len(sys.argv) > 1 else sys.stdout,
+    )
+    return 0 if len(sys.argv) == 1 else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

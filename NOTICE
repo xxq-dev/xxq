@@ -1,0 +1,15 @@
+xxq is distributed under the MIT License (see LICENSE).
+
+The Python HTTP/API server under server/ is derived from Strata
+(https://github.com/Niko1221/Strata) under the MIT License (server/LICENSE.strata); see server/NOTICE
+for the modifications and bundled components.
+
+Bundled third-party Python libraries (server/vendor/):
+- Jinja2 (BSD-3-Clause): server/vendor/LICENSES/jinja2.txt
+- MarkupSafe (BSD-3-Clause): server/vendor/LICENSES/markupsafe.txt
+
+The Qwen4 chat template (server/chat_template.jinja) comes from Strata's Qwen4 compatibility
+template, under the same MIT license.
+
+The model weights are not included. Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB is distributed under
+Apache-2.0 by its publisher; Qwen4 is by the Qwen team.

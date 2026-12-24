@@ -1,5 +1,6 @@
-// xxq engine daemon / xxq external engine protocol server.
-// usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N] [--mtp W] [--seed N]
+// xxq engine daemon (line protocol spoken by the xxq HTTP server).
+// usage: xxq-engine --serve --model <model_dir> [--max-context N] [--experts N]
+//        [--ram-experts N] [--kv-file PATH] [--mtp W] [--gpu-kv-tokens N]
 // Protocol: prints READY <max_context> stop; reads GEN <max_new> [key=value ...] <ids,ids,...>
 // and STOP / QUIT; streams T <id> lines then DONE <...>.
 #include <algorithm>
@@ -23,6 +24,9 @@
 
 #include "../src/engine/gpu_model.hpp"
 
+#ifndef XXQ_VERSION_STR
+#define XXQ_VERSION_STR "dev"
+#endif
 using namespace xxq;
 
 namespace {
@@ -184,19 +188,37 @@ static int sample_token(std::vector<float>& logits, const Sampling& st, const st
 
 }  // namespace
 
+static void print_usage(const char* argv0) {
+    std::fprintf(stderr,
+        "usage: %s --serve --model <model_dir> [options]\n"
+        "\n"
+        "options:\n"
+        "  --model DIR          Mia-AiLab Qwen4-35B-A3B-EXL3-v3 directory (safetensors + tokenizer)\n"
+        "  --max-context N      context capacity in tokens (default 200000)\n"
+        "  --experts N          VRAM expert cache slots, 0 = auto (default 0)\n"
+        "  --ram-experts N      pinned RAM expert cache slots, 0 = auto (default 0)\n"
+        "  --kv-file PATH       KV file used when the KV backend is disk/mmap (default: cache dir)\n"
+        "  --gpu-kv-tokens N    GPU KV mirror tokens (default auto, max 8192)\n"
+        "  --mtp W              greedy speculative decoding draft width (default 0 = off)\n"
+        "  --version            print version and exit\n",
+        argv0);
+}
+
 int main(int argc, char** argv) {
     bool serve = false;
-    std::string pack_dir;
-    int64_t max_context = 4096;
-    int experts = 512;
-    int ram_experts = 2048;
+    std::string model_dir;
+    int64_t max_context = 200000;
+    int experts = 0;
+    int ram_experts = 0;
     int mtp_width = 0;
     std::string kv_file;
     int gpu_kv_tokens = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
+        if (a == "--version") { std::printf("xxq-engine " XXQ_VERSION_STR "\n"); return 0; }
         if (a == "--serve") serve = true;
-        else if (a == "--pack" && i + 1 < argc) pack_dir = argv[++i];
+        else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--max-context" && i + 1 < argc) max_context = std::atoll(argv[++i]);
         else if (a == "--experts" && i + 1 < argc) experts = std::atoi(argv[++i]);
         else if (a == "--ram-experts" && i + 1 < argc) ram_experts = std::atoi(argv[++i]);
@@ -204,17 +226,18 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-kv-tokens" && i + 1 < argc) gpu_kv_tokens = std::atoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) mtp_width = std::atoi(argv[++i]);
         else {
-            std::fprintf(stderr, "xxq: unknown argument %s\n", a.c_str());
+            std::fprintf(stderr, "xxq-engine: unknown argument %s\n", a.c_str());
+            print_usage(argv[0]);
             return 2;
         }
     }
-    if (!serve || pack_dir.empty()) {
-        std::fprintf(stderr, "usage: xxq --serve --pack <pack_dir> [--max-context N] [--experts N] [--mtp W]\n");
+    if (!serve || model_dir.empty()) {
+        print_usage(argv[0]);
         return 2;
     }
     try {
         ModelWeights W;
-        W.open(pack_dir);
+        W.open(model_dir);
         if (gpu_kv_tokens >= 0) {
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%d", gpu_kv_tokens);
@@ -251,7 +274,7 @@ int main(int argc, char** argv) {
         });
         reader.detach();  // never joinable: unwind on a generation exception must not std::terminate
 
-        std::printf("INFO engine=xxq-0.2 kv=disk-fp16 expert_slots=%d ram_expert_slots=%d mtp=%d images=0\n",
+        std::printf("INFO engine=xxq-" XXQ_VERSION_STR " kv=fp16 expert_slots=%d ram_expert_slots=%d mtp=%d images=0\n",
                     model.expert_cache_slots(), ram_experts,
                     (model.mtp_spec_enabled() && mtp_width > 0) ? mtp_width : 0);
         std::printf("READY %lld stop\n", (long long)max_context);

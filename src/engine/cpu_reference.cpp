@@ -127,7 +127,7 @@ std::vector<float> load_half_vec(const ModelWeights& W, const TensorRef& t, int 
     if (!t.valid) throw std::runtime_error("missing tensor for load_half_vec");
     int n = expected >= 0 ? expected : (int)(t.size / 2);
     if ((uint64_t)n * 2 != t.size) throw std::runtime_error("tensor size mismatch: " + t.name);
-    auto raw = W.file.read(t.offset, t.size);
+    auto raw = W.source.read_at(t.src_file, t.src_offset, t.size);
     std::vector<float> v(n);
     const uint16_t* h = reinterpret_cast<const uint16_t*>(raw.data());
     if (t.dtype == "F16") {
@@ -149,7 +149,7 @@ std::vector<float> tensor_matvec2d(const ModelWeights& W, const TensorRef& t, co
     if (t.shape.size() != 2) throw std::runtime_error("matvec tensor not 2-D: " + t.name);
     int nout = (int)t.shape[0], nin = (int)t.shape[1];
     if ((int)x.size() != nin) throw std::runtime_error("matvec input size mismatch: " + t.name);
-    auto raw = W.file.read(t.offset, t.size);
+    auto raw = W.source.read_at(t.src_file, t.src_offset, t.size);
     std::vector<float> y(nout);
     if (t.dtype == "F16" || t.dtype == "BF16") {
         const uint16_t* w = reinterpret_cast<const uint16_t*>(raw.data());
@@ -210,9 +210,9 @@ Exl3Loaded load_exl3_data(const ModelWeights& W, const Exl3Ref& r) {
     d.n_out = r.n_out;
     if (d.n_in % 128 != 0 || d.n_out % 128 != 0)
         throw std::runtime_error("EXL3 dims must be multiples of 128");
-    d.tr = W.file.read(r.trellis_off, r.trellis_bytes());
-    d.su = W.file.read(r.suh_off, r.suh_bytes());
-    d.sv = W.file.read(r.svh_off, r.svh_bytes());
+    d.tr = W.source.read_at(r.src_file, r.src_trellis_off, r.trellis_bytes());
+    d.su = W.source.read_at(r.src_file, r.src_suh_off, r.suh_bytes());
+    d.sv = W.source.read_at(r.src_file, r.src_svh_off, r.svh_bytes());
     return d;
 }
 
@@ -453,7 +453,7 @@ void ple_forward(const ModelWeights& W, CpuRefPleState& state,
     const int K = 4;  // trellis row K from cfg: row_bytes 66 => (33-1)*16/128 = 4
     if (num_heads != 16 || ple_dim != num_heads * head_dim)
         throw std::runtime_error("PLE head geometry mismatch");
-    if (W.pack.ple_row_bytes != 66) throw std::runtime_error("PLE unsupported row bytes");
+    if (W.source.ple_row_bytes != 66) throw std::runtime_error("PLE unsupported row bytes");
 
     int64_t hist[3] = {state.ids[0], state.ids[1], token};
     std::vector<int64_t> uids;
@@ -462,12 +462,13 @@ void ple_forward(const ModelWeights& W, CpuRefPleState& state,
                        W.ple.aux.head_vocab_sizes.data(), cfg.eos_token_id, uids);
 
     std::vector<uint16_t> emb_bits((size_t)ple_dim);
-    std::vector<uint16_t> words(W.pack.ple_row_bytes / 2);
+    std::vector<uint16_t> words(W.source.ple_row_bytes / 2);
     for (int h = 0; h < num_heads; ++h) {
         int64_t uid = uids[h];
-        uint64_t shard = (uint64_t)uid / W.pack.ple_rows_per_shard;
-        uint64_t row = (uint64_t)uid % W.pack.ple_rows_per_shard;
-        W.file.pread(words.data(), words.size() * 2, W.pack.ple_row_offset((int)shard, row));
+        uint64_t shard = (uint64_t)uid / W.source.ple_rows_per_shard;
+        uint64_t row = (uint64_t)uid % W.source.ple_rows_per_shard;
+        W.source.read_at(W.source.ple_file, words.data(), words.size() * 2,
+                         W.source.ple_row_offset((int)shard, row));
         std::vector<uint16_t> row_out;
         cpuref::decode_ple_row(words.data(), W.ple.aux.head_bias.data() + (size_t)h * head_dim,
                                head_dim, K, row_out);

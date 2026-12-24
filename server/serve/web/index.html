@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xxq</title>
+<style>
+:root { color-scheme: light dark; --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1f; --muted: #6e6e73; --line: #e4e4e1; --accent: #3157d5; --accent-ink: #fff; --think: #5b5f6b; --code: #f0f0ee; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111214; --panel: #191a1d; --ink: #f0f0f2; --muted: #9b9da6; --line: #2b2d32; --accent: #7c9cff; --accent-ink: #111214; --think: #a4a7b3; --code: #22242a; } }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; display: flex; flex-direction: column; }
+header { padding: 14px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: var(--panel); }
+.brand { font-weight: 700; letter-spacing: -0.02em; font-size: 18px; }
+.pill { color: var(--muted); font-size: 12px; border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; }
+.status { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: #b9b9b9; }
+.dot.ok { background: #28a35a; }
+.dot.err { background: #d1453b; }
+main { flex: 1; overflow-y: auto; padding: 24px 16px; }
+#log { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+.welcome { color: var(--muted); text-align: center; padding: 12vh 12px 0; }
+.welcome h1 { color: var(--ink); font-size: 24px; margin: 0 0 8px; letter-spacing: -0.02em; }
+.msg { max-width: 92%; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 14px; padding: 10px 14px; }
+.msg.user { align-self: flex-end; background: var(--accent); color: var(--accent-ink); }
+.msg.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--line); }
+.msg.error { align-self: flex-start; border: 1px solid #d1453b; color: #d1453b; background: transparent; }
+details.think { margin: 0 0 8px; color: var(--think); font-size: 13px; white-space: normal; }
+details.think summary { cursor: pointer; user-select: none; }
+.think-body { margin-top: 6px; white-space: pre-wrap; border-left: 2px solid var(--line); padding-left: 10px; }
+footer { border-top: 1px solid var(--line); background: var(--panel); padding: 12px 16px; }
+form { max-width: 860px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
+textarea { flex: 1; resize: vertical; min-height: 44px; max-height: 200px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: inherit; }
+textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+button { border: 0; border-radius: 10px; padding: 10px 16px; background: var(--accent); color: var(--accent-ink); font: inherit; font-weight: 600; cursor: pointer; }
+button:disabled { opacity: 0.5; cursor: default; }
+button.stop { background: #d1453b; color: #fff; }
+.hint { max-width: 860px; margin: 6px auto 0; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; gap: 12px; }
+.keyrow { max-width: 860px; margin: 0 auto 8px; display: flex; gap: 8px; align-items: center; }
+.keyrow[hidden] { display: none; }
+.keyrow input { flex: 1; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: inherit; font-size: 13px; }
+kbd { font: inherit; font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">xxq</span>
+  <span class="pill">Qwen4-35B-A3B-EXL3</span>
+  <span class="status"><span class="dot" id="dot"></span><span id="status">connecting…</span></span>
+</header>
+<main id="main">
+  <div id="log">
+    <div class="welcome" id="welcome">
+      <h1>xxq is running locally</h1>
+      <div>Chat here, or point any OpenAI-compatible client at <code>/v1</code>.<br>Anthropic clients use this same address as their base URL.</div>
+    </div>
+  </div>
+</main>
+<footer>
+  <div class="keyrow" id="keyrow" hidden>
+    <input id="key" type="password" placeholder="API key (stored in this browser only)" autocomplete="off">
+  </div>
+  <form id="form">
+    <textarea id="prompt" rows="1" placeholder="Message xxq…" autofocus></textarea>
+    <button id="send" type="submit">Send</button>
+  </form>
+  <div class="hint"><span><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line</span><span id="usage"></span></div>
+</footer>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const log = $("log"), prompt = $("prompt"), send = $("send"), dot = $("dot"), statusEl = $("status"), usageEl = $("usage"), keyEl = $("key"), keyRow = $("keyrow");
+let model = "qwen4-35b-a3b-xxq", busy = false, ctrl = null;
+const messages = [];
+keyEl.value = localStorage.getItem("xxq.key") || "";
+keyEl.addEventListener("input", () => localStorage.setItem("xxq.key", keyEl.value.trim()));
+function authHeaders(extra) { const h = Object.assign({}, extra || {}); const k = keyEl.value.trim(); if (k) h.Authorization = "Bearer " + k; return h; }
+
+function setStatus(text, cls) { statusEl.textContent = text; dot.className = "dot " + (cls || ""); }
+function nearBottom() { const m = $("main"); return m.scrollHeight - m.scrollTop - m.clientHeight < 120; }
+function scrollDown(force) { const m = $("main"); if (force || nearBottom()) m.scrollTop = m.scrollHeight; }
+function add(el) { const w = $("welcome"); if (w) w.remove(); log.appendChild(el); return el; }
+function bubble(role, text) {
+  const d = document.createElement("div"); d.className = "msg " + role; d.textContent = text || ""; return add(d);
+}
+function assistantBubble() {
+  const d = document.createElement("div"); d.className = "msg assistant";
+  const details = document.createElement("details"); details.className = "think"; details.hidden = true;
+  const summary = document.createElement("summary"); summary.textContent = "Reasoning";
+  const think = document.createElement("div"); think.className = "think-body";
+  details.append(summary, think);
+  const body = document.createElement("div"); body.className = "content";
+  d.append(details, body); add(d);
+  return { d, details, think, body };
+}
+
+async function boot() {
+  try {
+    const r = await fetch("/health", { headers: authHeaders() });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const h = await r.json();
+    if (h.api_key) keyRow.hidden = false;
+    if (h.loaded === false) setStatus("starting model…", "");
+    else setStatus(`${h.model || "ready"} · context ${h.max_context || "?"}`, "ok");
+    try {
+      const mr = await fetch("/v1/models", { headers: authHeaders() });
+      if (mr.ok) {
+        const mj = await mr.json();
+        if (mj.data && mj.data[0] && mj.data[0].id) model = mj.data[0].id;
+      }
+    } catch (_) {}
+  } catch (e) { setStatus("server unavailable", "err"); }
+}
+
+function resize() { prompt.style.height = "auto"; prompt.style.height = Math.min(prompt.scrollHeight, 200) + "px"; }
+prompt.addEventListener("input", resize);
+
+async function sendMessage() {
+  const text = prompt.value.trim();
+  if (!text || busy) return;
+  prompt.value = ""; resize();
+  bubble("user", text);
+  messages.push({ role: "user", content: text });
+  scrollDown(true);
+  busy = true; send.textContent = "Stop"; send.classList.add("stop"); send.type = "button";
+  const out = assistantBubble();
+  let answer = "", reasoning = "";
+  ctrl = new AbortController();
+  try {
+    const r = await fetch("/v1/chat/completions", {
+      method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), signal: ctrl.signal,
+      body: JSON.stringify({ model, messages, stream: true, temperature: 0.7 })
+    });
+    if (!r.ok) {
+      let msg = "HTTP " + r.status;
+      try { const j = await r.json(); msg = j.error?.message || j.detail || msg; } catch (_) {}
+      throw new Error(msg);
+    }
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim(); buf = buf.slice(idx + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        let j; try { j = JSON.parse(data); } catch (_) { continue; }
+        const ch = j.choices && j.choices[0], delta = ch && (ch.delta || ch.message);
+        if (!delta) continue;
+        if (delta.reasoning_content) { reasoning += delta.reasoning_content; out.think.textContent = reasoning; out.details.hidden = false; }
+        if (delta.content) { answer += delta.content; out.body.textContent = answer; }
+        if (j.usage) usageEl.textContent = `${j.usage.prompt_tokens || 0} in · ${j.usage.completion_tokens || 0} out`;
+        scrollDown(false);
+      }
+    }
+    if (!answer && !reasoning) out.body.textContent = "(empty reply)";
+    messages.push({ role: "assistant", content: answer });
+  } catch (e) {
+    if (e.name === "AbortError") {
+      if (!answer && !reasoning) { out.d.remove(); messages.pop(); } else { messages.push({ role: "assistant", content: answer }); }
+    } else {
+      const err = document.createElement("div"); err.className = "msg error"; err.textContent = e.message || String(e); add(err);
+    }
+  } finally {
+    busy = false; ctrl = null; send.textContent = "Send"; send.classList.remove("stop"); send.type = "submit"; scrollDown(true); boot();
+  }
+}
+
+$("form").addEventListener("submit", (e) => { e.preventDefault(); if (busy) { if (ctrl) ctrl.abort(); } else sendMessage(); });
+prompt.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!busy) sendMessage(); }
+});
+boot();
+</script>
+</body>
+</html>

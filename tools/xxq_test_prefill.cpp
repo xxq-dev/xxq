@@ -1,5 +1,5 @@
 // Chunked prefill vs token-loop equivalence + prefill timing test.
-// usage: xxq-test-prefill <pack_dir> [n_tokens] [--seed N]
+// usage: xxq-test-prefill <model_dir> [n_tokens] [--seed N]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -32,7 +32,7 @@ static int compare_logits(const std::vector<float>& a, const std::vector<float>&
 }
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
-    std::string pack = argv[1];
+    std::string model_dir = argv[1];
     int n = argc > 2 ? atoi(argv[2]) : 20;
     int seed = 123;
     bool no_ref = false;
@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
         else if (std::string(argv[i]) == "--decode" && i + 1 < argc) decode_steps = atoi(argv[++i]);
     }
     ModelWeights W;
-    W.open(pack);
+    W.open(model_dir);
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> dist(100, 2000);
     std::vector<int64_t> toks((size_t)n);
@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
 
     int ram_experts = 4096;
     if (const char* e = std::getenv("XXQ_RAM_EXPERTS")) ram_experts = std::atoi(e);
-    GpuModel model(W, 512, max_ctx, ram_experts, "/tmp/opencode/prefill_test_a.bin");
+    GpuModel model(W, 512, max_ctx, ram_experts);
     // Token loop reference.
     std::vector<float> last_a;
     GpuTrace trace_a, trace_b;

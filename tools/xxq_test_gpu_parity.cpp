@@ -1,5 +1,5 @@
 // GPU forward vs CPU reference trace parity (one token at position 0).
-// usage: xxq-test-gpu-parity <pack_dir> <cpu_trace.bin> [--experts N] [--max-rel R] [--quiet]
+// usage: xxq-test-gpu-parity <model_dir> <cpu_trace.bin> [--experts N] [--max-rel R] [--quiet]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -116,10 +116,10 @@ static Diff compare(const std::vector<float>& a, const std::vector<float>& b, fl
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <pack_dir> <trace.bin> [--experts N] [--max-rel R] [--quiet]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model_dir> <trace.bin> [--experts N] [--max-rel R] [--quiet]\n", argv[0]);
         return 2;
     }
-    std::string pack_dir = argv[1], trace_path = argv[2];
+    std::string model_dir = argv[1], trace_path = argv[2];
     int experts = 512;
     double max_rel = 0.01;
     bool quiet = false;
@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
         }
         auto t0 = std::chrono::steady_clock::now();
         ModelWeights W;
-        W.open(pack_dir);
+        W.open(model_dir);
         int64_t max_ctx = std::max<int64_t>(8192, (int64_t)prompt.size() + 8);
         GpuModel gpu(W, experts, max_ctx);
         gpu.reset();

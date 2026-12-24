@@ -1,4 +1,4 @@
-// Qwen4 model configuration parsed from the embedded pack manifest config.
+// Qwen4 model configuration parsed from config.json.
 #pragma once
 #include <cmath>
 #include <cstdint>

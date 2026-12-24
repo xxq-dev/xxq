@@ -1,9 +1,0 @@
-classify: dense=1669 lm_head=4 embed=1 mtp=3131 vision=333 ple_aux=4 ple_shards=128 expert_records=10240 layers=40 experts/layer=256
-wrote dense: hashed bytes=1672560640
-wrote embed: bytes=1017118720
-wrote lm_head: bytes=381927424
-wrote experts: 10240 records bytes=16273899520
-wrote ple_pages: 2580736 pages bytes=10570694656
-wrote mtp: bytes=458719232 tensors=3131
-wrote vision: bytes=893575168 tensors=333
-packed /home/e0u/Projects/models/Qwen4-35B-A3B-EXL3-v3-24GB -> experiments/raw/qwen4_pack/model.xxq (31269587671 bytes, 130.9 s, 0.24 GB/s)

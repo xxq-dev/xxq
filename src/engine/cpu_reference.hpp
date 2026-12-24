@@ -1,4 +1,4 @@
-// CPU reference forward for the Qwen4 pack.
+// CPU reference forward for the Qwen4 model.
 //
 // This is the slow, original-semantics oracle used to validate CUDA kernels and the decode
 // engine.  It executes one token at a time against a persistent session state (GDN recurrence,
