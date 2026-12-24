@@ -250,7 +250,7 @@ Image resize_bicubic_to(const Image& s, int ow, int oh) {
         const int ring_cap = std::min(s.h, (ty.max_count + 15) & ~7);
         const size_t src_row = (size_t)s.w * 3;
         const size_t mid_row = (size_t)ow * 3;
-        auto ring = std::make_unique_for_overwrite<uint8_t[]>((size_t)ring_cap * mid_row);
+        std::unique_ptr<uint8_t[]> ring(new uint8_t[(size_t)ring_cap * mid_row]);
         int produced = 0;
         for (int y = 0; y < oh; ++y) {
             const int need = ty.start[y] + ty.count[y];
