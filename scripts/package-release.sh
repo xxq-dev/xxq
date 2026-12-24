@@ -2,14 +2,14 @@
 # Assemble a GitHub-release folder for xxq:
 #   xxq-<version>-linux-x64-cuda.tar.gz, install.sh, install-manifest.txt, SHA256SUMS.txt
 # Usage: scripts/package-release.sh [version] [output-dir]
-# Environment: XXQ_REPO (default shashankx86/xxq) is baked into install.sh.
+# Environment: XXQ_REPO (default xxq-dev/xxq) is baked into install.sh.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${1:-$(tr -d '[:space:]' < "$ROOT/VERSION")}"
 VERSION="${VERSION#v}"
 OUT="${2:-$ROOT/dist}"
-REPO="${XXQ_REPO:-shashankx86/xxq}"
+REPO="${XXQ_REPO:-xxq-dev/xxq}"
 PKG="xxq-${VERSION}-linux-x64-cuda"
 
 if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
@@ -51,7 +51,7 @@ import sys
 from pathlib import Path
 src, dst, repo = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 text = src.read_text(encoding="utf-8")
-old = 'REPO_DEFAULT="shashankx86/xxq"'
+old = 'REPO_DEFAULT="xxq-dev/xxq"'
 if old not in text:
     raise SystemExit("package-release: REPO_DEFAULT line not found in install.sh")
 text = text.replace(old, f'REPO_DEFAULT="{repo}"', 1)

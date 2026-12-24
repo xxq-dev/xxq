@@ -23,7 +23,7 @@ Linux binaries are published on GitHub Releases. The installer downloads the arc
 
 ```bash
 curl -fsSL --connect-timeout 15 --max-time 120 \
-  https://github.com/shashankx86/xxq/releases/latest/download/install.sh -o install.sh && sh install.sh
+  https://github.com/xxq-dev/xxq/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
 Then download the original model from Hugging Face (about 30 GiB):

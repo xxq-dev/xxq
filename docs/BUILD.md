@@ -90,10 +90,10 @@ Local release assembly:
 
 ```bash
 make -j"$(nproc)" CUDA_ARCH="80 86 89 90 100 120"
-XXQ_REPO=shashankx86/xxq scripts/package-release.sh
+XXQ_REPO=xxq-dev/xxq scripts/package-release.sh
 ```
 
-The workflow bakes the real `$GITHUB_REPOSITORY` into `install.sh` as the default release feed. For local packaging, `scripts/install.sh` defaults to `shashankx86/xxq`; pass `XXQ_REPO=owner/repo` to `scripts/package-release.sh` if you publish elsewhere.
+The workflow bakes the real `$GITHUB_REPOSITORY` into `install.sh` as the default release feed. For local packaging, `scripts/install.sh` defaults to `xxq-dev/xxq`; pass `XXQ_REPO=owner/repo` to `scripts/package-release.sh` if you publish elsewhere.
 
 `scripts/package-release.sh` writes to `dist/`:
 

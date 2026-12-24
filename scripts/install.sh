@@ -1,7 +1,7 @@
 #!/bin/sh
 # xxq installer for Linux x86_64 (NVIDIA GPU).
 #
-#     curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/shashankx86/xxq/releases/latest/download/install.sh -o install.sh && sh install.sh
+#     curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/xxq-dev/xxq/releases/latest/download/install.sh -o install.sh && sh install.sh
 #
 # What it does:
 #   1. downloads install-manifest.txt from the release feed and checks the archive's SHA-256;
@@ -14,7 +14,7 @@
 #   XXQ_BIN_DIR   where the xxq link goes (default: ~/.local/bin)
 set -eu
 
-REPO_DEFAULT="shashankx86/xxq"
+REPO_DEFAULT="xxq-dev/xxq"
 REPO="${XXQ_REPO:-$REPO_DEFAULT}"
 FEED="${XXQ_FEED:-https://github.com/$REPO/releases/latest/download}"
 FEED="${FEED%/}"
