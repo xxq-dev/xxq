@@ -4965,8 +4965,15 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                     psync(); tp_gdn += pnow() - tatt0;
                 } else {
                     double tatt0 = pnow();
-                    for (int local = 0; local < batch_tokens; local += kSub) {
-                        const int m = std::min(kSub, batch_tokens - local);
+                    static const int kQsaSub = []() {
+                        const char* e = std::getenv("XXQ_QSA_SUB");
+                        int v = e ? std::atoi(e) : 1024;
+                        if (v < 1) v = 1;
+                        if (v > 4096) v = 4096;
+                        return v;
+                    }();
+                    for (int local = 0; local < batch_tokens; local += kQsaSub) {
+                        const int m = std::min(kQsaSub, batch_tokens - local);
                         const int sub = bsub + local;
                         const int64_t pos0 = pos_chunk0 + sub;
                         arena_used_ = attn_work_end;
