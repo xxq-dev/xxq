@@ -1774,57 +1774,78 @@ void qsa_batch_pv_q8_tc_kernel(const __half* __restrict__ probs,
     const int v_key = tid >> 3;   // 0..31 key row in tile
     const int v_bb = tid & 7;     // 0..7 32-dim scale block
     const int n_tiles = (n + 31) >> 5;
+    auto issue_load_v = [&](int base, uint4& o0, uint4& o1, uint16_t& ovs) {
+        const int pos = base + v_key;
+        const bool valid = (pos < n);
+        const int t_id = valid ? (ind ? ind[pos] : pos) : 0;
+        if (valid) {
+            const int8_t* vp = vq_buf + (size_t)t_id * kv_dim + (size_t)kvh * 256 +
+                               v_bb * 32;
+            o0 = *reinterpret_cast<const uint4*>(vp);
+            o1 = *reinterpret_cast<const uint4*>(vp + 16);
+            ovs = v_scale[((size_t)t_id * kv_heads + kvh) * 8 + v_bb];
+        } else {
+            o0 = make_uint4(0, 0, 0, 0);
+            o1 = make_uint4(0, 0, 0, 0);
+            ovs = 0;
+        }
+    };
+    auto store_v = [&](uint4 i0, uint4 i1, uint16_t vs) {
+        uint32_t sc = (uint32_t)vs | ((uint32_t)vs << 16);
+        uint32_t hc[4][4];
+        const uint32_t iw[8] = {i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w};
+#pragma unroll
+        for (int cj = 0; cj < 4; ++cj) {
+            uint32_t a0, a1, a2, a3;
+            q8_unpack_s8x4_to_h2x2(iw[cj * 2 + 0], a0, a1);
+            q8_unpack_s8x4_to_h2x2(iw[cj * 2 + 1], a2, a3);
+            hc[cj][0] = q8_hmul2_bits(a0, sc);
+            hc[cj][1] = q8_hmul2_bits(a1, sc);
+            hc[cj][2] = q8_hmul2_bits(a2, sc);
+            hc[cj][3] = q8_hmul2_bits(a3, sc);
+        }
+        const int crow = v_key & 7;
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const int j = ((v_bb >> 1) + st) & 3;
+            const int c8 = v_bb * 4 + j;
+            const int pchunk = c8 ^ crow;
+            *reinterpret_cast<uint4*>(&shV[v_key][pchunk * 8]) =
+                make_uint4(hc[j][0], hc[j][1], hc[j][2], hc[j][3]);
+        }
+    };
+    auto load_p = [&](int base) -> uint32_t {
+        if (tid >= 128) return 0u;
+        const int h = tid >> 4;
+        const int k2 = (tid & 15) << 1;
+        const int pos = base + k2;
+        const __half* prow = pb + (size_t)h * nmax;
+        const __half h0 = (pos < n) ? prow[pos] : __float2half(0.0f);
+        const __half h1 = (pos + 1 < n) ? prow[pos + 1] : __float2half(0.0f);
+        const __half2 hp = __halves2half2(h0, h1);
+        return *reinterpret_cast<const uint32_t*>(&hp);
+    };
+    auto store_p = [&](uint32_t pk) {
+        if (tid >= 128) return;
+        const int h = tid >> 4;
+        const int k2 = (tid & 15) << 1;
+        *reinterpret_cast<uint32_t*>(&shP[h][k2]) = pk;
+    };
+    uint4 v0, v1;
+    uint16_t vsc;
+    issue_load_v(0, v0, v1, vsc);
+    uint32_t pcur = load_p(0);
+    store_v(v0, v1, vsc);
+    store_p(pcur);
+    __syncthreads();
     for (int tile = 0; tile < n_tiles; ++tile) {
-        const int base = tile << 5;
-        // P tile: 8 heads x 32 keys as fp16 into shP[head][key] (stride 72).
-        if (tid < 128) {
-            const int h = tid >> 4;
-            const int k2 = (tid & 15) << 1;
-            const int pos = base + k2;
-            const __half* prow = pb + (size_t)h * nmax;
-            const __half h0 = (pos < n) ? prow[pos] : __float2half(0.0f);
-            const __half h1 = (pos + 1 < n) ? prow[pos + 1] : __float2half(0.0f);
-            *reinterpret_cast<__half2*>(&shP[h][k2]) = __halves2half2(h0, h1);
+        uint4 n0, n1;
+        uint16_t nsc = 0;
+        uint32_t pnext = 0;
+        if (tile + 1 < n_tiles) {
+            issue_load_v((tile + 1) << 5, n0, n1, nsc);
+            pnext = load_p((tile + 1) << 5);
         }
-        // V tile: gather 32 sparse key rows, dequant int8*scale to fp16 in shared.
-        {
-            const int pos = base + v_key;
-            const bool valid = (pos < n);
-            const int t_id = valid ? (ind ? ind[pos] : pos) : 0;
-            const bool sv = valid;
-            uint4 i0 = make_uint4(0, 0, 0, 0), i1 = make_uint4(0, 0, 0, 0);
-            uint16_t vs = 0;
-            if (sv) {
-                const int8_t* vp = vq_buf + (size_t)t_id * kv_dim + (size_t)kvh * 256 +
-                                   v_bb * 32;
-                i0 = *reinterpret_cast<const uint4*>(vp);
-                i1 = *reinterpret_cast<const uint4*>(vp + 16);
-                vs = v_scale[((size_t)t_id * kv_heads + kvh) * 8 + v_bb];
-            }
-            uint32_t sc = (uint32_t)vs | ((uint32_t)vs << 16);
-            uint32_t hc[4][4];
-            const uint32_t iw[8] = {i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w};
-#pragma unroll
-            for (int cj = 0; cj < 4; ++cj) {
-                uint32_t a0, a1, a2, a3;
-                q8_unpack_s8x4_to_h2x2(iw[cj * 2 + 0], a0, a1);
-                q8_unpack_s8x4_to_h2x2(iw[cj * 2 + 1], a2, a3);
-                hc[cj][0] = q8_hmul2_bits(a0, sc);
-                hc[cj][1] = q8_hmul2_bits(a1, sc);
-                hc[cj][2] = q8_hmul2_bits(a2, sc);
-                hc[cj][3] = q8_hmul2_bits(a3, sc);
-            }
-            const int crow = v_key & 7;
-#pragma unroll
-            for (int st = 0; st < 4; ++st) {
-                const int j = ((v_bb >> 1) + st) & 3;
-                const int c8 = v_bb * 4 + j;
-                const int pchunk = c8 ^ crow;
-                *reinterpret_cast<uint4*>(&shV[v_key][pchunk * 8]) =
-                    make_uint4(hc[j][0], hc[j][1], hc[j][2], hc[j][3]);
-            }
-        }
-        __syncthreads();
         const int g = lane >> 2, tl = lane & 3;
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
@@ -1847,10 +1868,14 @@ void qsa_batch_pv_q8_tc_kernel(const __half* __restrict__ probs,
                     : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
                     : "r"(addr));
                 q8_mma_m16n8k16_f32(acc[mi], a, b, acc[mi]);
-
             }
         }
-        __syncthreads();
+        if (tile + 1 < n_tiles) {
+            __syncthreads();
+            store_v(n0, n1, nsc);
+            store_p(pnext);
+            __syncthreads();
+        }
     }
     const int g = lane >> 2, tl = lane & 3;
     float* obase = o_pre + (size_t)qi * 4096 + (size_t)kvh * 8 * 256;
@@ -3092,13 +3117,20 @@ __global__ void bf16_to_fp16_vec8_kernel(half* __restrict__ dst,
     reinterpret_cast<uint4*>(dst)[idx8] = make_uint4(out[0], out[1], out[2], out[3]);
 }
 
+template <bool FAST_SIG = false>
 struct EpilogueSiluDivHalf {
     half* __restrict__ out;
     float inv_h;
     __device__ __forceinline__ void store_pair(int row, int col0, int N, float x0, float x1) const {
         const float t0 = x0 * inv_h, t1 = x1 * inv_h;
-        const float y0 = t0 / (1.0f + expf(-t0));
-        const float y1 = t1 / (1.0f + expf(-t1));
+        float y0, y1;
+        if constexpr (FAST_SIG) {
+            y0 = __fdividef(t0, 1.0f + __expf(-t0));
+            y1 = __fdividef(t1, 1.0f + __expf(-t1));
+        } else {
+            y0 = t0 / (1.0f + expf(-t0));
+            y1 = t1 / (1.0f + expf(-t1));
+        }
         *reinterpret_cast<half2*>(out + (size_t)row * N + col0) = __floats2half2_rn(y0, y1);
     }
 };
@@ -3351,7 +3383,7 @@ void gemm_f16_tc_64x128x64_kernel(const half* __restrict__ A, const half* __rest
     }
 }
 
-template <bool USE_FP16_ACCUM, bool ROUND_HVAL_FP16 = true>
+template <bool USE_FP16_ACCUM, bool ROUND_HVAL_FP16 = true, bool FAST_SIG = false>
 __global__ __launch_bounds__(128, 2)
 void hc_up_mixed_tc_kernel(const half* __restrict__ dm_16, const half* __restrict__ up_16,
                            const half* __restrict__ normed_16, float* __restrict__ mixed_out,
@@ -3460,14 +3492,14 @@ void hc_up_mixed_tc_kernel(const half* __restrict__ dm_16, const half* __restric
                 if (v0) {
                     const float2 n01 = __half22float2(*reinterpret_cast<const __half2*>(
                         normed_16 + (size_t)r0 * hc_stride + h_off + d0));
-                    mixed_acc[mi][ni][0] += (1.0f / (1.0f + expf(-g0))) * n01.x;
-                    mixed_acc[mi][ni][1] += (1.0f / (1.0f + expf(-g1))) * n01.y;
+                    mixed_acc[mi][ni][0] += (FAST_SIG ? __fdividef(1.0f, 1.0f + __expf(-g0)) : (1.0f / (1.0f + expf(-g0)))) * n01.x;
+                    mixed_acc[mi][ni][1] += (FAST_SIG ? __fdividef(1.0f, 1.0f + __expf(-g1)) : (1.0f / (1.0f + expf(-g1)))) * n01.y;
                 }
                 if (v1) {
                     const float2 n23 = __half22float2(*reinterpret_cast<const __half2*>(
                         normed_16 + (size_t)r1 * hc_stride + h_off + d0));
-                    mixed_acc[mi][ni][2] += (1.0f / (1.0f + expf(-g2))) * n23.x;
-                    mixed_acc[mi][ni][3] += (1.0f / (1.0f + expf(-g3))) * n23.y;
+                    mixed_acc[mi][ni][2] += (FAST_SIG ? __fdividef(1.0f, 1.0f + __expf(-g2)) : (1.0f / (1.0f + expf(-g2)))) * n23.x;
+                    mixed_acc[mi][ni][3] += (FAST_SIG ? __fdividef(1.0f, 1.0f + __expf(-g3)) : (1.0f / (1.0f + expf(-g3)))) * n23.y;
                 }
             }
         }
@@ -3717,16 +3749,26 @@ inline void set_attr(const void* fn, int dyn_smem) {
 inline void set_hc_carveout_once() {
     static bool done = false;
     if (done) return;
-    set_attr(reinterpret_cast<const void*>(gemm_f16_tc_64x64x64_kernel<false, EpilogueSiluDivHalf>),
+    set_attr(reinterpret_cast<const void*>(gemm_f16_tc_64x64x64_kernel<false, EpilogueSiluDivHalf<false>>),
              49152);
-    set_attr(reinterpret_cast<const void*>(gemm_f16_tc_64x64x64_kernel<true, EpilogueSiluDivHalf>),
+    set_attr(reinterpret_cast<const void*>(gemm_f16_tc_64x64x64_kernel<true, EpilogueSiluDivHalf<false>>),
+             49152);
+    set_attr(reinterpret_cast<const void*>(gemm_f16_tc_64x64x64_kernel<false, EpilogueSiluDivHalf<true>>),
+             49152);
+    set_attr(reinterpret_cast<const void*>(gemm_f16_tc_64x64x64_kernel<true, EpilogueSiluDivHalf<true>>),
              49152);
     set_attr(reinterpret_cast<const void*>(
-                 gemm_f16_tc_64x128x64_kernel<false, EpilogueSiluDivHalf>), 73728);
+                 gemm_f16_tc_64x128x64_kernel<false, EpilogueSiluDivHalf<false>>), 73728);
     set_attr(reinterpret_cast<const void*>(
-                 gemm_f16_tc_64x128x64_kernel<true, EpilogueSiluDivHalf>), 73728);
-    set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<false, true>), 49152);
-    set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<true, true>), 49152);
+                 gemm_f16_tc_64x128x64_kernel<true, EpilogueSiluDivHalf<false>>), 73728);
+    set_attr(reinterpret_cast<const void*>(
+                 gemm_f16_tc_64x128x64_kernel<false, EpilogueSiluDivHalf<true>>), 73728);
+    set_attr(reinterpret_cast<const void*>(
+                 gemm_f16_tc_64x128x64_kernel<true, EpilogueSiluDivHalf<true>>), 73728);
+    set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<false, true, false>), 49152);
+    set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<true, true, false>), 49152);
+    set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<false, true, true>), 49152);
+    set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<true, true, true>), 49152);
     done = true;
 }
 
@@ -3776,15 +3818,26 @@ void hc_tc_down_silu(const void* normed16, const void* down16, void* dm16, int m
     if (m <= 0) return;
     hc_tc_impl::set_hc_carveout_once();
     const int grid_m = (m + 63) / 64;
-    hc_tc_impl::EpilogueSiluDivHalf epi{reinterpret_cast<half*>(dm16), 0.25f};
-    if (fp16_accum) {
-        hc_tc_impl::gemm_f16_tc_64x128x64_kernel<true, hc_tc_impl::EpilogueSiluDivHalf><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
-            reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
-            m, 256, 8192);
+    if (m >= 64) {
+        hc_tc_impl::EpilogueSiluDivHalf<true> epi{reinterpret_cast<half*>(dm16), 0.25f};
+        if (fp16_accum)
+            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<true, hc_tc_impl::EpilogueSiluDivHalf<true>><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
+                reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
+                m, 256, 8192);
+        else
+            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<false, hc_tc_impl::EpilogueSiluDivHalf<true>><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
+                reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
+                m, 256, 8192);
     } else {
-        hc_tc_impl::gemm_f16_tc_64x128x64_kernel<false, hc_tc_impl::EpilogueSiluDivHalf><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
-            reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
-            m, 256, 8192);
+        hc_tc_impl::EpilogueSiluDivHalf<false> epi{reinterpret_cast<half*>(dm16), 0.25f};
+        if (fp16_accum)
+            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<true, hc_tc_impl::EpilogueSiluDivHalf<false>><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
+                reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
+                m, 256, 8192);
+        else
+            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<false, hc_tc_impl::EpilogueSiluDivHalf<false>><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
+                reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
+                m, 256, 8192);
     }
     ck(cudaGetLastError(), "hc_tc_down_silu");
 }
@@ -3794,16 +3847,25 @@ void hc_tc_up_mixed(const void* dm16, const void* up16, const void* normed16, fl
     if (m <= 0) return;
     hc_tc_impl::set_hc_carveout_once();
     const int grid_m = (m + 63) / 64;
-    if (fp16_accum) {
-        hc_tc_impl::hc_up_mixed_tc_kernel<true, true><<<dim3(2048 / 64, grid_m), 128, 49152, s>>>(
-            reinterpret_cast<const half*>(dm16), reinterpret_cast<const half*>(up16),
-            reinterpret_cast<const half*>(normed16), mixed, m, 2048);
+    if (m >= 64) {
+        if (fp16_accum)
+            hc_tc_impl::hc_up_mixed_tc_kernel<true, true, true><<<dim3(2048 / 64, grid_m), 128, 49152, s>>>(
+                reinterpret_cast<const half*>(dm16), reinterpret_cast<const half*>(up16),
+                reinterpret_cast<const half*>(normed16), mixed, m, 2048);
+        else
+            hc_tc_impl::hc_up_mixed_tc_kernel<false, true, true><<<dim3(2048 / 64, grid_m), 128, 49152, s>>>(
+                reinterpret_cast<const half*>(dm16), reinterpret_cast<const half*>(up16),
+                reinterpret_cast<const half*>(normed16), mixed, m, 2048);
     } else {
-        hc_tc_impl::hc_up_mixed_tc_kernel<false, true><<<dim3(2048 / 64, grid_m), 128, 49152, s>>>(
-            reinterpret_cast<const half*>(dm16), reinterpret_cast<const half*>(up16),
-            reinterpret_cast<const half*>(normed16), mixed, m, 2048);
+        if (fp16_accum)
+            hc_tc_impl::hc_up_mixed_tc_kernel<true, true, false><<<dim3(2048 / 64, grid_m), 128, 49152, s>>>(
+                reinterpret_cast<const half*>(dm16), reinterpret_cast<const half*>(up16),
+                reinterpret_cast<const half*>(normed16), mixed, m, 2048);
+        else
+            hc_tc_impl::hc_up_mixed_tc_kernel<false, true, false><<<dim3(2048 / 64, grid_m), 128, 49152, s>>>(
+                reinterpret_cast<const half*>(dm16), reinterpret_cast<const half*>(up16),
+                reinterpret_cast<const half*>(normed16), mixed, m, 2048);
     }
-
     ck(cudaGetLastError(), "hc_tc_up_mixed");
 }
 

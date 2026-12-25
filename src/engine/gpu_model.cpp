@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <stdexcept>
@@ -4224,12 +4225,30 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     cuda::raw_gemm(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_batch, m, D_,
                    sg, 1, 0);
     float* sgy = alloc_f32((size_t)m * I);
-    gemv_exl3_dense_rows(lw.moe.shared.gate, "dense", x_batch, m, sgy, true);
     float* suy = alloc_f32((size_t)m * I);
-    gemv_exl3_dense_rows(lw.moe.shared.up, "dense", x_batch, m, suy, true);
+    if (m <= 4096) {
+        gemv_exl3_dense_rows(lw.moe.shared.gate, "dense", x_batch, m, sgy, true);
+        gemv_exl3_dense_rows(lw.moe.shared.up, "dense", x_batch, m, suy, true);
+    } else {
+        for (int off = 0; off < m; off += 4096) {
+            const int mm = std::min(4096, m - off);
+            gemv_exl3_dense_rows(lw.moe.shared.gate, "dense", x_batch + (size_t)off * D_, mm,
+                                 sgy + (size_t)off * I, true);
+            gemv_exl3_dense_rows(lw.moe.shared.up, "dense", x_batch + (size_t)off * D_, mm,
+                                 suy + (size_t)off * I, true);
+        }
+    }
     cuda::silu_mul_half(sgy, suy, sgy, m * I, 0);
     float* sdown = alloc_f32((size_t)m * H);
-    gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy, m, sdown, false);
+    if (m <= 4096) {
+        gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy, m, sdown, false);
+    } else {
+        for (int off = 0; off < m; off += 4096) {
+            const int mm = std::min(4096, m - off);
+            gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy + (size_t)off * I, mm,
+                                 sdown + (size_t)off * H, false);
+        }
+    }
     cuda_ok(cudaEventSynchronize(route_copy_ev_), "moe chunk route sync");
     double p_t1 = pnow(); p_route = p_t1 - p_t0;
     double load0 = exp_load_s_;
@@ -4445,12 +4464,10 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                        slot_dev + base, reinterpret_cast<void*>(a_gate),
                                        reinterpret_cast<void*>(a_up), rows, H, 0);
         if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_pre += x - wt0; wt0 = x; }
-        cuda::moe_preh_gemm_tasks(gu_dev + w.gu_off, w.gu_cnt, 4, H, I,
-                                  exp_cache_dev_, rec_bytes, L.gate_trellis, L.gate_svh,
-                                  a_gate, gate_rows, true, true, 0);
-        cuda::moe_preh_gemm_tasks(gu_dev + w.gu_off, w.gu_cnt, 4, H, I,
-                                  exp_cache_dev_, rec_bytes, L.up_trellis, L.up_svh,
-                                  a_up, up_rows, true, true, 0);
+        cuda::moe_preh_gemm_tasks_dual(gu_dev + w.gu_off, w.gu_cnt, 4, H, I,
+                                       L.gate_trellis, L.gate_svh, L.up_trellis, L.up_svh,
+                                       a_gate, a_up, exp_cache_dev_, rec_bytes, gate_rows,
+                                       up_rows, true, true, 0);
         if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_gu += x - wt0; wt0 = x; }
         cuda::silu_mul_half_h2h(gate_rows + (size_t)base * I, up_rows + (size_t)base * I,
                                 gate_rows + (size_t)base * I, rows * I, 0);
@@ -4816,73 +4833,50 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         start_chunk_ple_pf(0);
         ple_pf_started = true;
     }
-    size_t chunk_idx = 0;
-    while (off < tokens.size()) {
-        if (chunk_idx >= chunk_plan.size() || chunk_plan[chunk_idx].first != off)
-            throw std::runtime_error("forward_prefill: chunk plan mismatch");
-        const int S = chunk_plan[chunk_idx].second;
-        const bool long_ctx = long_only || (cache_len_ >= gpu_kv_cap_);
-        prefill_ram_fill_ = prefill_start_empty && (off + (size_t)S >= tokens.size());
-        if (long_ctx) {
-            ensure_prefill_kv(cache_len_ + S);
-            allocated_long = true;
-        }
-        const int64_t pos_chunk0 = cache_len_;
-        if (progress) {
-            double el = pnow() - t_start_pf;
-            std::fprintf(stderr, "[pf] superchunk start pos=%lld S=%d long=%d elapsed=%.1fs\n",
-                         (long long)pos_chunk0, S, long_ctx ? 1 : 0, el);
-            std::fflush(stderr);
-        }
-        if (layer_prefetch) launch_prefetch(0);
-        arena_used_ = 0;
-        float* streams = alloc_f32((size_t)S * H_ * D_);
-        const int persist_end = (int)arena_used_;
-        std::vector<uint16_t> kv_host_k, kv_host_v;
-        std::vector<int8_t> kv_host_kq, kv_host_vq;
-        std::vector<uint16_t> kv_host_ks, kv_host_vs;
-        double temb0 = pnow();
-        // Batch-load unique token embeddings for the whole chunk with concurrent reads; random
-        // 4 KiB preads one token at a time dominated long-prompt host time.
-        std::vector<int32_t> tok_uid((size_t)S, -1);
+    struct EmbedChunk {
+        std::vector<int32_t> tok_uid;
+        std::vector<int8_t> tok_vision;
+        std::vector<uint16_t> embed_unique;
+    };
+    auto prepare_embed_chunk = [&](size_t chunk_off, int chunk_len, int64_t chunk_pos) {
+        EmbedChunk out;
+        out.tok_uid.assign((size_t)chunk_len, -1);
+        out.tok_vision.assign((size_t)chunk_len, 0);
         std::vector<int64_t> uids;
-        std::vector<int8_t> tok_vision((size_t)S, 0);
-        {
-            std::unordered_map<int64_t, int32_t> uid_map;
-            uid_map.reserve((size_t)S * 2u);
-            for (size_t t = 0; t < (size_t)S; ++t) {
-                const int64_t tok = tokens[off + t];
-                if (tok < 0 || tok >= cfg.vocab_size)
-                    throw std::runtime_error("token out of range");
-                const int64_t gpos = pos_chunk0 + (int64_t)t;
-                bool vis = false;
-                for (const auto& sp : vision_spans_) {
-                    if (gpos >= sp.pos_start && gpos < sp.pos_start + sp.n_rows) {
-                        vis = true;
-                        break;
-                    }
+        std::unordered_map<int64_t, int32_t> uid_map;
+        uid_map.reserve((size_t)chunk_len * 2u);
+        for (int t = 0; t < chunk_len; ++t) {
+            const int64_t tok = tokens[chunk_off + (size_t)t];
+            if (tok < 0 || tok >= cfg.vocab_size)
+                throw std::runtime_error("token out of range");
+            const int64_t gpos = chunk_pos + (int64_t)t;
+            bool vis = false;
+            for (const auto& sp : vision_spans_) {
+                if (gpos >= sp.pos_start && gpos < sp.pos_start + sp.n_rows) {
+                    vis = true;
+                    break;
                 }
-                if (vis) {
-                    tok_vision[t] = 1;
-                    continue;
-                }
-                auto ins = uid_map.emplace(tok, (int32_t)uids.size());
-                if (ins.second) uids.push_back(tok);
-                tok_uid[t] = ins.first->second;
             }
+            if (vis) {
+                out.tok_vision[(size_t)t] = 1;
+                continue;
+            }
+            auto ins = uid_map.emplace(tok, (int32_t)uids.size());
+            if (ins.second) uids.push_back(tok);
+            out.tok_uid[(size_t)t] = ins.first->second;
         }
-        const size_t erow_bytes = (size_t)D_ * 2;
         if (uids.size() > 1) {
             std::sort(uids.begin(), uids.end());
             std::unordered_map<int64_t, int32_t> sorted_map;
             sorted_map.reserve(uids.size() * 2u);
             for (size_t i = 0; i < uids.size(); ++i) sorted_map[uids[i]] = (int32_t)i;
-            for (size_t t = 0; t < (size_t)S; ++t) {
-                if (tok_vision[t]) continue;
-                tok_uid[t] = sorted_map[tokens[off + t]];
+            for (int t = 0; t < chunk_len; ++t) {
+                if (out.tok_vision[(size_t)t]) continue;
+                out.tok_uid[(size_t)t] = sorted_map[tokens[chunk_off + (size_t)t]];
             }
         }
-        std::vector<uint16_t> embed_unique(uids.size() * (size_t)D_);
+        const size_t erow_bytes = (size_t)D_ * 2;
+        out.embed_unique.resize(uids.size() * (size_t)D_);
         if (!uids.empty()) {
             const int efd = W_.source.file_fd(W_.embed.src_file);
             bool ok_batch = false;
@@ -4904,7 +4898,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                         struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
                         if (!sqe) break;
                         io_uring_prep_read(sqe, efd,
-                                           embed_unique.data() + next * (size_t)D_,
+                                           out.embed_unique.data() + next * (size_t)D_,
                                            (unsigned)erow_bytes,
                                            (off_t)(W_.embed.src_offset +
                                                    (uint64_t)uids[next] * erow_bytes));
@@ -4931,20 +4925,72 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             }
             if (!ok_batch) {
                 for (size_t i = 0; i < uids.size(); ++i)
-                    W_.source.read_at(W_.embed.src_file, embed_unique.data() + i * (size_t)D_,
+                    W_.source.read_at(W_.embed.src_file,
+                                      out.embed_unique.data() + i * (size_t)D_,
                                       erow_bytes, W_.embed.src_offset +
                                       (uint64_t)uids[i] * erow_bytes);
             }
         }
+        return out;
+    };
+    EmbedChunk embed_prefetched;
+    bool embed_pf_ready = false;
+    std::string embed_pf_error;
+    std::jthread embed_pf_thread;
+    size_t chunk_idx = 0;
+    while (off < tokens.size()) {
+        if (chunk_idx >= chunk_plan.size() || chunk_plan[chunk_idx].first != off)
+            throw std::runtime_error("forward_prefill: chunk plan mismatch");
+        const int S = chunk_plan[chunk_idx].second;
+        const bool long_ctx = long_only || (cache_len_ >= gpu_kv_cap_);
+        prefill_ram_fill_ = prefill_start_empty && (off + (size_t)S >= tokens.size());
+        if (long_ctx) {
+            ensure_prefill_kv(cache_len_ + S);
+            allocated_long = true;
+        }
+        const int64_t pos_chunk0 = cache_len_;
+        if (progress) {
+            double el = pnow() - t_start_pf;
+            std::fprintf(stderr, "[pf] superchunk start pos=%lld S=%d long=%d elapsed=%.1fs\n",
+                         (long long)pos_chunk0, S, long_ctx ? 1 : 0, el);
+            std::fflush(stderr);
+        }
+        if (layer_prefetch) launch_prefetch(0);
+        arena_used_ = 0;
+        float* streams = alloc_f32((size_t)S * H_ * D_);
+        const int persist_end = (int)arena_used_;
+        std::vector<uint16_t> kv_host_k, kv_host_v;
+        std::vector<int8_t> kv_host_kq, kv_host_vq;
+        std::vector<uint16_t> kv_host_ks, kv_host_vs;
+        double temb0 = pnow();
+        static const bool eprof = std::getenv("XXQ_EMB_PROFILE") != nullptr;
+        double te_prep = 0, te_cpu = 0, te_h2d = 0, te_gpu = 0;
+        EmbedChunk cur_embed;
+        double te_mark = pnow();
+        if (embed_pf_thread.joinable()) {
+            embed_pf_thread.join();
+            if (!embed_pf_error.empty()) {
+                const std::string msg = embed_pf_error;
+                embed_pf_error.clear();
+                throw std::runtime_error("embedding prefetch failed: " + msg);
+            }
+            if (!embed_pf_ready) throw std::runtime_error("embedding prefetch missing");
+            cur_embed = std::move(embed_prefetched);
+            embed_pf_ready = false;
+        } else {
+            cur_embed = prepare_embed_chunk(off, S, pos_chunk0);
+        }
+        if (eprof) te_prep = pnow() - te_mark;
         const bool embed_bf16 = (W_.embed.dtype == "BF16");
         for (int sub = 0; sub < S; sub += kSub) {
             const int m = std::min(kSub, S - sub);
             arena_used_ = persist_end;
+            double tc0 = eprof ? pnow() : 0.0;
             std::vector<float> emb_host((size_t)m * D_);
             for (int t = 0; t < m; ++t) {
                 const int tt = sub + t;
                 const int64_t gpos = pos_chunk0 + tt;
-                if (tok_vision[(size_t)tt]) {
+                if (cur_embed.tok_vision[(size_t)tt]) {
                     const float* vrow = nullptr;
                     for (const auto& sp : vision_spans_) {
                         if (gpos >= sp.pos_start && gpos < sp.pos_start + sp.n_rows) {
@@ -4957,7 +5003,8 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                                           (size_t)D_ * sizeof(float));
                     continue;
                 }
-                const uint16_t* raw = embed_unique.data() + (size_t)tok_uid[(size_t)tt] * (size_t)D_;
+                const uint16_t* raw =
+                    cur_embed.embed_unique.data() + (size_t)cur_embed.tok_uid[(size_t)tt] * (size_t)D_;
                 float* dst = emb_host.data() + (size_t)t * D_;
                 if (embed_bf16) {
                     int i = 0;
@@ -4979,13 +5026,47 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                     for (int i = 0; i < D_; ++i) dst[i] = f16_to_f32(raw[i]);
                 }
             }
+            double tc1 = eprof ? pnow() : 0.0;
+            if (eprof) te_cpu += tc1 - tc0;
             float* emb_dev = alloc_f32(m * D_);
             cuda_ok(cudaMemcpy(emb_dev, emb_host.data(), emb_host.size() * sizeof(float),
                                cudaMemcpyHostToDevice),
                      "copy prefill emb");
+            double tc2 = eprof ? pnow() : 0.0;
+            if (eprof) te_h2d += tc2 - tc1;
             psync(); double te0 = pnow();
             cuda::expand_streams_batch(emb_dev, m, streams + (size_t)sub * H_ * D_, H_, D_, 0);
             psync(); tp_embed += pnow() - te0;
+            if (eprof) te_gpu += pnow() - tc2;
+        }
+        const size_t embed_uniq_count =
+            D_ > 0 ? cur_embed.embed_unique.size() / (size_t)D_ : 0;
+        {
+            EmbedChunk empty;
+            cur_embed = std::move(empty);
+        }
+        if (chunk_idx + 1 < chunk_plan.size()) {
+            const size_t noff = chunk_plan[chunk_idx + 1].first;
+            const int nlen = chunk_plan[chunk_idx + 1].second;
+            const int64_t npos = pos_chunk0 + (int64_t)S;
+            embed_pf_ready = false;
+            embed_pf_error.clear();
+            embed_pf_thread = std::jthread(
+                [this, &tokens, noff, nlen, npos, &prepare_embed_chunk,
+                 &embed_prefetched, &embed_pf_ready, &embed_pf_error]() {
+                    try {
+                        embed_prefetched = prepare_embed_chunk(noff, (int)nlen, npos);
+                        embed_pf_ready = true;
+                    } catch (const std::exception& e) {
+                        embed_pf_error = e.what();
+                    } catch (...) {
+                        embed_pf_error = "unknown error";
+                    }
+                });
+        }
+        if (eprof) {
+            std::fprintf(stderr, "embprof[S=%d uniq=%zu]: prep=%.4f cpu=%.4f h2d=%.4f gpu=%.4f total=%.4f\n",
+                         S, embed_uniq_count, te_prep, te_cpu, te_h2d, te_gpu, pnow() - temb0);
         }
         tp_emball += pnow() - temb0;
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {

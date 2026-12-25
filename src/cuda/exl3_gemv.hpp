@@ -82,6 +82,13 @@ void moe_preh_gemm_tasks(const MoePrehTask* task_dev, int n_tasks, int kbits, in
                          const uint8_t* exp_base, size_t exp_stride,
                          size_t trellis_off, size_t svh_off, const void* A_h128,
                          void* Y_out, bool round_out, bool out_half, cudaStream_t stream);
+void moe_preh_gemm_tasks_dual(const MoePrehTask* task_dev, int n_tasks, int kbits, int K, int N,
+                              size_t gate_trellis_off, size_t gate_svh_off,
+                              size_t up_trellis_off, size_t up_svh_off,
+                              const void* A_gate, const void* A_up,
+                              const uint8_t* exp_base, size_t exp_stride,
+                              void* Y_gate, void* Y_up, bool round_out, bool out_half,
+                              cudaStream_t stream);
 void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt, int ldx,
                            int out_stride, const float* x, const int32_t* row_src, bool round_out,
                            void* task_dev, cudaStream_t stream);
