@@ -23,7 +23,7 @@ done
 work="$(mktemp -d "${TMPDIR:-/tmp}/xxq-package.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 stage="$work/$PKG"
-mkdir -p "$stage/bin" "$stage/lib" "$stage/server" "$stage/docs" "$OUT"
+mkdir -p "$stage/bin" "$stage/lib" "$stage/server" "$stage/docs" "$stage/assets" "$OUT"
 
 install -m 755 "$ROOT/build/xxq-engine" "$stage/bin/xxq-engine"
 install -m 755 "$ROOT/build/xxq-info" "$stage/bin/xxq-info"
@@ -33,6 +33,7 @@ find "$stage/server" -type d -name __pycache__ -prune -exec rm -rf {} +
 find "$stage/server" -type f -name '*.pyc' -delete
 install -m 644 "$ROOT/README.md" "$ROOT/USAGE.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/VERSION" "$stage/"
 install -m 644 "$ROOT/docs/BUILD.md" "$stage/docs/BUILD.md"
+cp -a "$ROOT/assets/." "$stage/assets/"
 
 # Bundle liburing so the engine runs without installing liburing on the target machine.
 uring="$(ldd "$ROOT/build/xxq-engine" | awk '/liburing\.so/ {print $3; exit}')"
