@@ -84,6 +84,10 @@ void moe_preh_precompute_down_half(const void* x_half, int ldx, int x_row_base,
                                    const uint8_t* exp_base, size_t exp_stride, size_t suh_off,
                                    const int16_t* row_slot, void* A_down, int n_wave, int K,
                                    cudaStream_t stream);
+void moe_preh_precompute_down_silu_half(const void* gate_half, const void* up_half, int ldx,
+                                         int x_row_base, const uint8_t* exp_base, size_t exp_stride,
+                                         size_t suh_off, const int16_t* row_slot, void* A_down,
+                                         int n_wave, int K, cudaStream_t stream);
 void moe_preh_gemm_tasks(const MoePrehTask* task_dev, int n_tasks, int kbits, int K, int N,
                          const uint8_t* exp_base, size_t exp_stride,
                          size_t trellis_off, size_t svh_off, const void* A_h128,

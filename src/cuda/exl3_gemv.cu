@@ -2357,6 +2357,59 @@ void exl3_precompute_h128_moe_kernel(const float* __restrict__ X_src_f, int ldx,
     *reinterpret_cast<uint2*>(A_h128 + (size_t)row * K + k0 + lane * 4) = o;
 }
 
+__device__ __forceinline__ float hval_f32(float x) {
+    return __half2float(__float2half_rn(x));
+}
+
+// Down-projection H128 precompute fused with the exact half silu(gate)*up activation. Reading
+// gate+up once here avoids writing the silu result back to gate_rows and re-reading it.
+__global__ __launch_bounds__(128)
+void exl3_precompute_h128_moe_silu_kernel(
+    const uint16_t* __restrict__ gate, const uint16_t* __restrict__ up, int ldx, int x_row_base,
+    const uint8_t* __restrict__ exp_base, size_t exp_stride, size_t suh_off,
+    const int16_t* __restrict__ row_slot, __half* __restrict__ A_h128, int n_wave, int K) {
+    const int kb_per_row = K >> 7;
+    const int wid = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    if (wid >= n_wave * kb_per_row) return;
+    const int row = wid / kb_per_row;
+    const int k0 = (wid - row * kb_per_row) << 7;
+    const int lane = (int)threadIdx.x & 31;
+    const int src_row = x_row_base + row;
+    const int off = k0 + lane * 4;
+    const uint2 gv = *reinterpret_cast<const uint2*>(gate + (size_t)src_row * ldx + off);
+    const uint2 uv = *reinterpret_cast<const uint2*>(up + (size_t)src_row * ldx + off);
+    const uint16_t gb[4] = {(uint16_t)(gv.x & 0xffffu), (uint16_t)(gv.x >> 16),
+                            (uint16_t)(gv.y & 0xffffu), (uint16_t)(gv.y >> 16)};
+    const uint16_t ub[4] = {(uint16_t)(uv.x & 0xffffu), (uint16_t)(uv.x >> 16),
+                            (uint16_t)(uv.y & 0xffffu), (uint16_t)(uv.y >> 16)};
+    float xf[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float g = __half2float(__ushort_as_half(gb[j]));
+        const float u = __half2float(__ushort_as_half(ub[j]));
+        const float e = hval_f32(expf(-g));
+        const float s = hval_f32(1.0f + e);
+        const float r = hval_f32(1.0f / s);
+        const float silu = hval_f32(g * r);
+        const uint16_t act = __half_as_ushort(__float2half_rn(hval_f32(silu * u)));
+        xf[j] = __half2float(__ushort_as_half(act));
+    }
+    const uint8_t* ep = exp_base + (size_t)(uint16_t)row_slot[row] * exp_stride;
+    const __half* suh = reinterpret_cast<const __half*>(ep + suh_off);
+    float s0x, s0y, s1x, s1y;
+    load_half4(suh + off, s0x, s0y, s1x, s1y);
+    float v0 = xf[0] * s0x, v1 = xf[1] * s0y, v2 = xf[2] * s1x, v3 = xf[3] * s1y;
+    hadamard128_warp(v0, v1, v2, v3, lane);
+    const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+    const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+    const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+    const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+    uint2 o;
+    o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+    o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+    *reinterpret_cast<uint2*>(A_h128 + (size_t)row * K + off) = o;
+}
+
 // Row-block dual precompute: each warp owns one 128-dim K chunk and loops over a 32-row
 // assignment block, reusing the expert's suh transform for consecutive rows of the same expert
 // (rows are grouped by expert within a wave).  Cuts suh traffic from per-row to per-block.
@@ -2865,6 +2918,23 @@ void moe_preh_precompute_down_half(const void* x_half, int ldx, int x_row_base,
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("moe precompute down half launch: ") +
+                                 cudaGetErrorString(e));
+}
+
+void moe_preh_precompute_down_silu_half(const void* gate_half, const void* up_half, int ldx,
+                                         int x_row_base, const uint8_t* exp_base, size_t exp_stride,
+                                         size_t suh_off, const int16_t* row_slot, void* A_down,
+                                         int n_wave, int K, cudaStream_t stream) {
+    const int chunks = n_wave * (K >> 7);
+    const int blocks = (chunks + 3) / 4;
+    if (blocks <= 0) return;
+    exl3_precompute_h128_moe_silu_kernel<<<blocks, 128, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(gate_half),
+        reinterpret_cast<const uint16_t*>(up_half), ldx, x_row_base, exp_base, exp_stride, suh_off,
+        row_slot, reinterpret_cast<__half*>(A_down), n_wave, K);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("moe precompute down silu launch: ") +
                                  cudaGetErrorString(e));
 }
 

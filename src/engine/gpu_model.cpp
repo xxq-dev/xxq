@@ -4624,13 +4624,10 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                        a_gate, a_up, exp_cache_dev_, rec_bytes, gate_rows,
                                        up_rows, true, true, 0);
         if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_gu += x - wt0; wt0 = x; }
-        cuda::silu_mul_half_h2h(gate_rows + (size_t)base * I, up_rows + (size_t)base * I,
-                                gate_rows + (size_t)base * I, rows * I, 0);
+        cuda::moe_preh_precompute_down_silu_half(
+            gate_rows, up_rows, I, base, exp_cache_dev_, rec_bytes, L.down_suh,
+            slot_dev + base, reinterpret_cast<void*>(a_gate), rows, I, 0);
         if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_silu += x - wt0; wt0 = x; }
-        cuda::moe_preh_precompute_down_half(gate_rows, I, base, exp_cache_dev_, rec_bytes,
-                                            L.down_suh, slot_dev + base,
-                                            reinterpret_cast<void*>(a_gate), rows, I, 0);
-        if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_pred += x - wt0; wt0 = x; }
         if (grouped_full && full_wave_built) {
             // A_up is consumed by the gate/up GEMM above; reuse its arena space for dy_half.
             arena_used_ = (size_t)after_a_gate_mark;
