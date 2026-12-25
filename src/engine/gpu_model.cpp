@@ -4306,11 +4306,6 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         (arena_floats_ > arena_used_ ? arena_floats_ - arena_used_ : 0) * sizeof(float);
     const bool grouped_full = moe_grouped_on && kv_q8_ && K == 8 && H == 2048 && I == 512 &&
                               peak_grouped_bytes <= arena_free_bytes;
-    if (std::getenv("XXQ_MOE_DEBUG")) {
-        std::fprintf(stderr, "moegrp: on=%d q8=%d m=%d peak=%zu free=%zu arena_fl=%zu used=%zu\n",
-                     (int)moe_grouped_on, (int)kv_q8_, m, peak_grouped_bytes, arena_free_bytes,
-                     arena_floats_, arena_used_);
-    }
     float* dy_all = nullptr;
     void* dy_half = nullptr;
     int after_a_gate_mark = 0;
