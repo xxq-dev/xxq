@@ -111,7 +111,7 @@ void hadamard128(double* v, int n_blocks) {
 }
 
 void dequant_inner(const uint16_t* trellis, int kt, int nt, int k2, float* out) {
-    const int n_in = kt * 16, n_out = nt * 16;
+    const int n_out = nt * 16;
     const int words = 8 * k2;  // uint16 words in one tile = 16*K
     const uint16_t* tab = mul1_table_bits();
     uint16_t st[256];

@@ -425,10 +425,6 @@ __global__ void expand_streams_kernel(const float* __restrict__ emb, float* __re
     streams[i] = emb[i % D];
 }
 
-__device__ __forceinline__ void argmax_merge(float& bv, int& bi, float v, int i) {
-    if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
-}
-
 __global__ void argmax_block_kernel(const float* __restrict__ x, int n,
                                     float* __restrict__ bval, int32_t* __restrict__ bidx) {
     const int tid = threadIdx.x;
@@ -877,7 +873,6 @@ void qsa_block_scores_kernel(const float* __restrict__ q_idx, const uint16_t* __
         float loc[4];
 #pragma unroll
         for (int h = 0; h < 4; ++h) loc[h] = 0.0f;
-        const float* qb = reinterpret_cast<const float*>(sh_q) + d0;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             if (h < ih) {
@@ -885,7 +880,6 @@ void qsa_block_scores_kernel(const float* __restrict__ q_idx, const uint16_t* __
                 loc[h] = fmaf(qr[0], p0, fmaf(qr[1], p1, fmaf(qr[2], p2, qr[3] * p3)));
             }
         }
-        (void)qb;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             float v = loc[h];
@@ -1003,7 +997,7 @@ void qsa_topk_blocks_kernel(const float* __restrict__ scores, int nb, int K,
     __shared__ uint32_t whist[NW * 256];
     __shared__ uint32_t whtot[256];
     __shared__ uint32_t sh_warp_off[NW + 1];
-    __shared__ uint32_t sh_prefix, sh_digit, sh_rank, sh_cnt;
+    __shared__ uint32_t sh_digit, sh_rank, sh_cnt;
     __shared__ int32_t sh_sel[512];
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -1291,7 +1285,7 @@ void qsa_topk_blocks_batch_kernel(const float* __restrict__ scores_base, int sco
     __shared__ uint32_t whist[NW * 256];
     __shared__ uint32_t whtot[256];
     __shared__ uint32_t sh_warp_off[NW + 1];
-    __shared__ uint32_t sh_prefix, sh_digit, sh_rank, sh_cnt;
+    __shared__ uint32_t sh_digit, sh_rank, sh_cnt;
     __shared__ int32_t sh_sel[512];
     const int row = (int)blockIdx.x;
     const int nb = (int)((pos_base + row + 1) / cr);

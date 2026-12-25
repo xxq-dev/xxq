@@ -576,7 +576,6 @@ void KvDiskStore::gather(int slot, const int32_t* tokens, int n, uint16_t* k_out
         cache_hits_ += (uint64_t)n;
         return;
     }
-    const int64_t half_bytes = (int64_t)kv_dim_ * 2;
     const uint64_t key_base = (uint64_t)slot * (uint64_t)max_blocks_;
     const size_t mask = (size_t)(cache_blocks_ - 1);
     auto cache_idx = [&](uint64_t key) -> size_t {

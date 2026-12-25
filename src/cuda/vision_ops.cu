@@ -837,7 +837,6 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
         __half* vh = reinterpret_cast<__half*>(ws + l.off_v);
         float* d_out = reinterpret_cast<float*>(ws + l.off_out);
         const int gx = l.gx_patches, gy = l.gy_patches;
-        const uint8_t* wbase = use_dev_cache ? hc : ws;
         const uint16_t* w_patch = reinterpret_cast<const uint16_t*>(use_dev_cache ? (hc + wl.off_patch_w) : (ws + l.off_patch_w));
         const float* p_patch_b = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_patch_b) : (ws + l.off_patch_b));
         const float* p_pos = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_pos) : (ws + l.off_pos));
@@ -847,7 +846,6 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
         const float* p_mm1_b = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_mm1_b) : (ws + l.off_mm1_b));
         const uint16_t* p_mm2_w = reinterpret_cast<const uint16_t*>(use_dev_cache ? (hc + wl.off_mm2_w) : (ws + l.off_mm2_w));
         const float* p_mm2_b = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_mm2_b) : (ws + l.off_mm2_b));
-        (void)wbase;
 
         size_t mark_patch0 = vmark();
         bf16_gemm_tc(reinterpret_cast<const uint16_t*>(ws + l.off_patches),
@@ -864,8 +862,6 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
         const float scale_log2 = (1.0f / sqrtf((float)VD)) * 1.4426950408889634f;
         bool copy_busy[2] = {true, false};
         bool gpu_used[2] = {false, false};
-        bool merger_preloaded = false;
-        size_t mark_last_l1 = 0;
         for (int lyr = 0; lyr < VDEPTH; ++lyr) {
             const int cur = lyr & 1;
             if (!use_dev_cache)
@@ -917,7 +913,6 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
                             pre_exc = std::current_exception();
                         }
                     });
-                    merger_preloaded = true;
                 }
             }
             const uint8_t* lw = use_dev_cache
@@ -952,8 +947,7 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
             if (vprof) vmark();
             bias_residual_k<<<(int)(((size_t)n * VH + 255) / 256), 256, 0, 0>>>(x, g, lf(lo.bdown), (size_t)n * VH, VH);
             ck(cudaGetLastError(), "vision layer");
-            size_t mark_l1 = vmark();
-            mark_last_l1 = mark_l1;
+            if (vprof) vmark();
             if (!use_dev_cache) {
                 ck(cudaEventRecord(ev_gpu[cur], 0), "vision gpu layer record");
                 gpu_used[cur] = true;
@@ -1003,7 +997,6 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
         size_t mark_merge0 = vmark();
 
         // ---- merger (weights preloaded during the final block) ----
-        (void)merger_preloaded;
         layernorm_k<<<(n + 3) / 4, 128, 0, 0>>>(x, p_mnorm_w, p_mnorm_b, act, n, VH, eps);
         bf16_gemm_tc(act, p_mm1_w, g, m, 4 * VH, 4 * VH, 0);
         bias_gelu_k<<<(int)(((size_t)m * 4 * VH + 255) / 256), 256, 0, 0>>>(
@@ -1047,7 +1040,6 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
             for (int j = 0; j < 11; ++j)
                 std::fprintf(stderr, "vision_prof_%s=%.4f", names[j], sums[j]);
             std::fprintf(stderr, "\n");
-            (void)mark_last_l1;
             for (auto e : ev_pairs) cudaEventDestroy(e);
         }
         const size_t out_elems = (size_t)m * VPROJ;

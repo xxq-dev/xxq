@@ -1003,7 +1003,7 @@ void gdn_recurrence_chunk_v2_kernel(const float* __restrict__ conv_out,
     __shared__ uint32_t sh_st[128 * 64];
     __shared__ float sh_q[128], sh_k[128];
     __shared__ float sh_rq[4], sh_rk[4], sh_inv[2];
-    const int v0 = 2 * tid, v1 = v0 + 1;
+    const int v0 = 2 * tid;
     const int sw = tid;  // word column 0..63
     uint16_t* stg = state + (size_t)vh * 128 * 128;
     // Load global state [k][v] into packed shared [k][64 words].
@@ -2915,11 +2915,6 @@ void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16
 }
 
 static void qsa_batch_scores_q8_tc_halfout(const float* qrope, const int8_t* kq_buf,
-                                           const float* k_scale, const int32_t* indices,
-                                           const int32_t* ntok, int m, int nmax,
-                                           void* scores_half, int kv_dim, float scale, int split,
-                                           int kv_heads, cudaStream_t s);
-static void qsa_batch_scores_q8_tc_halfout(const float* qrope, const int8_t* kq_buf,
                                            const uint16_t* k_scale_bits, const int32_t* indices,
                                            const int32_t* ntok, int m, int nmax, void* scores_half,
                                            int kv_dim, float scale, int split, int kv_heads,
@@ -3012,33 +3007,6 @@ void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const floa
     qsa_batch_scores_q8_tc_kernel<float, 3, false><<<grid, block, 0, s>>>(
         qrope, kq_buf, k_scale, indices, ntok, m, nmax, scores, kv_dim, scale, split, kv_heads);
     ck(cudaGetLastError(), "qsa_batch_scores_q8_tc");
-}
-
-static void qsa_batch_scores_q8_tc_halfout(const float* qrope, const int8_t* kq_buf,
-                                           const float* k_scale, const int32_t* indices,
-                                           const int32_t* ntok, int m, int nmax,
-                                           void* scores_half, int kv_dim, float scale, int split,
-                                           int kv_heads, cudaStream_t s) {
-    if (m <= 0) return;
-    if (kv_dim != 512 || kv_heads != 2)
-        throw std::runtime_error("qsa_batch_scores_q8_tc_halfout: expected kv_dim 512, kv_heads 2");
-    static bool carveout_set = false;
-    if (!carveout_set) {
-        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<float, 3, true>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             cudaSharedmemCarveoutMaxShared);
-        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<float, 3, false>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             cudaSharedmemCarveoutMaxShared);
-        ck(cudaGetLastError(), "qsa_batch_scores_q8_tc_halfout carveout");
-        carveout_set = true;
-    }
-    dim3 grid((unsigned)m, (unsigned)split, (unsigned)kv_heads);
-    dim3 block(128, 1, 1);
-    qsa_batch_scores_q8_tc_kernel<float, 3, true><<<grid, block, 0, s>>>(
-        qrope, kq_buf, k_scale, indices, ntok, m, nmax,
-        reinterpret_cast<float*>(scores_half), kv_dim, scale, split, kv_heads);
-    ck(cudaGetLastError(), "qsa_batch_scores_q8_tc_halfout");
 }
 
 void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const uint16_t* k_scale_bits,
@@ -4270,7 +4238,6 @@ void gdn_recurrence_chunk_wy_kernel(const void* __restrict__ conv_out_raw,
     float* shG = shB + 64;
     float* shBD = shG + 64;
     float* shKS = shBD + 64;
-    float* shWarp = shKS + 64;
 
     const int vh = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;

@@ -1698,7 +1698,6 @@ void moe_expert_gemm_task_kernel(const MoeGemmTaskDev* __restrict__ tasks,
                                  const float* __restrict__ x, int ldx,
                                  const int32_t* __restrict__ row_src, int kt, int nt,
                                  int out_stride) {
-    constexpr int K = 4;
     constexpr int GROUPS = 2;
     constexpr int THREADS = 128;
     constexpr int NWARPS = 4;

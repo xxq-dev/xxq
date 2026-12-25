@@ -1209,9 +1209,16 @@ void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K
         int ord[16];
         const int np = (int)std::min<size_t>(pieces.size(), 16);
         for (int i = 0; i < np; ++i) ord[i] = i;
-        std::sort(ord, ord + np, [&](int a, int b) {
-            return pieces[(size_t)a].src_rel < pieces[(size_t)b].src_rel;
-        });
+        for (int i = 1; i < np; ++i) {
+            const int key = ord[i];
+            int j = i - 1;
+            while (j >= 0 && pieces[(size_t)ord[j]].src_rel >
+                                     pieces[(size_t)key].src_rel) {
+                ord[j + 1] = ord[j];
+                --j;
+            }
+            ord[j + 1] = key;
+        }
         for (int i = 0; i < np; ++i) {
             const auto& pc = pieces[(size_t)ord[i]];
             if (nruns > 0 && runs[nruns - 1].src_rel + runs[nruns - 1].size == pc.src_rel &&
@@ -1608,7 +1615,6 @@ void GpuModel::init_expert_cache_meta() {
 
 void GpuModel::init_ram_cache_meta() {
     const int nkeys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
-    const int E = W_.cfg.num_experts;
     if ((int)ram_freq_.size() != nkeys) ram_freq_.assign((size_t)nkeys, 0);
     if ((int)prefill_admit_.size() != nkeys) {
         prefill_admit_.assign((size_t)nkeys, 0);
@@ -2205,7 +2211,6 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
 }
 
 void GpuModel::drop_page_cache_for_ram_keys() {
-    const size_t rec = (size_t)exp_record_size_;
     const int E = W_.cfg.num_experts;
     if (ram_slots_ <= 0) return;
     for (int key = 0; key < (int)ram_map_.size(); ++key) {
@@ -3549,7 +3554,6 @@ void GpuModel::start_ple_prefetch_chunk(const int64_t* tokens, int n, int64_t id
     if (!W_.has_ple || n <= 0) return;
     if (ple_pf_thread_.joinable()) ple_pf_thread_.join();
     const int num_heads = 16;
-    const int head_dim = 128;
     const int row_bytes = (int)W_.source.ple_row_bytes;
     if (row_bytes != 66) throw std::runtime_error("PLE row bytes changed");
     const size_t need = (size_t)n * (size_t)num_heads * (size_t)row_bytes;
@@ -3697,9 +3701,7 @@ void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_de
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double pt0 = pprof ? pnow() : 0.0, pt_uid = 0, pt_sort = 0, pt_read = 0, pt_decode = 0, pt_h2d = 0;
     const ModelConfig& cfg = W_.cfg;
-    const int head_dim = 128;
     const int num_heads = 16;
-    const int ple_dim = cfg.ple_embed_dim;
     const int row_bytes = (int)W_.source.ple_row_bytes;
     if (row_bytes != 66) throw std::runtime_error("PLE row bytes changed");
     const int total_rows = m * num_heads;
@@ -4153,7 +4155,6 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         ntok_host.assign((size_t)m, 0);
     }
     const int base = (int)arena_used_;
-    int64_t blk_first = -1, blk_last = -1;
     if (cfg.rotary_dim != 64) throw std::runtime_error("qsa batch prep expects rotary_dim 64");
     int nd = 0;
     while (nd < m && (pos0 + nd + 1) <= cfg.indexer_sparse_threshold) ++nd;
@@ -4187,8 +4188,6 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         cuda::qsa_pool_batch(qk_all, raw_old, tensor_dev_u16(lw.qsa.k_layernorm),
                              is_bf16(lw.qsa.k_layernorm), ls.pooled, pos0, bi_first, nb_done,
                              qk_stride, ih, eps, inv_freq_dev_, mrope_ptr(), 0);
-        blk_first = bi_first;
-        blk_last = bi_last;
     }
     cuda::qsa_q_prep_batch(qg_all, qrope_all, gg_all, tensor_dev_u16(lw.qsa.q_norm),
                            is_bf16(lw.qsa.q_norm), pos0, m, qh, eps, inv_freq_dev_, mrope_ptr(), 0);
@@ -4382,7 +4381,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     static const bool mprof = std::getenv("XXQ_PREFILL_PROFILE_DETAIL") != nullptr;
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double p_t0 = pnow();
-    double p_route = 0, p_tasks = 0, p_shared = 0, p_load = 0;
+    double p_route = 0, p_shared = 0, p_load = 0;
     const ModelConfig& cfg = W_.cfg;
     const int H = cfg.hidden_size, I = cfg.moe_intermediate_size;
     const int E = cfg.num_experts, K = cfg.num_experts_per_tok;
@@ -4472,8 +4471,6 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                             cudaMemcpyHostToDevice, 0), "moe sel assign h2d");
 
     const ExpertLayout& L = W_.source.layout;
-    const int kt_gu = H / 16, nt_gu = I / 16;
-    const int kt_d = I / 16, nt_d = H / 16;
     uint16_t* gate_rows = reinterpret_cast<uint16_t*>(
         alloc_f32((int)(((size_t)total_assign * I + 1) / 2)));
     uint16_t* up_rows = reinterpret_cast<uint16_t*>(
@@ -4702,7 +4699,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     }
 
     if (mprof) cuda_ok(cudaStreamSynchronize(0), "moepf detail sync");
-    double p_t3 = pnow(); p_tasks += p_t3 - p_t2;
+    double p_t3 = pnow();
     if (streams_apply && post_apply) {
         cuda::moe_weighted_finalize_apply(kv_q8_ ? dy_half : (void*)dy_all, kv_q8_,
                                           sel_assign_dev, rw_dev, sdown, sg,
@@ -4757,7 +4754,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     const bool progress = std::getenv("XXQ_PROGRESS") != nullptr;
     auto t_start_pf = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-    double tp_hc = 0, tp_gdn = 0, tp_qsa = 0, tp_moe = 0, tp_apply = 0, tp_ple = 0, tp_embed = 0, tp_exp = 0;
+    double tp_hc = 0, tp_gdn = 0, tp_qsa = 0, tp_moe = 0, tp_apply = 0, tp_ple = 0, tp_embed = 0;
     double tp_prefwait = 0, tp_preload = 0, tp_kvwb = 0, tp_kvd2h = 0, tp_kvapp = 0;
     double tp_emball = 0;
     auto psync = [&]() { if (pprof) cudaStreamSynchronize(0); };
@@ -4789,7 +4786,8 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     const size_t temp_need_floats = prefill_temp_need(probe_s);
     if (mtp_spec_ && mtp_len_ != cache_len_)
         throw std::runtime_error("MTP state desynchronized in forward_prefill");
-    if (!(cache_len_ + (int64_t)total_new > gpu_kv_cap_ || cache_len_ == 0 && total_new > (size_t)gpu_kv_cap_)) {
+    if (!(cache_len_ + (int64_t)total_new > gpu_kv_cap_ ||
+          (cache_len_ == 0 && total_new > (size_t)gpu_kv_cap_))) {
         // Short/mirror-resident prefill path needs the GPU KV mirror.
         if (total_new <= (size_t)gpu_kv_cap_) ensure_gpu_kv_mirror();
     }
@@ -6105,7 +6103,6 @@ void GpuModel::replay_target_state(int k, const int64_t* tokens, const int64_t s
     // Restore QSA raw_block per layer and replay accepted raw rows into their slots.
     const int id = cfg.indexer_head_dim;
     const int cr = cfg.indexer_compress_ratio;
-    const int ih = cfg.indexer_n_heads;
     const size_t raw_slot_u16 = (size_t)4 * id;
     const int64_t pos0 = cache_len_;
     for (int i = 0; i < cfg.num_hidden_layers; ++i) {
