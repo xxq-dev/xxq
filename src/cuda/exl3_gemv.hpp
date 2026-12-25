@@ -32,6 +32,12 @@ bool exl3_gemv_rows_preh(const uint16_t* trellis, const void* suh_half, const vo
                          int kt, int nt, int words16, const float* x, int ldx, float* y, int ldy,
                          int m, bool round_out, void* workspace, void* preh_scratch,
                          cudaStream_t stream);
+// Fused gated-RMSNorm precompute + preh dense GEMM (Q8 GDN out_proj path).
+bool exl3_gemv_rows_preh_gated_norm(const uint16_t* trellis, const void* suh_half,
+                                    const void* svh_half, int kt, int nt, int words16,
+                                    const float* core, const float* gate, const void* norm_w,
+                                    bool norm_bf16, float* y, int m, float eps, bool round_out,
+                                    void* workspace, void* preh_scratch, cudaStream_t stream);
 
 // Exact multi-row EXL3 GEMV for small m (2..8): decodes each weight tile once and applies it to
 // all rows, preserving the single-row accumulation order per row (bit-identical to per-row

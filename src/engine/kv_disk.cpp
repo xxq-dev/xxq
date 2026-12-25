@@ -364,12 +364,37 @@ void KvDiskStore::read_sequential_q8(int slot, int64_t first, int n, int8_t* k_o
     };
     if (backend_ != Backend::Disk) {
         const size_t slot_base = (size_t)slot * (size_t)max_blocks_;
-        for (int i = 0; i < n; ++i) {
+        int i = 0;
+        while (i < n && ((first + i) & 3) != 0) {
             const int64_t t = first + i;
             if (t < 0 || t / 4 >= max_blocks_)
                 throw std::runtime_error("kv read_seq_q8: out of range");
             const uint8_t* blk = map_ + (slot_base + (size_t)(t / 4)) * blk_b;
-            copy_tok(blk, (int)(t % 4), i);
+            copy_tok(blk, (int)(t & 3), i);
+            ++i;
+        }
+        for (; i + 4 <= n; i += 4) {
+            const int64_t block = (first + i) / 4;
+            if (first + i < 0 || block >= max_blocks_)
+                throw std::runtime_error("kv read_seq_q8: out of range");
+            const uint8_t* blk = map_ + (slot_base + (size_t)block) * blk_b;
+            // K and V planes are contiguous 4-token groups in both layouts.
+            std::memcpy(k_out + (size_t)i * hb, blk, 4 * hb);
+            std::memcpy(v_out + (size_t)i * hb, blk + plane, 4 * hb);
+            const uint8_t* sblk = blk + 8 * (size_t)kv_dim_;
+            for (int j = 0; j < 4; ++j) {
+                std::memcpy(k_scale_out + (size_t)(i + j) * sc, sblk + (size_t)j * 2 * sb, sb);
+                std::memcpy(v_scale_out + (size_t)(i + j) * sc,
+                            sblk + (size_t)j * 2 * sb + sb, sb);
+            }
+        }
+        while (i < n) {
+            const int64_t t = first + i;
+            if (t < 0 || t / 4 >= max_blocks_)
+                throw std::runtime_error("kv read_seq_q8: out of range");
+            const uint8_t* blk = map_ + (slot_base + (size_t)(t / 4)) * blk_b;
+            copy_tok(blk, (int)(t & 3), i);
+            ++i;
         }
         return;
     }

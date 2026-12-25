@@ -359,6 +359,10 @@ private:
     size_t ple_ident_map_rows_ = 0;
     uint8_t* kv_wb_pin_ = nullptr;
     size_t kv_wb_pin_bytes_ = 0;
+    // Pinned double-buffer staging for QSA prior-KV reload during long prefill.
+    uint8_t* qsa_load_pin_ = nullptr;
+    size_t qsa_load_pin_bytes_ = 0;
+    cudaEvent_t qsa_load_ev_[2] = {nullptr, nullptr};
     // Long-context prefill layer KV staging (one full-attention layer at a time; freed after prefill).
     uint16_t* pref_k_ = nullptr;
     uint16_t* pref_v_ = nullptr;
@@ -410,6 +414,10 @@ private:
                     float* mixed_dev);
     void gemv_exl3_dense_rows(const Exl3Ref& r, const std::string& section, const float* x, int m,
                               float* y, bool round_out);
+    bool gemv_exl3_dense_rows_gated_norm(const Exl3Ref& r, const std::string& section,
+                                         const float* core, const float* gate,
+                                         const void* norm_w, bool norm_bf16, int m, float* y,
+                                         float eps, bool round_out);
     void hc_mix_prefill(const HCWeights& hc, const float* streams_batch, bool combine,
                         float* post_batch, float* mixed_batch, int m);
     void apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch, const float* post_in,

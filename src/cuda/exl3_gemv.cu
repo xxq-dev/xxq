@@ -2081,6 +2081,91 @@ void exl3_precompute_h128_f32_kernel(const float* __restrict__ x, int ldx,
     *reinterpret_cast<uint2*>(A_h128 + (size_t)row * K + k0 + lane * 4) = o;
 }
 
+// Fused gated RMSNorm (gemv core/z -> norm_half) + EXL3 H128 precompute.  One warp per
+// (token, value-head) chunk of 128 dims; duplicates the reduction/tree order and elementwise
+// rounding of gated_rms_norm_kernel/gemv_exl3_precompute_h128_f32_kernel bit-exactly.
+__device__ __forceinline__ float preh_half_round(float x) {
+    return __half2float(__float2half_rn(x));
+}
+__device__ __forceinline__ float preh_b8_to_float(uint16_t bits, bool bf16) {
+    if (bf16) return __uint_as_float((uint32_t)bits << 16);
+    return __half2float(__ushort_as_half(bits));
+}
+
+template <bool NORM_BF16>
+__global__ __launch_bounds__(128)
+void exl3_precompute_h128_f32_gated_norm_kernel(
+    const float* __restrict__ core, const float* __restrict__ gate,
+    const uint16_t* __restrict__ norm_w, float eps, const __half* __restrict__ suh,
+    __half* __restrict__ A_h128, int M, int K) {
+    const int kb_per_row = K >> 7;
+    const int wid = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    if (wid >= M * kb_per_row) return;
+    const int row = wid / kb_per_row;
+    const int k0 = (wid - row * kb_per_row) << 7;
+    const int lane = (int)threadIdx.x & 31;
+    const int off = lane * 4;
+    const float4 xv = *reinterpret_cast<const float4*>(core + (size_t)row * K + k0 + off);
+    const float4 gv = *reinterpret_cast<const float4*>(gate + (size_t)row * K + k0 + off);
+    const uint2 wq = *reinterpret_cast<const uint2*>(norm_w + off);
+    const uint16_t wbits[4] = {(uint16_t)(wq.x & 0xffffu), (uint16_t)(wq.x >> 16),
+                               (uint16_t)(wq.y & 0xffffu), (uint16_t)(wq.y >> 16)};
+    const float w0 = preh_b8_to_float(wbits[0], NORM_BF16);
+    const float w1 = preh_b8_to_float(wbits[1], NORM_BF16);
+    const float w2 = preh_b8_to_float(wbits[2], NORM_BF16);
+    const float w3 = preh_b8_to_float(wbits[3], NORM_BF16);
+    // Exact reduction order of gated_rms_norm_kernel: 32-lane warp tree per 32-dim chunk
+    // (shfl_down deltas 16,8,4,2,1 for lanes, then chunk sums C0+C1+C2+C3 left-associative).
+    float a0 = fmaf(xv.x, xv.x, 0.0f);
+    float a1 = fmaf(xv.y, xv.y, 0.0f);
+    float a2 = fmaf(xv.z, xv.z, 0.0f);
+    float a3 = fmaf(xv.w, xv.w, 0.0f);
+    float t0 = __shfl_down_sync(0xffffffffu, a0, 4);
+    float t1 = __shfl_down_sync(0xffffffffu, a1, 4);
+    float t2 = __shfl_down_sync(0xffffffffu, a2, 4);
+    float t3 = __shfl_down_sync(0xffffffffu, a3, 4);
+    a0 += t0; a1 += t1; a2 += t2; a3 += t3;
+    t0 = __shfl_down_sync(0xffffffffu, a0, 2);
+    t1 = __shfl_down_sync(0xffffffffu, a1, 2);
+    t2 = __shfl_down_sync(0xffffffffu, a2, 2);
+    t3 = __shfl_down_sync(0xffffffffu, a3, 2);
+    a0 += t0; a1 += t1; a2 += t2; a3 += t3;
+    t0 = __shfl_down_sync(0xffffffffu, a0, 1);
+    t1 = __shfl_down_sync(0xffffffffu, a1, 1);
+    t2 = __shfl_down_sync(0xffffffffu, a2, 1);
+    t3 = __shfl_down_sync(0xffffffffu, a3, 1);
+    a0 += t0; a1 += t1; a2 += t2; a3 += t3;
+    const float c = (a0 + a2) + (a1 + a3);
+    const float c0 = __shfl_sync(0xffffffffu, c, 0);
+    const float c1 = __shfl_sync(0xffffffffu, c, 8);
+    const float c2 = __shfl_sync(0xffffffffu, c, 16);
+    const float c3 = __shfl_sync(0xffffffffu, c, 24);
+    float s = 0.0f;
+    s += c0; s += c1; s += c2; s += c3;
+    const float rmf = 1.0f / sqrtf(s / 128.0f + eps);
+    const float g0 = 1.0f / (1.0f + expf(-gv.x));
+    const float g1 = 1.0f / (1.0f + expf(-gv.y));
+    const float g2 = 1.0f / (1.0f + expf(-gv.z));
+    const float g3 = 1.0f / (1.0f + expf(-gv.w));
+    const float y0 = preh_half_round(((xv.x * w0) * rmf) * g0);
+    const float y1 = preh_half_round(((xv.y * w1) * rmf) * g1);
+    const float y2 = preh_half_round(((xv.z * w2) * rmf) * g2);
+    const float y3 = preh_half_round(((xv.w * w3) * rmf) * g3);
+    const __half* sp = suh + k0 + off;
+    float s0x, s0y, s1x, s1y;
+    load_half4(sp, s0x, s0y, s1x, s1y);
+    float v0 = y0 * s0x, v1 = y1 * s0y, v2 = y2 * s1x, v3 = y3 * s1y;
+    hadamard128_warp(v0, v1, v2, v3, lane);
+    const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+    const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+    const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+    const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+    uint2 o;
+    o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+    o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+    *reinterpret_cast<uint2*>(A_h128 + (size_t)row * K + k0 + off) = o;
+}
+
 template <int KBits, bool ROUND_OUT, bool FP16_ACC = false>
 __global__ __launch_bounds__(256, 2)
 void exl3_gemm_tc_preh_dense_kernel(const __half* __restrict__ A_h128,
@@ -2658,6 +2743,80 @@ bool exl3_gemv_rows_preh(const uint16_t* trellis, const void* suh_half, const vo
     e = cudaGetLastError();
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("exl3 preh gemm launch: ") + cudaGetErrorString(e));
+    return true;
+}
+
+bool exl3_gemv_rows_preh_gated_norm(const uint16_t* trellis, const void* suh_half,
+                                     const void* svh_half, int kt, int nt, int words16,
+                                     const float* core, const float* gate, const void* norm_w,
+                                     bool norm_bf16, float* y, int m, float eps, bool round_out,
+                                     void* workspace, void* preh_scratch, cudaStream_t stream) {
+    (void)workspace;
+    if (!preh_scratch || m < 16 || m > 4096) return false;
+    const int k2 = exl3::k2_from_words(words16);
+    if (k2 != 8 && k2 != 10 && k2 != 12) return false;
+    if (nt % 8 != 0 || kt % 8 != 0) return false;
+    const int K = kt * 16, N = nt * 16;
+    if (K <= 0 || (K & 127) != 0 || N <= 0) return false;
+    const __half* suh = reinterpret_cast<const __half*>(suh_half);
+    const __half* svh = reinterpret_cast<const __half*>(svh_half);
+    __half* A = reinterpret_cast<__half*>(preh_scratch);
+    const int chunks = m * (K >> 7);
+    const int pblocks = (chunks + 3) / 4;
+    if (norm_bf16)
+        exl3_precompute_h128_f32_gated_norm_kernel<true><<<pblocks, 128, 0, stream>>>(
+            core, gate, reinterpret_cast<const uint16_t*>(norm_w), eps, suh, A, m, K);
+    else
+        exl3_precompute_h128_f32_gated_norm_kernel<false><<<pblocks, 128, 0, stream>>>(
+            core, gate, reinterpret_cast<const uint16_t*>(norm_w), eps, suh, A, m, K);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("exl3 precompute h128 gated norm launch: ") +
+                                 cudaGetErrorString(e));
+    static const bool preh_attr = []() {
+        auto setc = [](const void* fn) {
+            (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        };
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<4, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<4, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<5, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<5, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<6, true, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<6, false, false>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<4, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<4, false, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<5, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<5, false, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<6, true, true>));
+        setc(reinterpret_cast<const void*>(exl3_gemm_tc_preh_dense_kernel<6, false, true>));
+        (void)cudaGetLastError();
+        return true;
+    }();
+    (void)preh_attr;
+    static const bool f16acc = []() {
+        const char* e = std::getenv("XXQ_EXL3_FP16_ACC");
+        return e && std::atoi(e) != 0;
+    }();
+    dim3 grid(N / 128, (m + 127) / 128, 1);
+    constexpr int kSmem = 32768;
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(trellis);
+#define XXQ_LAUNCH_PREH_G(KB, RR, ACC) \
+    exl3_gemm_tc_preh_dense_kernel<KB, RR, ACC><<<grid, 256, kSmem, stream>>>(A, tr, svh, y, m, K, N)
+    if (k2 == 8) {
+        if (f16acc) { if (round_out) XXQ_LAUNCH_PREH_G(4, true, true); else XXQ_LAUNCH_PREH_G(4, false, true); }
+        else { if (round_out) XXQ_LAUNCH_PREH_G(4, true, false); else XXQ_LAUNCH_PREH_G(4, false, false); }
+    } else if (k2 == 10) {
+        if (f16acc) { if (round_out) XXQ_LAUNCH_PREH_G(5, true, true); else XXQ_LAUNCH_PREH_G(5, false, true); }
+        else { if (round_out) XXQ_LAUNCH_PREH_G(5, true, false); else XXQ_LAUNCH_PREH_G(5, false, false); }
+    } else {
+        if (f16acc) { if (round_out) XXQ_LAUNCH_PREH_G(6, true, true); else XXQ_LAUNCH_PREH_G(6, false, true); }
+        else { if (round_out) XXQ_LAUNCH_PREH_G(6, true, false); else XXQ_LAUNCH_PREH_G(6, false, false); }
+    }
+#undef XXQ_LAUNCH_PREH_G
+    e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("exl3 preh gemm gated norm launch: ") +
+                                 cudaGetErrorString(e));
     return true;
 }
 
