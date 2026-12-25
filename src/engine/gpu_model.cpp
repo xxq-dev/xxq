@@ -59,7 +59,9 @@ inline bool env_flag(const char* name, bool def) {
     return std::atoi(e) != 0;
 }
 inline bool ram_exclusive_mode() {
-    static const bool excl = env_flag("XXQ_RAM_EXCLUSIVE", true);
+    // Default keeps a RAM mirror of promoted experts while spare pinned slots are available:
+    // eviction then needs no D2H copy, and duplicates are evicted first when RAM space is tight.
+    static const bool excl = env_flag("XXQ_RAM_EXCLUSIVE", false);
     return excl;
 }
 inline bool keep_decode_page_cache() {
@@ -537,10 +539,11 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         const bool vcache_disabled = std::getenv("XXQ_NO_VISION") ||
             (vcache_env && std::atoi(vcache_env) == 0);
         const bool vcache_forced = vcache_env && std::atoi(vcache_env) != 0;
-        const bool vcache_auto = max_context_tokens_ < 262144;
+        // Keep VRAM expert slots maximal for text-only sessions: the persistent vision weight cache
+        // is allocated lazily on the first image (shrinking the expert cache then); only an
+        // explicit XXQ_VISION_CACHE=1 pre-reserves it at startup.
         size_t vision_reserve = 0;
-        if (W_.source.has_section("vision") && !vcache_disabled &&
-            (vcache_forced || vcache_auto)) {
+        if (W_.source.has_section("vision") && !vcache_disabled && vcache_forced) {
             vision_reserve = vision::vision_weight_cache_bytes() +
                 vision::make_vision_activation_layout(32, 32).total;
         }
@@ -980,7 +983,8 @@ void GpuModel::load_expert_record(uint8_t* dst, int layer, int expert, bool use_
     for (int i = 0; i < exp_stage_count_; ++i) {
         if (exp_stage_meta_[i].layer == layer && exp_stage_meta_[i].expert == expert) {
             const size_t rec = (size_t)exp_record_size_;
-            W_.source.remap_expert_block(dst, exp_stage_buf_ + (size_t)i * rec);
+            // Prefetch stages each record already remapped into the canonical cache layout.
+            std::memcpy(dst, exp_stage_buf_ + (size_t)i * rec, rec);
             exp_stage_meta_[i].layer = -1;
             return;
         }
@@ -1187,9 +1191,34 @@ void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K
     if (!exp_stage_buf_ || K <= 0 || K > kExpStageSlots) return;
     const int E = W_.cfg.num_experts;
     const size_t rec = (size_t)exp_record_size_;
-    struct Req { int slot; int file; uint64_t off; uint32_t bytes; };
-    Req reqs[kExpStageSlots];
+    const auto& pieces = W_.source.expert_pieces;
+    struct Req { int slot; int file; uint64_t off; uint32_t bytes; uint8_t* dst; };
+    constexpr int kMaxReq = kExpStageSlots * 16;
+    Req reqs[kMaxReq];
+    // Merge adjacent source/destination pieces into contiguous runs (fewer io_uring requests
+    // while still landing each block directly in canonical cache layout).
+    struct Run { uint32_t src_rel, dst_off, size; };
+    Run runs[16];
+    int nruns = 0;
+    if (!pieces.empty()) {
+        int ord[16];
+        const int np = (int)std::min<size_t>(pieces.size(), 16);
+        for (int i = 0; i < np; ++i) ord[i] = i;
+        std::sort(ord, ord + np, [&](int a, int b) {
+            return pieces[(size_t)a].src_rel < pieces[(size_t)b].src_rel;
+        });
+        for (int i = 0; i < np; ++i) {
+            const auto& pc = pieces[(size_t)ord[i]];
+            if (nruns > 0 && runs[nruns - 1].src_rel + runs[nruns - 1].size == pc.src_rel &&
+                runs[nruns - 1].dst_off + runs[nruns - 1].size == pc.dst_offset) {
+                runs[nruns - 1].size += pc.size;
+            } else {
+                runs[nruns++] = {pc.src_rel, pc.dst_offset, pc.size};
+            }
+        }
+    }
     int nreq = 0;
+    int nexpert = 0;
     for (int k = 0; k < K; ++k) {
         const int e = sel[k];
         if (e < 0 || e >= E) continue;
@@ -1198,21 +1227,28 @@ void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K
         if (!ram_map_.empty() && midx < (int)ram_map_.size() && ram_map_[(size_t)midx] >= 0) continue;
         if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) continue;
         bool dup = false;
-        for (int i = 0; i < nreq; ++i)
+        for (int i = 0; i < nexpert; ++i)
             if (exp_stage_meta_[i].layer == layer && exp_stage_meta_[i].expert == e) dup = true;
         if (dup) continue;
         const ExpertBlock& b = W_.source.expert_block(layer, e);
         if (b.file < 0 || b.bytes > rec) continue;
-        const int slot = nreq++;
+        if (nruns == 0 || nruns * (nexpert + 1) > kMaxReq) continue;
+        const int slot = nexpert++;
         exp_stage_meta_[slot] = {layer, e};
-        reqs[slot] = {slot, b.file, b.offset, (uint32_t)b.bytes};
+        uint8_t* base = exp_stage_buf_ + (size_t)slot * rec;
+        for (int ri = 0; ri < nruns; ++ri) {
+            const Run& r = runs[ri];
+            if ((uint64_t)r.src_rel + r.size > b.bytes) continue;
+            reqs[nreq++] = {slot, b.file, b.offset + r.src_rel, r.size,
+                            base + r.dst_off};
+        }
     }
-    exp_stage_count_ = nreq;
+    exp_stage_count_ = nexpert;
     if (nreq == 0) return;
     struct IoRing {
         struct io_uring ring{};
         bool ok = false;
-        IoRing() { ok = (io_uring_queue_init(64, &ring, 0) == 0); }
+        IoRing() { ok = (io_uring_queue_init(512, &ring, 0) == 0); }
         ~IoRing() { if (ok) io_uring_queue_exit(&ring); }
     };
     static IoRing holder;
@@ -1225,8 +1261,7 @@ void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K
             struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
             if (!sqe) { submit_fail = true; break; }
             const int fd = W_.source.file_fd(reqs[i].file);
-            io_uring_prep_read(sqe, fd, exp_stage_buf_ + (size_t)reqs[i].slot * rec,
-                               reqs[i].bytes, (off_t)reqs[i].off);
+            io_uring_prep_read(sqe, fd, reqs[i].dst, reqs[i].bytes, (off_t)reqs[i].off);
             io_uring_sqe_set_data64(sqe, (uint64_t)i);
             submitted++;
         }
@@ -1248,8 +1283,7 @@ void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K
     }
     if (!all_ok) {
         for (int i = 0; i < nreq; ++i) {
-            W_.source.read_at(reqs[i].file, exp_stage_buf_ + (size_t)reqs[i].slot * rec,
-                              reqs[i].bytes, reqs[i].off);
+            W_.source.read_at(reqs[i].file, reqs[i].dst, reqs[i].bytes, reqs[i].off);
         }
     }
 }
@@ -1678,7 +1712,9 @@ void GpuModel::finish_expert_copies(int layer_idx) {
 
 // Promote a decoded expert into VRAM while demoting the evicted VRAM victim into the RAM tier so
 // the two tiers stay disjoint (no duplicate slots, no key lost between tiers). All record movement
-// is queued on aux_stream_; the MoE caller's finish_expert_copies() orders the compute stream.
+// is queued on aux_stream_ without host staging copies or blocking event waits; RAM slots that
+// serve as copy sources or destinations are protected until the next layer's route completes
+// (finish_expert_copies orders the compute stream behind the aux copies).
 uint8_t* GpuModel::promote_expert_demote(int layer, int expert) {
     const int E = W_.cfg.num_experts;
     const int midx = layer * E + expert;
@@ -1696,8 +1732,8 @@ uint8_t* GpuModel::promote_expert_demote(int layer, int expert) {
         return exp_cache_dev_ + (size_t)eslot * (size_t)exp_record_size_;
     }
     exp_misses_++;
-    if (in_prefill_ || ram_slots_ <= 0 || !ram_pinned_ || !demote_buf_a_ || !demote_buf_b_ ||
-        midx < 0 || midx >= (int)ram_map_.size()) {
+    if (in_prefill_ || ram_slots_ <= 0 || !ram_pinned_ || midx < 0 ||
+        midx >= (int)ram_map_.size()) {
         return expert_slot_base(layer, expert);
     }
     auto tl0 = std::chrono::steady_clock::now();
@@ -1718,82 +1754,128 @@ uint8_t* GpuModel::promote_expert_demote(int layer, int expert) {
     lru_push_front(slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
     const size_t rec = (size_t)exp_record_size_;
     uint8_t* base = exp_cache_dev_ + (size_t)slot * rec;
-    if (demote_ev_pending_) {
-        cuda_ok(cudaEventSynchronize(demote_ev_), "wait demote event");
-        demote_ev_pending_ = false;
-    }
+
+    // Locate the source record in pinned host memory (RAM cache copy or prefetched staging slot).
     const int k_rslot = ram_map_[(size_t)midx];
-    const bool victim_in_ram = (victim_key >= 0 && victim_key < (int)ram_map_.size() &&
-                                ram_map_[(size_t)victim_key] >= 0);
-    if (k_rslot >= 0 && ram_protected_[(size_t)k_rslot]) {
-        // Protected RAM slot: keep its copy and just stage K into the VRAM slot (duplicate).
-        cuda_ok(cudaMemcpyAsync(base, ram_cache_ + (size_t)k_rslot * rec, rec,
-                                cudaMemcpyHostToDevice, aux_stream_), "demote duplicate h2d");
-        cuda_ok(cudaEventRecord(demote_ev_, aux_stream_), "record demote duplicate");
-        demote_ev_pending_ = true;
-        expert_copies_pending_ = true;
-        return base;
-    }
+    const uint8_t* src = nullptr;
+    int pin_ps = -1;
+    uint8_t* pin_ptr = nullptr;
+    bool release_k = false;
     if (k_rslot >= 0) {
-        const bool move_victim = (victim_key >= 0 && !victim_in_ram);
-        if (move_victim) {
-            cuda_ok(cudaMemcpyAsync(demote_buf_a_, base, rec, cudaMemcpyDeviceToHost, aux_stream_),
-                    "demote d2h victim");
-            cuda_ok(cudaEventRecord(demote_ev_, aux_stream_), "record demote d2h");
-            cuda_ok(cudaEventSynchronize(demote_ev_), "wait demote d2h");
-        }
-        std::memcpy(demote_buf_b_, ram_cache_ + (size_t)k_rslot * rec, rec);
-        cuda_ok(cudaMemcpyAsync(base, demote_buf_b_, rec, cudaMemcpyHostToDevice, aux_stream_),
-                "demote promote h2d");
-        cuda_ok(cudaEventRecord(demote_ev_, aux_stream_), "record demote promote");
-        demote_ev_pending_ = true;
-        expert_copies_pending_ = true;
-        ram_map_[(size_t)midx] = -1;
-        lru_unlink(k_rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-        ram_slot_mapidx_[(size_t)k_rslot] = -1;
-        ram_protected_[(size_t)k_rslot] = 0;
-        if (move_victim) {
-            std::memcpy(ram_cache_ + (size_t)k_rslot * rec, demote_buf_a_, rec);
-            ram_map_[(size_t)victim_key] = k_rslot;
-            ram_slot_mapidx_[(size_t)k_rslot] = victim_key;
-            lru_push_front(k_rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-        } else {
-            ram_free_.push_back(k_rslot);
-        }
-        exp_load_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
-        return base;
-    }
-    // K is not in RAM: save the victim to a RAM slot (if it is unique), then load K into VRAM.
-    if (victim_key >= 0 && !victim_in_ram) {
-        int wslot = -1;
-        bool fresh = false;
-        if (!ram_free_.empty()) {
-            wslot = ram_free_.back();
-            ram_free_.pop_back();
-            fresh = true;
-        } else {
-            wslot = ram_find_victim();
-            if (wslot >= 0) {
-                const int oldk = ram_slot_mapidx_[(size_t)wslot];
-                if (oldk >= 0) ram_map_[(size_t)oldk] = -1;
-                lru_unlink(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+        src = ram_cache_ + (size_t)k_rslot * rec;
+        // Exclusive mode drops the RAM copy after the H2D source is queued (unless pinned).
+        if (ram_exclusive_mode() && !ram_protected_[(size_t)k_rslot]) release_k = true;
+    } else {
+        for (int i = 0; i < exp_stage_count_; ++i) {
+            if (exp_stage_meta_[i].layer == layer && exp_stage_meta_[i].expert == expert) {
+                src = exp_stage_buf_ + (size_t)i * rec;
+                exp_stage_meta_[i].layer = -1;
+                break;
             }
         }
-        if (wslot >= 0) {
-            ram_slot_mapidx_[(size_t)wslot] = victim_key;
-            ram_map_[(size_t)victim_key] = wslot;
-            ram_protected_[(size_t)wslot] = 0;
-            lru_push_front(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-            (void)fresh;
-            cuda_ok(cudaMemcpyAsync(ram_cache_ + (size_t)wslot * rec, base, rec,
-                                    cudaMemcpyDeviceToHost, aux_stream_), "demote victim to ram");
+        if (!src) {
+            // No prefetched copy available: load into a pinned ring slot whose prior copy has
+            // finished (ring slots are event-tracked so at most kPinRingSlots copies in flight).
+            pin_ps = pin_ring_next_;
+            pin_ring_next_ = (pin_ring_next_ + 1) % kPinRingSlots;
+            if (pin_ring_busy_[(size_t)pin_ps]) {
+                cuda_ok(cudaEventSynchronize(pin_ring_ev_[(size_t)pin_ps]),
+                        "wait pin ring slot");
+                pin_ring_busy_[(size_t)pin_ps] = 0;
+            }
+            pin_ptr = pin_ring_ + (size_t)pin_ps * rec;
+            load_expert_record(pin_ptr, layer, expert, using_odirect());
+            src = pin_ptr;
         }
     }
-    load_expert_record(demote_buf_b_, layer, expert, using_odirect());
-    cuda_ok(cudaMemcpyAsync(base, demote_buf_b_, rec, cudaMemcpyHostToDevice, aux_stream_),
-            "demote cold promote h2d");
-    cuda_ok(cudaEventRecord(demote_ev_, aux_stream_), "record demote cold promote");
-    demote_ev_pending_ = true;
+
+    // Evicted victim: queue D2H into a spare RAM slot before overwriting the VRAM slot.
+    if (victim_key >= 0) {
+        const int v_rslot = (victim_key < (int)ram_map_.size()) ? ram_map_[(size_t)victim_key] : -1;
+        if (v_rslot < 0) {
+            int wslot = -1;
+            if (!ram_free_.empty()) {
+                wslot = ram_free_.back();
+                ram_free_.pop_back();
+            }
+            for (int ri = (int)ram_released_.size() - 1; wslot < 0 && ri >= 0; --ri) {
+                const int cand = ram_released_[(size_t)ri];
+                cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
+                bool ready = (ev == nullptr);
+                if (ev) {
+                    cudaError_t q = cudaEventQuery(ev);
+                    if (q == cudaSuccess) ready = true;
+                    else if (q != cudaErrorNotReady) cuda_ok(q, "ram release event query");
+                }
+                if (ready) {
+                    ram_released_.erase(ram_released_.begin() + ri);
+                    wslot = cand;
+                }
+            }
+            if (wslot < 0 && k_rslot >= 0 && ram_exclusive_mode() && release_k) {
+                // Reuse K's RAM slot for the victim after the H2D of K from it has completed? Not
+                // safe without staging; instead fall through to victim selection below.
+            }
+            if (wslot < 0) {
+                int cand = ram_find_victim();
+                if (cand >= 0 && (cand == k_rslot || ram_protected_[(size_t)cand])) {
+                    // ram_find_victim normally skips protected slots; guard explicitly and scan.
+                    cand = -1;
+                    int cur = ram_tail_;
+                    for (int n = 0; n < 64 && cur >= 0; ++n) {
+                        if (cur != k_rslot && !ram_protected_[(size_t)cur] &&
+                            ram_slot_mapidx_[(size_t)cur] >= 0) {
+                            cand = cur;
+                            break;
+                        }
+                        cur = ram_prev_[(size_t)cur];
+                    }
+                }
+                if (cand >= 0) {
+                    wslot = cand;
+                    const int oldk = ram_slot_mapidx_[(size_t)wslot];
+                    if (oldk >= 0) ram_map_[(size_t)oldk] = -1;
+                    ram_slot_mapidx_[(size_t)wslot] = -1;
+                    lru_unlink(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+                }
+            }
+            if (wslot >= 0) {
+                ram_slot_mapidx_[(size_t)wslot] = victim_key;
+                ram_map_[(size_t)victim_key] = wslot;
+                lru_push_front(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+                // Keep the freshly written slot out of eviction/allocation until the D2H (and the
+                // stream ordering wait at finish_expert_copies) has completed.
+                ram_protected_[(size_t)wslot] = 2;
+                zc_pin_slots_.push_back(wslot);
+                cuda_ok(cudaMemcpyAsync(ram_cache_ + (size_t)wslot * rec, base, rec,
+                                        cudaMemcpyDeviceToHost, aux_stream_),
+                         "async demote victim to ram");
+            }
+            // If no RAM slot is free (e.g. all pinned), the victim is simply dropped.
+        }
+    }
+
+    // Queue the new expert into the VRAM slot (ordered after the victim D2H on the same stream).
+    if (exp_stage_pinned_ || k_rslot >= 0 || pin_ptr) {
+        cuda_ok(cudaMemcpyAsync(base, src, rec, cudaMemcpyHostToDevice, aux_stream_),
+                 "async promote expert h2d");
+    } else {
+        cuda_ok(cudaMemcpyAsync(base, src, rec, cudaMemcpyHostToDevice, aux_stream_),
+                 "async promote expert h2d pageable");
+    }
+    if (pin_ps >= 0) {
+        cuda_ok(cudaEventRecord(pin_ring_ev_[(size_t)pin_ps], aux_stream_),
+                 "record promote pin ring event");
+        pin_ring_busy_[(size_t)pin_ps] = 1;
+    }
+    if (release_k) {
+        ram_release_after_copy(k_rslot, midx);
+    } else if (k_rslot >= 0 && !ram_protected_[(size_t)k_rslot]) {
+        // Non-exclusive mode keeps the RAM copy, but protect it from eviction while the aux H2D
+        // may still be reading it; the protection clears at the next route wait.
+        ram_protected_[(size_t)k_rslot] = 2;
+        zc_pin_slots_.push_back(k_rslot);
+    }
     expert_copies_pending_ = true;
     exp_load_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
     return base;
@@ -1819,20 +1901,20 @@ int GpuModel::ram_find_victim() const {
     }
     if (best_dup >= 0) return best_dup;
     constexpr int kSample = 48;
-    int best = ram_tail_;
-    int best_key = ram_slot_mapidx_[(size_t)best];
-    uint32_t best_f = (best_key >= 0) ? ram_freq_[(size_t)best_key] : UINT32_MAX;
+    int best = -1;
+    uint32_t best_f = UINT32_MAX;
     int cur = ram_tail_;
-    for (int n = 1; n < kSample && cur >= 0; ++n) {
+    for (int n = 0; n < kSample && cur >= 0; ++n) {
+        if (!ram_protected_[(size_t)cur]) {
+            const int k = ram_slot_mapidx_[(size_t)cur];
+            if (k >= 0) {
+                const uint32_t f = ram_freq_[(size_t)k];
+                if (best < 0 || f < best_f) { best = cur; best_f = f; }
+            }
+        }
         cur = ram_prev_[(size_t)cur];
-        if (cur < 0) break;
-        if (ram_protected_[(size_t)cur]) continue;
-        const int k = ram_slot_mapidx_[(size_t)cur];
-        if (k < 0) continue;
-        const uint32_t f = ram_freq_[(size_t)k];
-        if (f < best_f) { best = cur; best_key = k; best_f = f; }
     }
-    return best;
+    return best >= 0 ? best : ram_tail_;
 }
 
 // Frequency of the slot the LFU policy would evict next (no mutation), for TinyLFU admission.
@@ -1926,6 +2008,8 @@ uint8_t* GpuModel::decode_expert_ptr(int layer, int expert) {
     }
     if (rslot < 0) {
         rslot = ram_find_victim();
+        if (rslot < 0 || rslot >= ram_slots_)
+            throw std::runtime_error("ram cache eviction failed (no eligible slot)");
         lru_unlink(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
         const int old = ram_slot_mapidx_[(size_t)rslot];
         if (old >= 0) ram_map_[(size_t)old] = -1;
@@ -2048,9 +2132,14 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
                     bypass = true;
                 } else {
                     rslot = best;
-                    lru_unlink(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-                    const int old = ram_slot_mapidx_[(size_t)rslot];
-                    if (old >= 0) ram_map_[(size_t)old] = -1;
+                    if (rslot < 0 || rslot >= ram_slots_) {
+                        rslot = -1;
+                        bypass = true;
+                    } else {
+                        lru_unlink(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+                        const int old = ram_slot_mapidx_[(size_t)rslot];
+                        if (old >= 0) ram_map_[(size_t)old] = -1;
+                    }
                 }
             }
             if (!bypass) {
@@ -2676,27 +2765,31 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
     const bool zero_copy = zc_env && grouped && !in_prefill_ && ram_slots_ > 0 && ram_pinned_;
     if (grouped) {
         for (int k = 0; k < K; ++k) bases[k] = nullptr;
-        std::vector<int> hit_k, miss_k;
+        std::vector<int> hit_k, miss_k, file_k;
         hit_k.reserve((size_t)K);
         miss_k.reserve((size_t)K);
+        file_k.reserve((size_t)K);
+        static const uint64_t admit_k = []() {
+            const char* e = std::getenv("XXQ_ZC_ADMIT_K");
+            long v = e ? std::atol(e) : 0;
+            return v <= 0 ? 0ull : (uint64_t)v;
+        }();
+        static const bool demote_on = env_flag("XXQ_DECODE_DEMOTE", true);
+        const uint32_t victim_f = exp_free_.empty() ? peek_vram_victim_freq(layer_idx) : 0;
+        auto admitted = [&](int midx) {
+            return admit_k == 0 || !exp_free_.empty() ||
+                   (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k;
+        };
         if (zero_copy) {
-            prefetch_experts_host_decode(layer_idx, sel, K);
-            const uint32_t victim_f = exp_free_.empty() ? peek_vram_victim_freq(layer_idx) : 0;
             for (int k = 0; k < K; ++k) {
                 const int midx = layer_idx * E + sel[k];
                 const int slot = (midx >= 0 && midx < (int)exp_map_.size()) ? exp_map_[(size_t)midx] : -1;
                 if (slot >= 0) {
                     bases[k] = expert_slot_base(layer_idx, sel[k]);
                     hit_k.push_back(k);
-                } else {
-                    static const uint64_t admit_k = []() {
-                        const char* e = std::getenv("XXQ_ZC_ADMIT_K");
-                        long v = e ? std::atol(e) : 4;
-                        return (uint64_t)(v < 1 ? 1 : v);
-                    }();
-                    static const bool demote_on = env_flag("XXQ_DECODE_DEMOTE", true);
-                    if (!exp_free_.empty() ||
-                        (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k) {
+                } else if (midx >= 0 && midx < (int)ram_map_.size() &&
+                           ram_map_[(size_t)midx] >= 0) {
+                    if (admitted(midx)) {
                         bases[k] = demote_on ? promote_expert_demote(layer_idx, sel[k])
                                              : expert_slot_base(layer_idx, sel[k]);
                         miss_k.push_back(k);
@@ -2704,20 +2797,22 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
                         bases[k] = decode_expert_ptr(layer_idx, sel[k]);
                         hit_k.push_back(k);
                     }
+                } else {
+                    file_k.push_back(k);
                 }
             }
         } else {
-        for (int k = 0; k < K; ++k) {
-            const int midx = layer_idx * E + sel[k];
-            const bool in_vram = (midx >= 0 && midx < (int)exp_map_.size() &&
-                                  exp_map_[(size_t)midx] >= 0);
-            if (in_vram) {
-                bases[k] = expert_slot_base(layer_idx, sel[k]);
-                hit_k.push_back(k);
-            } else {
-                miss_k.push_back(k);
+            for (int k = 0; k < K; ++k) {
+                const int midx = layer_idx * E + sel[k];
+                const bool in_vram = (midx >= 0 && midx < (int)exp_map_.size() &&
+                                      exp_map_[(size_t)midx] >= 0);
+                if (in_vram) {
+                    bases[k] = expert_slot_base(layer_idx, sel[k]);
+                    hit_k.push_back(k);
+                } else {
+                    miss_k.push_back(k);
+                }
             }
-        }
         }
         dy_all = alloc_f32((size_t)K * H);
         const int ks_gu = (K <= 16 && ((kt_gu / 8) % 8) == 0 &&
@@ -2756,9 +2851,24 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
             }
             cuda::moe_down_grouped(dn, n, kt_d, nt_d, ks_dn, exl3_ws_, 0);
         };
-        // Start VRAM-hit experts immediately; load missing experts while hit kernels execute, then
-        // append miss kernel work after copies.
+        // Start VRAM/RAM-hit and zero-copy experts immediately; then prefetch file misses while hit
+        // kernels execute, queue their async copies, and append miss kernel work after copies.
         run_subset(hit_k);
+        if (zero_copy && !file_k.empty()) {
+            int32_t fsel[64];
+            for (size_t i = 0; i < file_k.size(); ++i) fsel[i] = sel[file_k[i]];
+            prefetch_experts_host_decode(layer_idx, fsel, (int)file_k.size());
+            for (int k : file_k) {
+                const int midx = layer_idx * E + sel[k];
+                if (admitted(midx)) {
+                    bases[k] = demote_on ? promote_expert_demote(layer_idx, sel[k])
+                                         : expert_slot_base(layer_idx, sel[k]);
+                } else {
+                    bases[k] = decode_expert_ptr(layer_idx, sel[k]);
+                }
+                miss_k.push_back(k);
+            }
+        }
         if (!miss_k.empty()) {
             if (!zero_copy) {
                 std::vector<int32_t> miss_sel(miss_k.size());
@@ -2906,13 +3016,17 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
         const int NR = 2 * K;
         static const uint64_t admit_k_v = []() {
             const char* e = std::getenv("XXQ_ZC_ADMIT_K");
-            long v = e ? std::atol(e) : 4;
-            return (uint64_t)(v < 1 ? 1 : v);
+            long v = e ? std::atol(e) : 0;
+            return v <= 0 ? 0ull : (uint64_t)v;
         }();
         static const bool demote_v = env_flag("XXQ_DECODE_DEMOTE", true);
         const bool use_zc = env_flag("XXQ_DECODE_ZEROCOPY", true) && ram_slots_ > 0 && ram_pinned_ &&
                             !in_prefill_;
         const uint32_t victim_f = use_zc ? peek_vram_victim_freq(layer_idx) : 0;
+        auto admitted_v = [&](int midx) {
+            return admit_k_v == 0 || !exp_free_.empty() ||
+                   (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k_v;
+        };
         std::vector<int> hit_e, miss_e, disk_pos;
         std::vector<uint8_t*> bases_v((size_t)NR, nullptr);
         for (int e = 0; e < NR; ++e) {
@@ -2925,8 +3039,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
                 bases_v[(size_t)e] = expert_slot_base(layer_idx, expert);
                 hit_e.push_back(e);
             } else if (midx >= 0 && midx < (int)ram_map_.size() && ram_map_[(size_t)midx] >= 0) {
-                if (!exp_free_.empty() ||
-                    (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k_v) {
+                if (admitted_v(midx)) {
                     bases_v[(size_t)e] = demote_v ? promote_expert_demote(layer_idx, expert)
                                                   : expert_slot_base(layer_idx, expert);
                     miss_e.push_back(e);
@@ -2985,8 +3098,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
             for (int e : disk_pos) {
                 const int expert = verify_sel_pin_[(size_t)e];
                 const int midx = layer_idx * E + expert;
-                if (!exp_free_.empty() ||
-                    (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k_v) {
+                if (admitted_v(midx)) {
                     bases_v[(size_t)e] = demote_v ? promote_expert_demote(layer_idx, expert)
                                                   : expert_slot_base(layer_idx, expert);
                 } else {
