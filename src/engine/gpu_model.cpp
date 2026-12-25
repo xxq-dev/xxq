@@ -742,6 +742,11 @@ GpuModel::~GpuModel() {
         cudaEventDestroy(qsa_load_done_ev_);
         qsa_load_done_ev_ = nullptr;
     }
+    if (qsa_load_stream_) {
+        cudaStreamSynchronize(qsa_load_stream_);
+        cudaStreamDestroy(qsa_load_stream_);
+        qsa_load_stream_ = nullptr;
+    }
     if (qsa_load_pin_) {
         cudaFreeHost(qsa_load_pin_);
         qsa_load_pin_ = nullptr;
@@ -4003,6 +4008,8 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     const int layer_idx = (int)(&ls - state_dev_.data());
     const int slot = qsa_slot_.at(layer_idx);
     const bool long_ctx = force_long || (pos0 + m > gpu_kv_cap_);
+    std::jthread qsa_load_thread;
+    std::exception_ptr qsa_load_exc = nullptr;
     if (qprof) cudaStreamSynchronize(0);
     if (long_ctx) {
         ensure_prefill_kv(pos0 + m);
@@ -4034,40 +4041,61 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                              "create qsa load done event");
                 const size_t data_step = (size_t)step * (size_t)kvdim;
                 const size_t scale_step = (size_t)step * (size_t)kv_scale_count_;
-                int step_idx = 0;
-                for (int64_t t0 = 0; t0 < pos0; t0 += step, ++step_idx) {
-                    const int n = (int)std::min<int64_t>(step, pos0 - t0);
-                    const int b = step_idx & 1;
-                    if (step_idx >= 2)
-                        cuda_ok(cudaEventSynchronize(qsa_load_ev_[b]), "wait qsa load staging");
-                    uint8_t* bp = qsa_load_pin_ + (size_t)b * per_buf;
-                    int8_t* hk = reinterpret_cast<int8_t*>(bp);
-                    int8_t* hv = hk + data_step;
-                    uint16_t* hks = reinterpret_cast<uint16_t*>(hv + data_step);
-                    uint16_t* hvs = hks + scale_step;
-                    kv_.read_sequential_q8(slot, t0, n, hk, hv, hks, hvs);
-                    cuda_ok(cudaMemcpyAsync(pref_kq_ + (size_t)t0 * kvdim, hk,
-                                            (size_t)n * kvdim, cudaMemcpyHostToDevice,
-                                            aux_stream_),
-                             "prefill q8 ctx k h2d");
-                    cuda_ok(cudaMemcpyAsync(pref_vq_ + (size_t)t0 * kvdim, hv,
-                                            (size_t)n * kvdim, cudaMemcpyHostToDevice,
-                                            aux_stream_),
-                             "prefill q8 ctx v h2d");
-                    cuda_ok(cudaMemcpyAsync(pref_kqs_ + (size_t)t0 * kv_scale_count_, hks,
-                                            (size_t)n * kv_scale_count_ * sizeof(uint16_t),
-                                            cudaMemcpyHostToDevice, aux_stream_),
-                             "prefill q8 ctx ks h2d");
-                    cuda_ok(cudaMemcpyAsync(pref_vqs_ + (size_t)t0 * kv_scale_count_, hvs,
-                                            (size_t)n * kv_scale_count_ * sizeof(uint16_t),
-                                            cudaMemcpyHostToDevice, aux_stream_),
-                             "prefill q8 ctx vs h2d");
-                    cuda_ok(cudaEventRecord(qsa_load_ev_[b], aux_stream_), "record qsa load staging");
+                if (!qsa_load_stream_) {
+                    int least_pri = 0, greatest_pri = 0;
+                    cudaError_t pe = cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri);
+                    if (pe != cudaSuccess) { (void)cudaGetLastError(); greatest_pri = 0; }
+                    cuda_ok(cudaStreamCreateWithPriority(&qsa_load_stream_, cudaStreamNonBlocking,
+                                                         greatest_pri),
+                             "create qsa load stream");
                 }
-                cuda_ok(cudaEventRecord(qsa_load_done_ev_, aux_stream_),
-                         "record qsa load done");
-                cuda_ok(cudaStreamWaitEvent(0, qsa_load_done_ev_, 0),
-                         "qsa load wait on compute stream");
+                cudaStream_t qstream = qsa_load_stream_;
+                qsa_load_thread = std::jthread(
+                    [this, &qsa_load_exc, slot, pos0, step, per_buf, data_step, scale_step,
+                     kvdim, qstream]() {
+                        try {
+                            int step_idx = 0;
+                            for (int64_t t0 = 0; t0 < pos0; t0 += step, ++step_idx) {
+                                const int n = (int)std::min<int64_t>(step, pos0 - t0);
+                                const int b = step_idx & 1;
+                                if (step_idx >= 2)
+                                    cuda_ok(cudaEventSynchronize(qsa_load_ev_[b]),
+                                            "wait qsa load staging");
+                                uint8_t* bp = qsa_load_pin_ + (size_t)b * per_buf;
+                                int8_t* hk = reinterpret_cast<int8_t*>(bp);
+                                int8_t* hv = hk + data_step;
+                                uint16_t* hks = reinterpret_cast<uint16_t*>(hv + data_step);
+                                uint16_t* hvs = hks + scale_step;
+                                kv_.read_sequential_q8(slot, t0, n, hk, hv, hks, hvs);
+                                cuda_ok(cudaMemcpyAsync(pref_kq_ + (size_t)t0 * kvdim, hk,
+                                                        (size_t)n * kvdim,
+                                                        cudaMemcpyHostToDevice, qstream),
+                                         "prefill q8 ctx k h2d");
+                                cuda_ok(cudaMemcpyAsync(pref_vq_ + (size_t)t0 * kvdim, hv,
+                                                        (size_t)n * kvdim,
+                                                        cudaMemcpyHostToDevice, qstream),
+                                         "prefill q8 ctx v h2d");
+                                cuda_ok(cudaMemcpyAsync(pref_kqs_ + (size_t)t0 * kv_scale_count_,
+                                                        hks,
+                                                        (size_t)n * kv_scale_count_ *
+                                                            sizeof(uint16_t),
+                                                        cudaMemcpyHostToDevice, qstream),
+                                         "prefill q8 ctx ks h2d");
+                                cuda_ok(cudaMemcpyAsync(pref_vqs_ + (size_t)t0 * kv_scale_count_,
+                                                        hvs,
+                                                        (size_t)n * kv_scale_count_ *
+                                                            sizeof(uint16_t),
+                                                        cudaMemcpyHostToDevice, qstream),
+                                         "prefill q8 ctx vs h2d");
+                                cuda_ok(cudaEventRecord(qsa_load_ev_[b], qstream),
+                                         "record qsa load staging");
+                            }
+                            cuda_ok(cudaEventRecord(qsa_load_done_ev_, qstream),
+                                     "record qsa load done");
+                        } catch (...) {
+                            qsa_load_exc = std::current_exception();
+                        }
+                    });
             } else {
                 std::vector<uint16_t> hk((size_t)step * kvdim), hv((size_t)step * kvdim);
                 for (int64_t t0 = 0; t0 < pos0; t0 += step) {
@@ -4291,6 +4319,12 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         cuda_ok(cudaMemcpyAsync(ntok_dev, ntok_host.data(), (size_t)m * sizeof(int32_t),
                                 cudaMemcpyHostToDevice, 0),
                  "qsa ntok h2d");
+        if (qsa_load_thread.joinable()) {
+            qsa_load_thread.join();
+            if (qsa_load_exc) std::rethrow_exception(qsa_load_exc);
+            cuda_ok(cudaStreamWaitEvent(0, qsa_load_done_ev_, 0),
+                     "qsa load wait on compute stream");
+        }
         auto run_attn_chunked = [&](const float* qb, const int32_t* ind_b,
                                     const int32_t* ntok_b, int rows, float* ob) {
             for (int r0 = 0; r0 < rows; r0 += 128) {

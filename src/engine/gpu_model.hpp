@@ -363,6 +363,7 @@ private:
     uint8_t* qsa_load_pin_ = nullptr;
     size_t qsa_load_pin_bytes_ = 0;
     cudaEvent_t qsa_load_ev_[2] = {nullptr, nullptr};
+    cudaStream_t qsa_load_stream_ = nullptr;
     cudaEvent_t qsa_load_done_ev_ = nullptr;
     // Long-context prefill layer KV staging (one full-attention layer at a time; freed after prefill).
     uint16_t* pref_k_ = nullptr;
