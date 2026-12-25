@@ -2419,6 +2419,59 @@ void exl3_precompute_h128_moe_dual_kernel(const float* __restrict__ X_src, int l
     }
 }
 
+// Token-grouped dual precompute: one warp per (token, 128-dim K chunk); x is loaded once
+// and transformed for all K selected experts of the token (suh tables stay L2-resident).
+__global__ __launch_bounds__(256, 4)
+void exl3_precompute_h128_moe_grouped_kernel(
+    const float* __restrict__ X_src, int ldx, const int32_t* __restrict__ sel_assign,
+    const int16_t* __restrict__ row_slot, const uint8_t* __restrict__ exp_base,
+    size_t exp_stride, size_t gate_suh_off, size_t up_suh_off,
+    __half* __restrict__ A_gate, __half* __restrict__ A_up,
+    int m, int n_chunks, int k_exp, int k_step) {
+    const int wid = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5);
+    const int total = m * n_chunks;
+    if (wid >= total) return;
+    const int row = wid / n_chunks;
+    const int kc = wid - row * n_chunks;
+    const int k0 = kc << 7;
+    const int lane = (int)threadIdx.x & 31;
+    const int off = k0 + lane * 4;
+    const float4 xv = *reinterpret_cast<const float4*>(X_src + (size_t)row * ldx + off);
+    for (int kk = 0; kk < k_exp; ++kk) {
+        const int arow = sel_assign[(size_t)row * (size_t)k_exp + kk];
+        const int slot = (int)(uint16_t)row_slot[arow];
+        const uint8_t* ep = exp_base + (size_t)slot * exp_stride;
+        {
+            float g0, g1, g2, g3;
+            load_half4(reinterpret_cast<const __half*>(ep + gate_suh_off) + off, g0, g1, g2, g3);
+            float v0 = xv.x * g0, v1 = xv.y * g1, v2 = xv.z * g2, v3 = xv.w * g3;
+            hadamard128_warp(v0, v1, v2, v3, lane);
+            const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+            const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+            const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+            const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+            uint2 o;
+            o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+            *reinterpret_cast<uint2*>(A_gate + (size_t)arow * (size_t)(n_chunks << 7) + off) = o;
+        }
+        {
+            float u0, u1, u2, u3;
+            load_half4(reinterpret_cast<const __half*>(ep + up_suh_off) + off, u0, u1, u2, u3);
+            float v0 = xv.x * u0, v1 = xv.y * u1, v2 = xv.z * u2, v3 = xv.w * u3;
+            hadamard128_warp(v0, v1, v2, v3, lane);
+            const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+            const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+            const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+            const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+            uint2 o;
+            o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+            *reinterpret_cast<uint2*>(A_up + (size_t)arow * (size_t)(n_chunks << 7) + off) = o;
+        }
+    }
+}
+
 template <int KBits, bool ROUND_OUT, bool FP16_ACC = false>
 __global__ __launch_bounds__(256, FP16_ACC ? 2 : 4)
 void exl3_gemm_tc_preh_moe_kernel(const MoePrehTask* __restrict__ tasks, int num_tasks,
@@ -2762,6 +2815,26 @@ void moe_preh_precompute_dual(const float* x, int ldx, const int32_t* wave_tok,
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("moe precompute dual launch: ") + cudaGetErrorString(e));
+}
+
+void moe_preh_precompute_dual_grouped(const float* x, int ldx,
+                                        const int32_t* sel_assign, const int16_t* row_slot,
+                                        const uint8_t* exp_base, size_t exp_stride,
+                                        size_t gate_suh_off, size_t up_suh_off,
+                                        void* A_gate, void* A_up, int m, int K, int k_exp,
+                                        cudaStream_t stream) {
+    if (m <= 0) return;
+    const int n_chunks = K >> 7;
+    const int warps = m * n_chunks;
+    const int blocks = (warps + 7) / 8;
+    exl3_precompute_h128_moe_grouped_kernel<<<blocks, 256, 0, stream>>>(
+        x, ldx, sel_assign, row_slot, exp_base, exp_stride, gate_suh_off, up_suh_off,
+        reinterpret_cast<__half*>(A_gate), reinterpret_cast<__half*>(A_up), m, n_chunks,
+        k_exp, k_exp);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("moe precompute grouped launch: ") +
+                                 cudaGetErrorString(e));
 }
 
 void moe_preh_precompute_down(const float* x, int ldx, int x_row_base,

@@ -70,6 +70,12 @@ void moe_preh_precompute_dual(const float* x, int ldx, const int32_t* wave_tok,
                               size_t gate_suh_off, size_t up_suh_off,
                               const int16_t* row_slot, void* A_gate, void* A_up,
                               int n_wave, int K, cudaStream_t stream);
+void moe_preh_precompute_dual_grouped(const float* x, int ldx,
+                                      const int32_t* sel_assign, const int16_t* row_slot,
+                                      const uint8_t* exp_base, size_t exp_stride,
+                                      size_t gate_suh_off, size_t up_suh_off,
+                                      void* A_gate, void* A_up, int m, int K, int k_exp,
+                                      cudaStream_t stream);
 void moe_preh_precompute_down(const float* x, int ldx, int x_row_base,
                               const uint8_t* exp_base, size_t exp_stride, size_t suh_off,
                               const int16_t* row_slot, void* A_down, int n_wave, int K,

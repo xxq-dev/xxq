@@ -1774,78 +1774,57 @@ void qsa_batch_pv_q8_tc_kernel(const __half* __restrict__ probs,
     const int v_key = tid >> 3;   // 0..31 key row in tile
     const int v_bb = tid & 7;     // 0..7 32-dim scale block
     const int n_tiles = (n + 31) >> 5;
-    auto issue_load_v = [&](int base, uint4& o0, uint4& o1, uint16_t& ovs) {
-        const int pos = base + v_key;
-        const bool valid = (pos < n);
-        const int t_id = valid ? (ind ? ind[pos] : pos) : 0;
-        if (valid) {
-            const int8_t* vp = vq_buf + (size_t)t_id * kv_dim + (size_t)kvh * 256 +
-                               v_bb * 32;
-            o0 = *reinterpret_cast<const uint4*>(vp);
-            o1 = *reinterpret_cast<const uint4*>(vp + 16);
-            ovs = v_scale[((size_t)t_id * kv_heads + kvh) * 8 + v_bb];
-        } else {
-            o0 = make_uint4(0, 0, 0, 0);
-            o1 = make_uint4(0, 0, 0, 0);
-            ovs = 0;
-        }
-    };
-    auto store_v = [&](uint4 i0, uint4 i1, uint16_t vs) {
-        uint32_t sc = (uint32_t)vs | ((uint32_t)vs << 16);
-        uint32_t hc[4][4];
-        const uint32_t iw[8] = {i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w};
-#pragma unroll
-        for (int cj = 0; cj < 4; ++cj) {
-            uint32_t a0, a1, a2, a3;
-            q8_unpack_s8x4_to_h2x2(iw[cj * 2 + 0], a0, a1);
-            q8_unpack_s8x4_to_h2x2(iw[cj * 2 + 1], a2, a3);
-            hc[cj][0] = q8_hmul2_bits(a0, sc);
-            hc[cj][1] = q8_hmul2_bits(a1, sc);
-            hc[cj][2] = q8_hmul2_bits(a2, sc);
-            hc[cj][3] = q8_hmul2_bits(a3, sc);
-        }
-        const int crow = v_key & 7;
-#pragma unroll
-        for (int st = 0; st < 4; ++st) {
-            const int j = ((v_bb >> 1) + st) & 3;
-            const int c8 = v_bb * 4 + j;
-            const int pchunk = c8 ^ crow;
-            *reinterpret_cast<uint4*>(&shV[v_key][pchunk * 8]) =
-                make_uint4(hc[j][0], hc[j][1], hc[j][2], hc[j][3]);
-        }
-    };
-    auto load_p = [&](int base) -> uint32_t {
-        if (tid >= 128) return 0u;
-        const int h = tid >> 4;
-        const int k2 = (tid & 15) << 1;
-        const int pos = base + k2;
-        const __half* prow = pb + (size_t)h * nmax;
-        const __half h0 = (pos < n) ? prow[pos] : __float2half(0.0f);
-        const __half h1 = (pos + 1 < n) ? prow[pos + 1] : __float2half(0.0f);
-        const __half2 hp = __halves2half2(h0, h1);
-        return *reinterpret_cast<const uint32_t*>(&hp);
-    };
-    auto store_p = [&](uint32_t pk) {
-        if (tid >= 128) return;
-        const int h = tid >> 4;
-        const int k2 = (tid & 15) << 1;
-        *reinterpret_cast<uint32_t*>(&shP[h][k2]) = pk;
-    };
-    uint4 v0, v1;
-    uint16_t vsc;
-    issue_load_v(0, v0, v1, vsc);
-    uint32_t pcur = load_p(0);
-    store_v(v0, v1, vsc);
-    store_p(pcur);
-    __syncthreads();
     for (int tile = 0; tile < n_tiles; ++tile) {
-        uint4 n0, n1;
-        uint16_t nsc = 0;
-        uint32_t pnext = 0;
-        if (tile + 1 < n_tiles) {
-            issue_load_v((tile + 1) << 5, n0, n1, nsc);
-            pnext = load_p((tile + 1) << 5);
+        const int base = tile << 5;
+        // P tile: 8 heads x 32 keys as fp16 into shP[head][key] (stride 72).
+        if (tid < 128) {
+            const int h = tid >> 4;
+            const int k2 = (tid & 15) << 1;
+            const int pos = base + k2;
+            const __half* prow = pb + (size_t)h * nmax;
+            const __half h0 = (pos < n) ? prow[pos] : __float2half(0.0f);
+            const __half h1 = (pos + 1 < n) ? prow[pos + 1] : __float2half(0.0f);
+            *reinterpret_cast<__half2*>(&shP[h][k2]) = __halves2half2(h0, h1);
         }
+        // V tile: gather 32 sparse key rows, dequant int8*scale to fp16 in shared.
+        {
+            const int pos = base + v_key;
+            const bool valid = (pos < n);
+            const int t_id = valid ? (ind ? ind[pos] : pos) : 0;
+            const bool sv = valid;
+            uint4 i0 = make_uint4(0, 0, 0, 0), i1 = make_uint4(0, 0, 0, 0);
+            uint16_t vs = 0;
+            if (sv) {
+                const int8_t* vp = vq_buf + (size_t)t_id * kv_dim + (size_t)kvh * 256 +
+                                   v_bb * 32;
+                i0 = *reinterpret_cast<const uint4*>(vp);
+                i1 = *reinterpret_cast<const uint4*>(vp + 16);
+                vs = v_scale[((size_t)t_id * kv_heads + kvh) * 8 + v_bb];
+            }
+            uint32_t sc = (uint32_t)vs | ((uint32_t)vs << 16);
+            uint32_t hc[4][4];
+            const uint32_t iw[8] = {i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w};
+#pragma unroll
+            for (int cj = 0; cj < 4; ++cj) {
+                uint32_t a0, a1, a2, a3;
+                q8_unpack_s8x4_to_h2x2(iw[cj * 2 + 0], a0, a1);
+                q8_unpack_s8x4_to_h2x2(iw[cj * 2 + 1], a2, a3);
+                hc[cj][0] = q8_hmul2_bits(a0, sc);
+                hc[cj][1] = q8_hmul2_bits(a1, sc);
+                hc[cj][2] = q8_hmul2_bits(a2, sc);
+                hc[cj][3] = q8_hmul2_bits(a3, sc);
+            }
+            const int crow = v_key & 7;
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                const int j = ((v_bb >> 1) + st) & 3;
+                const int c8 = v_bb * 4 + j;
+                const int pchunk = c8 ^ crow;
+                *reinterpret_cast<uint4*>(&shV[v_key][pchunk * 8]) =
+                    make_uint4(hc[j][0], hc[j][1], hc[j][2], hc[j][3]);
+            }
+        }
+        __syncthreads();
         const int g = lane >> 2, tl = lane & 3;
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
@@ -1868,14 +1847,10 @@ void qsa_batch_pv_q8_tc_kernel(const __half* __restrict__ probs,
                     : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
                     : "r"(addr));
                 q8_mma_m16n8k16_f32(acc[mi], a, b, acc[mi]);
+
             }
         }
-        if (tile + 1 < n_tiles) {
-            __syncthreads();
-            store_v(n0, n1, nsc);
-            store_p(pnext);
-            __syncthreads();
-        }
+        __syncthreads();
     }
     const int g = lane >> 2, tl = lane & 3;
     float* obase = o_pre + (size_t)qi * 4096 + (size_t)kvh * 8 * 256;

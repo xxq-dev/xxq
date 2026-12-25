@@ -4224,6 +4224,8 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     float* sg = alloc_f32(m);
     cuda::raw_gemm(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_batch, m, D_,
                    sg, 1, 0);
+    float* sdown = alloc_f32((size_t)m * H);
+    const int shared_aux_mark = (int)arena_used_;
     float* sgy = alloc_f32((size_t)m * I);
     float* suy = alloc_f32((size_t)m * I);
     if (m <= 4096) {
@@ -4239,7 +4241,6 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         }
     }
     cuda::silu_mul_half(sgy, suy, sgy, m * I, 0);
-    float* sdown = alloc_f32((size_t)m * H);
     if (m <= 4096) {
         gemv_exl3_dense_rows(lw.moe.shared.down, "dense", sgy, m, sdown, false);
     } else {
@@ -4249,6 +4250,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                  sdown + (size_t)off * H, false);
         }
     }
+    arena_used_ = (size_t)shared_aux_mark;
     cuda_ok(cudaEventSynchronize(route_copy_ev_), "moe chunk route sync");
     double p_t1 = pnow(); p_route = p_t1 - p_t0;
     double load0 = exp_load_s_;
@@ -4294,10 +4296,29 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         alloc_f32((int)(((size_t)total_assign * I + 1) / 2)));
     uint16_t* up_rows = reinterpret_cast<uint16_t*>(
         alloc_f32((int)(((size_t)total_assign * I + 1) / 2)));
+    static const bool moe_grouped_on = []() {
+        const char* e = std::getenv("XXQ_MOE_GROUPED");
+        return !(e && std::atoi(e) == 0);
+    }();
+    const size_t peak_grouped_bytes =
+        (size_t)total_assign * (size_t)H * 4u + (16ull << 20);
+    const size_t arena_free_bytes =
+        (arena_floats_ > arena_used_ ? arena_floats_ - arena_used_ : 0) * sizeof(float);
+    const bool grouped_full = moe_grouped_on && kv_q8_ && K == 8 && H == 2048 && I == 512 &&
+                              peak_grouped_bytes <= arena_free_bytes;
+    if (std::getenv("XXQ_MOE_DEBUG")) {
+        std::fprintf(stderr, "moegrp: on=%d q8=%d m=%d peak=%zu free=%zu arena_fl=%zu used=%zu\n",
+                     (int)moe_grouped_on, (int)kv_q8_, m, peak_grouped_bytes, arena_free_bytes,
+                     arena_floats_, arena_used_);
+    }
     float* dy_all = nullptr;
     void* dy_half = nullptr;
-    if (kv_q8_) dy_half = alloc_f32((size_t)total_assign * H / 2);
-    else dy_all = alloc_f32((size_t)total_assign * H);
+    int after_a_gate_mark = 0;
+    if (kv_q8_) {
+        if (!grouped_full) dy_half = alloc_f32((size_t)total_assign * H / 2);
+    } else {
+        dy_all = alloc_f32((size_t)total_assign * H);
+    }
 
     // Resolve expert VRAM slots for all routed experts and wait for their H2D (usually already
     // complete from the layer-start preload overlapping attention).
@@ -4358,6 +4379,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     gu_all.reserve((size_t)4 * (E + total_assign / 64 + 2));
     dn_all.reserve((size_t)16 * (E + total_assign / 64 + 2));
     int max_wave = 0;
+    bool full_wave_built = false;
     {
         constexpr int kTaskM = 64;
         constexpr int kChunksPerWave = 40;   // gate/up: 4*40=160 blocks = 2 full 80-block waves
@@ -4389,8 +4411,12 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                 max_wave = std::max(max_wave, rows);
             }
         };
+        if (grouped_full) {
+            build_wave(0, total_assign, 0, E);
+            full_wave_built = !waves.empty();
+        }
         int e = 0;
-        while (e < E) {
+        while (!grouped_full && e < E) {
             while (e < E && cnt[(size_t)e] == 0) ++e;
             if (e >= E) break;
             const int e0 = e;
@@ -4453,16 +4479,24 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     const size_t a_halves = (size_t)std::max(max_wave, 1) * (size_t)H;
     const int a_floats = (int)((a_halves + 1) / 2);
     float* a_gate = alloc_f32(a_floats);
+    after_a_gate_mark = (int)arena_used_;
     float* a_up = alloc_f32(a_floats);
     double w_pre=0, w_gu=0, w_silu=0, w_pred=0, w_dn=0;
     auto wnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     for (const auto& w : waves) {
         const int base = w.base, rows = w.rows;
         double wt0 = mprof ? wnow() : 0;
-        cuda::moe_preh_precompute_dual(x_batch, D_, token_ids_dev + base,
-                                       exp_cache_dev_, rec_bytes, L.gate_suh, L.up_suh,
-                                       slot_dev + base, reinterpret_cast<void*>(a_gate),
-                                       reinterpret_cast<void*>(a_up), rows, H, 0);
+        if (grouped_full && full_wave_built) {
+            cuda::moe_preh_precompute_dual_grouped(
+                x_batch, D_, sel_assign_dev, slot_dev, exp_cache_dev_, rec_bytes,
+                L.gate_suh, L.up_suh, reinterpret_cast<void*>(a_gate),
+                reinterpret_cast<void*>(a_up), m, H, K, 0);
+        } else {
+            cuda::moe_preh_precompute_dual(x_batch, D_, token_ids_dev + base,
+                                           exp_cache_dev_, rec_bytes, L.gate_suh, L.up_suh,
+                                           slot_dev + base, reinterpret_cast<void*>(a_gate),
+                                           reinterpret_cast<void*>(a_up), rows, H, 0);
+        }
         if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_pre += x - wt0; wt0 = x; }
         cuda::moe_preh_gemm_tasks_dual(gu_dev + w.gu_off, w.gu_cnt, 4, H, I,
                                        L.gate_trellis, L.gate_svh, L.up_trellis, L.up_svh,
@@ -4476,6 +4510,11 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                             L.down_suh, slot_dev + base,
                                             reinterpret_cast<void*>(a_gate), rows, I, 0);
         if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_pred += x - wt0; wt0 = x; }
+        if (grouped_full && full_wave_built) {
+            // A_up is consumed by the gate/up GEMM above; reuse its arena space for dy_half.
+            arena_used_ = (size_t)after_a_gate_mark;
+            dy_half = alloc_f32((size_t)total_assign * H / 2);
+        }
         if (kv_q8_) {
             cuda::moe_preh_gemm_tasks(dn_dev + w.dn_off, w.dn_cnt, 4, I, H,
                                       exp_cache_dev_, rec_bytes, L.down_trellis, L.down_svh,
@@ -5224,6 +5263,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 psync(); tp_hc += pnow() - th1p;
                 arena_used_ = keep_end;
                 psync(); double tm0p = pnow();
+                arena_used_ = (size_t)keep_end;
                 moe_layer_prefill(lw, i, mixed2_all, batch_tokens, mlp_out_all, batch_streams,
                                   post2_all);
                 psync(); tp_moe += pnow() - tm0p;
