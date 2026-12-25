@@ -418,7 +418,7 @@ private:
     bool gemv_exl3_dense_rows_gated_norm(const Exl3Ref& r, const std::string& section,
                                          const float* core, const float* gate,
                                          const void* norm_w, bool norm_bf16, int m, float* y,
-                                         float eps, bool round_out);
+                                         float eps, bool round_out, bool core_bf16 = false);
     void hc_mix_prefill(const HCWeights& hc, const float* streams_batch, bool combine,
                         float* post_batch, float* mixed_batch, int m);
     void apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch, const float* post_in,

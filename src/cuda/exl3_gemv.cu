@@ -2092,7 +2092,7 @@ __device__ __forceinline__ float preh_b8_to_float(uint16_t bits, bool bf16) {
     return __half2float(__ushort_as_half(bits));
 }
 
-template <bool NORM_BF16>
+template <bool NORM_BF16, bool CORE_BF16 = false>
 __global__ __launch_bounds__(128)
 void exl3_precompute_h128_f32_gated_norm_kernel(
     const float* __restrict__ core, const float* __restrict__ gate,
@@ -2105,7 +2105,17 @@ void exl3_precompute_h128_f32_gated_norm_kernel(
     const int k0 = (wid - row * kb_per_row) << 7;
     const int lane = (int)threadIdx.x & 31;
     const int off = lane * 4;
-    const float4 xv = *reinterpret_cast<const float4*>(core + (size_t)row * K + k0 + off);
+    float4 xv;
+    if constexpr (CORE_BF16) {
+        const uint2 cr = *reinterpret_cast<const uint2*>(
+            reinterpret_cast<const uint16_t*>(core) + (size_t)row * K + k0 + off);
+        xv.x = __uint_as_float((uint32_t)(uint16_t)(cr.x & 0xffffu) << 16);
+        xv.y = __uint_as_float((uint32_t)(uint16_t)(cr.x >> 16) << 16);
+        xv.z = __uint_as_float((uint32_t)(uint16_t)(cr.y & 0xffffu) << 16);
+        xv.w = __uint_as_float((uint32_t)(uint16_t)(cr.y >> 16) << 16);
+    } else {
+        xv = *reinterpret_cast<const float4*>(core + (size_t)row * K + k0 + off);
+    }
     const float4 gv = *reinterpret_cast<const float4*>(gate + (size_t)row * K + k0 + off);
     const uint2 wq = *reinterpret_cast<const uint2*>(norm_w + off);
     const uint16_t wbits[4] = {(uint16_t)(wq.x & 0xffffu), (uint16_t)(wq.x >> 16),
@@ -3118,7 +3128,8 @@ bool exl3_gemv_rows_preh_gated_norm(const uint16_t* trellis, const void* suh_hal
                                      const void* svh_half, int kt, int nt, int words16,
                                      const float* core, const float* gate, const void* norm_w,
                                      bool norm_bf16, float* y, int m, float eps, bool round_out,
-                                     void* workspace, void* preh_scratch, cudaStream_t stream) {
+                                     void* workspace, void* preh_scratch, cudaStream_t stream,
+                                     bool core_bf16) {
     (void)workspace;
     if (!preh_scratch || m < 16 || m > 4096) return false;
     const int k2 = exl3::k2_from_words(words16);
@@ -3131,12 +3142,21 @@ bool exl3_gemv_rows_preh_gated_norm(const uint16_t* trellis, const void* suh_hal
     __half* A = reinterpret_cast<__half*>(preh_scratch);
     const int chunks = m * (K >> 7);
     const int pblocks = (chunks + 3) / 4;
-    if (norm_bf16)
-        exl3_precompute_h128_f32_gated_norm_kernel<true><<<pblocks, 128, 0, stream>>>(
-            core, gate, reinterpret_cast<const uint16_t*>(norm_w), eps, suh, A, m, K);
-    else
-        exl3_precompute_h128_f32_gated_norm_kernel<false><<<pblocks, 128, 0, stream>>>(
-            core, gate, reinterpret_cast<const uint16_t*>(norm_w), eps, suh, A, m, K);
+    if (norm_bf16) {
+        if (core_bf16)
+            exl3_precompute_h128_f32_gated_norm_kernel<true, true><<<pblocks, 128, 0, stream>>>(
+                core, gate, reinterpret_cast<const uint16_t*>(norm_w), eps, suh, A, m, K);
+        else
+            exl3_precompute_h128_f32_gated_norm_kernel<true, false><<<pblocks, 128, 0, stream>>>(
+                core, gate, reinterpret_cast<const uint16_t*>(norm_w), eps, suh, A, m, K);
+    } else {
+        if (core_bf16)
+            exl3_precompute_h128_f32_gated_norm_kernel<false, true><<<pblocks, 128, 0, stream>>>(
+                core, gate, reinterpret_cast<const uint16_t*>(norm_w), eps, suh, A, m, K);
+        else
+            exl3_precompute_h128_f32_gated_norm_kernel<false, false><<<pblocks, 128, 0, stream>>>(
+                core, gate, reinterpret_cast<const uint16_t*>(norm_w), eps, suh, A, m, K);
+    }
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("exl3 precompute h128 gated norm launch: ") +

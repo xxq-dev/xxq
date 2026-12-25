@@ -3231,7 +3231,7 @@ void GpuModel::gemv_exl3_dense_rows(const Exl3Ref& r, const std::string& section
 bool GpuModel::gemv_exl3_dense_rows_gated_norm(const Exl3Ref& r, const std::string& section,
                                                const float* core, const float* gate,
                                                const void* norm_w, bool norm_bf16, int m, float* y,
-                                               float eps, bool round_out) {
+                                               float eps, bool round_out, bool core_bf16) {
     if (!r.valid) return false;
     const int n_in = r.kt * 16, n_out = r.nt * 16;
     if (m < 16 || m > 4096 || n_in < 128 || n_out % 128 != 0) return false;
@@ -3247,7 +3247,7 @@ bool GpuModel::gemv_exl3_dense_rows_gated_norm(const Exl3Ref& r, const std::stri
     return cuda::exl3_gemv_rows_preh_gated_norm(
         exl3_ptr(section, r.trellis_off), exl3_ptr(section, r.suh_off),
         exl3_ptr(section, r.svh_off), r.kt, r.nt, r.words16, core, gate, norm_w, norm_bf16, y,
-        m, eps, round_out, exl3_ws_, exl3_preh_dev_, 0);
+        m, eps, round_out, exl3_ws_, exl3_preh_dev_, 0, core_bf16);
 }
 
 void GpuModel::hc_mix_verify(const HCWeights& hc, const float* streams_batch, int m, bool combine,
@@ -3475,12 +3475,20 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                            gv, m, nv, 0);
     if (gprof) cudaStreamSynchronize(0);
     double gt1 = gnow();
-    float* core = alloc_f32(m * zn);
     static const bool gdn_wy_on = []() {
         const char* e = std::getenv("XXQ_GDN_WY");
         return !(e && std::atoi(e) == 0);
     }();
+    static const bool gdn_fuse_out = []() {
+        const char* e = std::getenv("XXQ_GDN_FUSE_OUT");
+        return !(e && std::atoi(e) == 0);
+    }();
     const bool use_wy_bf16 = kv_q8_ && gdn_wy_on && m >= 256 && kd == 128 && vd == 128;
+    const bool pack_core = use_wy_bf16 && gdn_fuse_out && m >= 16 && m <= 4096 &&
+                           lw.gdn.out_proj.valid;
+    float* core = pack_core
+        ? alloc_f32((int)(((size_t)m * (size_t)zn + 1) / 2))
+        : alloc_f32((size_t)m * zn);
     double gt2 = gt1, gt3 = gt1;
     if (use_wy_bf16) {
         uint16_t* conv_packed = reinterpret_cast<uint16_t*>(
@@ -3492,7 +3500,7 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         float* qk_inv = alloc_f32((size_t)m * (size_t)nk * 2);
         cuda::gdn_norm_qk_inv_bf16(conv_packed, qk_inv, qk_inv + (size_t)m * nk, m, nk, nv, kd, 0);
         cuda::gdn_recurrence_chunk_wy_bf16(conv_packed, qk_inv, qk_inv + (size_t)m * nk, gv, beta,
-                                           ls.gdn, core, m, nk, nv, kd, vd, 0);
+                                           ls.gdn, core, m, nk, nv, kd, vd, pack_core, 0);
         if (gprof) cudaStreamSynchronize(0);
         gt3 = gnow();
     } else {
@@ -3508,18 +3516,15 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         if (gprof) cudaStreamSynchronize(0);
         gt3 = gnow();
     }
-    static const bool gdn_fuse_out = []() {
-        const char* e = std::getenv("XXQ_GDN_FUSE_OUT");
-        return !(e && std::atoi(e) == 0);
-    }();
     float* norm_half = nullptr;
     bool fused_out = false;
     if (kv_q8_ && gdn_fuse_out && m >= 16 && m <= 4096) {
         fused_out = gemv_exl3_dense_rows_gated_norm(
             lw.gdn.out_proj, "dense", core, z, tensor_dev_u16(lw.gdn.norm),
-            is_bf16(lw.gdn.norm), m, out_batch, (float)cfg.rms_norm_eps, false);
+            is_bf16(lw.gdn.norm), m, out_batch, (float)cfg.rms_norm_eps, false, pack_core);
     }
     if (!fused_out) {
+        if (pack_core) throw std::runtime_error("GDN packed core fallback unsupported");
         norm_half = alloc_f32(m * zn);
         cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, m * nv, vd,
                                      (float)cfg.rms_norm_eps, 0);

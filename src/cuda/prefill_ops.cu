@@ -4154,7 +4154,7 @@ __device__ __forceinline__ void load_v_bv_bf16(const uint16_t* __restrict__ src,
 //   regionA: A'(float, diag set to 1) -> B_K -> B_V -> Vnew
 //   regionB: T(float) -> W -> Q
 //   regionC: inversion scratch -> T(half, lower 8KB) -> Lh(half, overwrites T) -> KT
-template <bool BF16_CONV>
+template <bool BF16_CONV, bool CORE_BF16>
 __global__ __launch_bounds__(256, 1)
 void gdn_recurrence_chunk_wy_kernel(const void* __restrict__ conv_out_raw,
                                     const float* __restrict__ qinv,
@@ -4481,8 +4481,15 @@ void gdn_recurrence_chunk_wy_kernel(const void* __restrict__ conv_out_raw,
                     if (row >= nreal) continue;
                     const int col = c0 + (e & 1);
                     const float o = acc[ni][e] * scale;
-                    core_out[(size_t)(t0 + row) * zn + (size_t)vh * 128 + col] =
-                        __uint_as_float(__float_as_uint(o) & 0xffff0000u);
+                    const uint32_t obits = __float_as_uint(o);
+                    if constexpr (CORE_BF16) {
+                        reinterpret_cast<uint16_t*>(core_out)[(size_t)(t0 + row) * zn +
+                                                               (size_t)vh * 128 + col] =
+                            (uint16_t)(obits >> 16);
+                    } else {
+                        core_out[(size_t)(t0 + row) * zn + (size_t)vh * 128 + col] =
+                            __uint_as_float(obits & 0xffff0000u);
+                    }
                 }
             }
         }
@@ -4534,18 +4541,16 @@ void gdn_recurrence_chunk_wy_kernel(const void* __restrict__ conv_out_raw,
 static void set_wy_kernel_attrs_once() {
     static bool attr_set = false;
     if (attr_set) return;
-    ck(cudaFuncSetAttribute(
-           reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<false>),
-           cudaFuncAttributePreferredSharedMemoryCarveout, 100), "wy carveout");
-    ck(cudaFuncSetAttribute(
-           reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<false>),
-           cudaFuncAttributeMaxDynamicSharedMemorySize, 101376), "wy max smem");
-    ck(cudaFuncSetAttribute(
-           reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<true>),
-           cudaFuncAttributePreferredSharedMemoryCarveout, 100), "wy bf16 carveout");
-    ck(cudaFuncSetAttribute(
-           reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<true>),
-           cudaFuncAttributeMaxDynamicSharedMemorySize, 101376), "wy bf16 max smem");
+    auto set_one = [](const void* fn, const char* what) {
+        ck(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100), what);
+        ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 101376), what);
+    };
+    set_one(reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<false, false>),
+            "wy carveout");
+    set_one(reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<true, false>),
+            "wy bf16 carveout");
+    set_one(reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<true, true>),
+            "wy bf16 core carveout");
     attr_set = true;
 }
 
@@ -4561,7 +4566,7 @@ void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float*
     constexpr int kSmem = 128 * 128 * 2 + 4 * 128 * 64 * 2 + (6 * 64 + 2) * 4;
     gdn_norm_qk_kernel<<<dim3(m, nk, 1), 64, 0, s>>>(
         const_cast<float*>(conv_out), m, nk, nv, kd);
-    wy_impl::gdn_recurrence_chunk_wy_kernel<false><<<nv, 256, kSmem, s>>>(
+    wy_impl::gdn_recurrence_chunk_wy_kernel<false, false><<<nv, 256, kSmem, s>>>(
         conv_out, nullptr, nullptr, g, beta, state, core_out, m, nk, nv, kd, vd);
     ck(cudaGetLastError(), "gdn_recurrence_chunk_wy");
 }
@@ -4569,13 +4574,18 @@ void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float*
 void gdn_recurrence_chunk_wy_bf16(const uint16_t* conv_out, const float* qinv, const float* kinv,
                                   const float* g, const float* beta, uint16_t* state,
                                   float* core_out, int m, int nk, int nv, int kd, int vd,
-                                  cudaStream_t s) {
+                                  bool core_packed, cudaStream_t s) {
     if (m <= 0) return;
     if (kd != 128 || vd != 128) throw std::runtime_error("wy_bf16: unsupported head dims");
     set_wy_kernel_attrs_once();
     constexpr int kSmem = 128 * 128 * 2 + 4 * 128 * 64 * 2 + (6 * 64 + 2) * 4;
-    wy_impl::gdn_recurrence_chunk_wy_kernel<true><<<nv, 256, kSmem, s>>>(
-        conv_out, qinv, kinv, g, beta, state, core_out, m, nk, nv, kd, vd);
+    if (core_packed) {
+        wy_impl::gdn_recurrence_chunk_wy_kernel<true, true><<<nv, 256, kSmem, s>>>(
+            conv_out, qinv, kinv, g, beta, state, core_out, m, nk, nv, kd, vd);
+    } else {
+        wy_impl::gdn_recurrence_chunk_wy_kernel<true, false><<<nv, 256, kSmem, s>>>(
+            conv_out, qinv, kinv, g, beta, state, core_out, m, nk, nv, kd, vd);
+    }
     ck(cudaGetLastError(), "gdn_recurrence_chunk_wy_bf16");
 }
 
