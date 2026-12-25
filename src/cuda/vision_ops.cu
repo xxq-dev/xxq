@@ -235,7 +235,7 @@ __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
 
 // Flash attention per head: 64 queries/block, 64 keys/step, FP32 softmax state, output bf16-round fp32.
 template <int HD, int HDP>
-__global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
+__global__ void __launch_bounds__(128, 4) attention_k(const __half* __restrict__ Q,
                                                    const __half* __restrict__ K,
                                                    const __half* __restrict__ V,
                                                    uint16_t* __restrict__ O, int n, int q_begin, int q_end,
@@ -243,7 +243,13 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
     constexpr int BQ = 64, BK = 64;
     constexpr int DS = HDP + 8;
     constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = 16 * HD;
-    __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
+    // Q is consumed into registers before the key loop; overlay its tile with K (the loop's first
+    // __syncthreads orders the K overwrite after all Q loads), cutting shared memory to 22 KB so
+    // four CTAs can reside per SM.
+    __shared__ __align__(16) __half sKV[2][BK * DS];
+    __half* sQ = sKV[0];
+    __half* sK = sKV[0];
+    __half* sV = sKV[1];
     const int h = (int)blockIdx.y, q0 = q_begin + (int)blockIdx.x * BQ;
     const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gq = lane >> 2, tg = lane & 3;
