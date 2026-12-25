@@ -12,24 +12,24 @@ The model directory must be a complete original checkpoint: `config.json`, `mode
 
 ### Server options
 
-| Option | Meaning |
-|---|---|
-| `--model DIR` | Model directory. |
-| `--host HOST` | Bind address, default `127.0.0.1`. |
-| `--port PORT` | HTTP port, default `8097`. |
-| `--max-context N` | Context capacity in tokens, default `200000`. |
-| `--experts N` | VRAM expert cache slots; `0` = auto. |
-| `--ram-experts N` | Pinned RAM expert cache slots; `0` = auto. |
-| `--kv-file PATH` | KV file for disk/mmap backends, default `~/.cache/xxq/kv.bin`. |
-| `--gpu-kv-tokens N` | GPU KV mirror tokens, default auto (max 8192); `0` disables. |
-| `--mtp [W]` | Greedy MTP speculative draft width; off by default, `1` recommended. |
-| `--vision` / `--no-vision` | Enable (default) or disable the built-in Qwen4 vision tower. |
-| `--vision-max-pixels N` | Image pixel cap for vision, default `4194304` (4 MP), max `16777216`. |
-| `--warmup` / `--no-warmup` | Warm expert caches with calibration tokens at startup, default on. |
-| `--log-level LEVEL` | `error`, `warn`, `info` or `debug`; default `info`. |
-| `--log-file PATH` | Append timestamped engine logs to this file; default `~/.cache/xxq/engine.log`. |
-| `--api-key KEY` | Require this key on `/v1/*` (also `XXQ_API_KEY`). |
-| `--engine PATH` | Override the engine binary path. |
+| Option | Default | Meaning |
+|---|---|---|
+| `--model DIR` | auto-detected (`XXQ_MODEL`, current dir, known paths) | Model directory. |
+| `--host HOST` | `127.0.0.1` | Bind address. |
+| `--port PORT` | `8097` | HTTP port. |
+| `--max-context N` | `200000` | Context capacity in tokens. |
+| `--experts N` | `0` (auto) | VRAM expert cache slots. |
+| `--ram-experts N` | `0` (auto) | Pinned RAM expert cache slots. |
+| `--kv-file PATH` | `~/.cache/xxq/kv.bin` | KV file for disk/mmap backends. |
+| `--gpu-kv-tokens N` | auto (max `8192`) | GPU KV mirror tokens; `0` disables. |
+| `--mtp [W]` | off (`0`) | Greedy MTP speculative draft width; `1` recommended. |
+| `--vision` / `--no-vision` | `--vision` (on) | Enable or disable the built-in Qwen4 vision tower. |
+| `--vision-max-pixels N` | `4194304` | Image pixel cap, max `16777216`. |
+| `--warmup` / `--no-warmup` | `--warmup` (on) | Warm expert caches with calibration tokens at startup. |
+| `--log-level LEVEL` | `info` | `error`, `warn`, `info` or `debug`. |
+| `--log-file PATH` | `~/.cache/xxq/engine.log` | Append timestamped engine logs to this file. |
+| `--api-key KEY` | unset (no auth) | Require this key on `/v1/*` (also `XXQ_API_KEY`). |
+| `--engine PATH` | auto-detected (`XXQ_ENGINE`, build/bin paths) | Override the engine binary path. |
 
 The launcher and server need Python 3.10+ and its standard library only; no pip packages are required (Jinja2 and MarkupSafe are vendored). Set `XXQ_PYTHON` to select an interpreter.
 
@@ -71,11 +71,10 @@ The checkpoint is about 29 GiB, so experts are tiered across VRAM, pinned host R
 |---|---|---|
 | 200K | ~2.1 GiB | ~3.8 GiB |
 | 512K | ~5.4 GiB | ~10 GiB |
-| 1M | ~11 GiB | ~20 GiB |
 
 - **KV backend:** `auto` (default) uses a RAM KV store when it fits and falls back to a disk/mmap KV file otherwise. Force it with `XXQ_KV_MODE=ram|disk|mmap` and `XXQ_KV_FILE=...`.
 - **KV precision:** default KV is INT8, symmetric per token, per KV head and per 32-dim block, with FP16 scales. It roughly halves KV memory and bandwidth and is near-lossless, but not bit-exact. Set `XXQ_KV_Q8=0` or `XXQ_KV_FP16=1` for FP16 KV with the exact greedy parity reference path.
-- **Long context:** up to 1M tokens fit with a disk/mmap KV store. On an RTX 4050 Laptop GPU (6 GB), 512K prefill takes 321.3 s and 512K-context decode averages 0.059 s/token over 30 tokens (see the [README performance table](../README.md#performance)).
+- **Long context:** On an RTX 4050 Laptop GPU (6 GB), 200K prefill takes 119.4 s (~1,675 tok/s) and 512K prefill takes 321.3 s (~1,630 tok/s); over 30 output tokens, steady decode averages 0.050 s/token (~20 tok/s) at 200K and 0.059 s/token (~17 tok/s) at 512K (see the [README performance table](../README.md#performance)).
 
 ## Vision
 
@@ -117,27 +116,28 @@ Prints the source size, sections, expert layout, PLE table, embedding shape and 
 
 ## Environment variables
 
-| Variable | Effect |
-|---|---|
-| `XXQ_MODEL` | Default model directory. |
-| `XXQ_PYTHON`, `XXQ_ENGINE` | Python interpreter for the server; engine binary path. |
-| `XXQ_KV_MODE=auto\|ram\|disk\|mmap` | KV backend. |
-| `XXQ_KV_FILE` | KV file path for disk/mmap backends. |
-| `XXQ_KV_Q8=0`, `XXQ_KV_FP16=1` | Use FP16 KV instead of default INT8 KV. |
-| `XXQ_GPU_KV_TOKENS=N` | GPU KV mirror size. |
-| `XXQ_RAM_RESERVE_MB=N` | Fixed host-RAM reserve used instead of the default budget formula. |
-| `XXQ_RAM_EXPERTS=0`, `XXQ_RAM_CACHE_DISABLE=1` | Disable the pinned host RAM expert cache. |
-| `XXQ_WARMUP=0`, `XXQ_WARMUP_TOKENS=N` | Disable startup warmup; set calibration token count. |
-| `XXQ_API_KEY`, `XXQ_ALLOWED_HOSTS` | Server API key and non-loopback host allowlist. |
-| `XXQ_LOG_LEVEL`, `XXQ_LOG_FILE`, `XXQ_METRICS_FILE` | Logging and per-request JSONL metrics. |
-| `XXQ_VISION_MAX_PIXELS=N`, `XXQ_VISION_CACHE=0\|1` | Vision pixel cap; disable or pre-reserve the weight cache. |
-| `XXQ_DECODE_ZEROCOPY=0`, `XXQ_DECODE_DEMOTE=0`, `XXQ_ZC_ADMIT_K=N`, `XXQ_FREQ_DECAY_SHIFT=N` | Decode cache admission and promotion tuning. |
-| `XXQ_EXPERT_NO_ODIRECT=1`, `XXQ_EXPERT_ODIRECT_ALWAYS=1`, `XXQ_RAM_EXCLUSIVE=1` | Expert I/O and RAM-copy policy. |
-| `XXQ_PREFILL_BATCH=4096\|8192\|12288` | Prefill MoE/attention batch size; default auto (8192, or 12288 when the VRAM arena allows). |
-| `XXQ_PLE_RAW_PREFETCH=0`, `XXQ_QSA_INDEXER_OLD=1`, `XXQ_HC_TC=0`, `XXQ_HC_FP16_ACC=1` | Prefill fast-path toggles. |
-| `XXQ_QSA_SUB=1024`, `XXQ_GDN_WY=0`, `XXQ_GDN_FUSE_OUT=0`, `XXQ_MOE_GROUPED=0` | Prefill chunk/kernel toggles. |
-| `XXQ_EXL3_FP16_ACC=1` | FP16 accumulation in dense/MoE EXL3 GEMMs; faster, lossy, can change greedy tokens. Off by default. |
-| `XXQ_PREFILL_PROFILE`, `XXQ_PREFILL_PROFILE_DETAIL`, `XXQ_PREFILL_QSA_DETAIL`, `XXQ_PREFILL_GDN_DETAIL`, `XXQ_HC_PROFILE`, `XXQ_QSA_ATTN_PROFILE`, `XXQ_VISION_PROFILE` | Set to `1` to print stage timing profiles. |
+| Variable | Default | Effect |
+|---|---|---|
+| `XXQ_MODEL` | unset | Default model directory. |
+| `XXQ_PYTHON`, `XXQ_ENGINE` | auto-detected | Python interpreter for the server; engine binary path. |
+| `XXQ_KV_MODE` | `auto` | KV backend: `auto`, `ram`, `disk` or `mmap`. |
+| `XXQ_KV_FILE` | `~/.cache/xxq/kv.bin` | KV file path for disk/mmap backends. |
+| `XXQ_KV_Q8`, `XXQ_KV_FP16` | `XXQ_KV_Q8=1`, `XXQ_KV_FP16=0` | Set `XXQ_KV_Q8=0` or `XXQ_KV_FP16=1` to use FP16 KV. |
+| `XXQ_GPU_KV_TOKENS` | auto (max `8192`) | GPU KV mirror size; `0` disables. |
+| `XXQ_RAM_RESERVE_MB` | unset | Fixed host-RAM reserve instead of the default budget formula. |
+| `XXQ_RAM_EXPERTS`, `XXQ_RAM_CACHE_DISABLE` | unset (auto cache) | Set `XXQ_RAM_EXPERTS=0` or `XXQ_RAM_CACHE_DISABLE=1` to disable the RAM expert cache. |
+| `XXQ_WARMUP`, `XXQ_WARMUP_TOKENS` | on, `512` | Set `XXQ_WARMUP=0` to skip startup warmup; calibration token count. |
+| `XXQ_API_KEY`, `XXQ_ALLOWED_HOSTS` | unset | Server API key and non-loopback host allowlist. |
+| `XXQ_LOG_LEVEL`, `XXQ_LOG_FILE`, `XXQ_METRICS_FILE` | `info`, empty, unset | Log level, log file and per-request JSONL metrics. The `xxq serve` launcher defaults the log file to `~/.cache/xxq/engine.log`. |
+| `XXQ_VISION_MAX_PIXELS`, `XXQ_VISION_CACHE` | `4194304`, unset | Vision pixel cap; `XXQ_VISION_CACHE=0` disables the persistent weight cache, `1` pre-reserves it at startup. |
+| `XXQ_DECODE_ZEROCOPY`, `XXQ_DECODE_DEMOTE` | both on (`1`) | Set to `0` to disable zero-copy admission or demotion. |
+| `XXQ_ZC_ADMIT_K`, `XXQ_FREQ_DECAY_SHIFT` | `0`, `24` | TinyLFU admission threshold (`0` = always admit); frequency decay interval. |
+| `XXQ_EXPERT_NO_ODIRECT`, `XXQ_EXPERT_ODIRECT_ALWAYS`, `XXQ_RAM_EXCLUSIVE` | all off | Expert I/O and RAM-copy policy. |
+| `XXQ_PREFILL_BATCH` | auto (`8192`, or `12288`) | Prefill MoE/attention batch size; `4096`, `8192` or `12288`. |
+| `XXQ_PLE_RAW_PREFETCH`, `XXQ_QSA_INDEXER_OLD`, `XXQ_HC_TC`, `XXQ_HC_FP16_ACC` | on, off, on with INT8 KV, off | Prefill fast-path toggles. |
+| `XXQ_QSA_SUB`, `XXQ_GDN_WY`, `XXQ_GDN_FUSE_OUT`, `XXQ_MOE_GROUPED` | `1024`, on, on, on | Prefill chunk and kernel toggles. |
+| `XXQ_EXL3_FP16_ACC` | off | FP16 accumulation in dense/MoE EXL3 GEMMs; faster, lossy, can change greedy tokens. |
+| `XXQ_PREFILL_PROFILE`, `XXQ_PREFILL_PROFILE_DETAIL`, `XXQ_PREFILL_QSA_DETAIL`, `XXQ_PREFILL_GDN_DETAIL`, `XXQ_HC_PROFILE`, `XXQ_QSA_ATTN_PROFILE`, `XXQ_VISION_PROFILE` | all off | Set to `1` to print stage timing profiles. |
 
 The launcher forwards other `XXQ_*` engine settings.
 

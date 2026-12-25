@@ -2,7 +2,7 @@
   <img src="assets/xxq-logo-thin.svg" alt="xxq" width="320">
 </p>
 
-Native C++/CUDA inference engine for EXL3-quantized models on consumer NVIDIA GPUs. It runs large MoE checkpoints directly from their original safetensors files with long context, built-in vision and speculative decoding.
+Native C++/CUDA inference engine for Poor people.
 
 ## Supported models
 
@@ -10,28 +10,29 @@ Native C++/CUDA inference engine for EXL3-quantized models on consumer NVIDIA GP
 |---|---|---|---|---|
 | [Qwen4-35B-A3B](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB) | 35B total / 3B active MoE, 40 layers | Text + image | EXL3 v3 | `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` (~29 GiB) |
 
-Only the checkpoint above is supported in v0.1.0. Support for more models is planned; each supported checkpoint will be listed here with its link.
+<sub>Many more to come.</sub>
 
 ## Performance
 
 | Workload | Result |
 |---|---|
+| 200K prefill | 119.4 s (~1,675 tok/s) |
+| 200K decode (30 tokens) | 0.050 s/token steady (~20 tok/s); first 3 tokens 0.063–0.112 s/token |
 | 512K prefill | 321.3 s (~1,630 tok/s) |
-| 512K decode (30 output tokens) | first 3 tokens 0.095–0.131 s/token; steady average 0.059 s/token (~17 tok/s), 91% VRAM expert hit rate |
-| 16K prefill / decode | ~15–18 s / ~0.04–0.07 s per token (~15–25 tok/s) |
+| 512K decode (30 tokens) | 0.059 s/token steady (~17 tok/s); first 3 tokens 0.095–0.131 s/token |
 | Vision, 512×512 image | ~0.02–0.04 s (warm cache) |
 | Vision, 4 MP image | 2.74–2.78 s (warm cache) |
 
-<sub>Tested on Linux with an NVIDIA RTX 4050 Laptop GPU (6 GB VRAM) and 16 GB RAM, Qwen4-35B-A3B-EXL3-v3-24GB, default INT8 KV. Long-context runs use RAM KV; vision timings use the persistent weight cache.</sub>
+<sub>Tested on Linux with an NVIDIA RTX 4050 Laptop GPU (6 GB VRAM) and 16 GB RAM, Qwen4-35B-A3B-EXL3-v3-24GB, default INT8 KV. Decode is 30 generated tokens after prefill; steady averages exclude the first 3 tokens that warm the expert cache (VRAM expert hit rate: 90% at 200K, 91% at 512K). Long-context runs use RAM KV; vision timings use the persistent weight cache.</sub>
 
 ## Features
 
-- **Direct EXL3 loading** — reads original safetensors shards in place; no repacking, conversion, or extra weight quantization.
-- **Low-VRAM MoE tiering** — experts are cached across VRAM, pinned host RAM and the checkpoint files, so a ~29 GiB checkpoint runs on a 6 GB GPU.
-- **Long context** — QSA sparse attention with RAM or disk KV, up to 1M tokens of capacity. Default INT8 KV uses ~2.1 GiB at 200K tokens; FP16 KV is opt-in for exact greedy parity.
-- **Built-in Qwen4 vision** — runs the checkpoint's BF16 vision tower directly, with no mmproj or external encoder; persistent weight cache and image/prompt reuse.
-- **Exact greedy MTP** — optional `--mtp 1` speculative decoding using the built-in MTP layer; accepted output is identical to normal greedy decoding.
-- **OpenAI / Anthropic compatible server** — `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, streaming, tools, prefix reuse and a built-in chat page at `/`.
+- **A 29 GiB model on a 6 GB GPU.** Experts live in VRAM when hot, spill to pinned RAM, and stream from disk when needed—so Qwen4-35B-A3B runs on a laptop RTX 4050 without converting or re-quantizing the checkpoint.
+- **Long context that fits your machine.** 200K context is the default and 512K runs in RAM KV on a 16 GB laptop. INT8 KV uses roughly half the memory of FP16; opt into FP16 when you need exact greedy parity.
+- **Use your existing clients.** OpenAI-compatible `/v1/chat/completions` and `/v1/responses`, Anthropic-compatible `/v1/messages`, streaming, tool calls and prompt-prefix reuse. A minimal chat page is served at `/`.
+- **Images without extra downloads.** Send URLs, local paths, base64 data URLs or Anthropic image blocks; xxq runs the checkpoint's built-in BF16 vision tower—no mmproj or separate encoder. Repeated images and prompt prefixes are cached.
+- **Faster greedy decoding, exact output.** `--mtp 1` enables speculative decoding with the checkpoint's MTP layer; accepted tokens are identical to normal greedy decoding and speculation pauses automatically when acceptance is low.
+- **Original safetensors, untouched.** Loads EXL3 v3 shards in place with no repacking, conversion, or extra weight quantization.
 
 ## Requirements
 
@@ -57,13 +58,19 @@ pip install -U "huggingface_hub[cli]"
 hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB --local-dir ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
 ```
 
-Serve it:
+Start the server with 200K context (default):
 
 ```bash
-xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
+xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --max-context 200000
 ```
 
-The server listens on `http://127.0.0.1:8097` (API base `http://127.0.0.1:8097/v1`, chat page at `/`). If the checkpoint is in `~/models/Qwen4-35B-A3B-EXL3-v3-24GB`, the current directory, or one of the default locations, `--model` can be omitted.
+Or with 512K context:
+
+```bash
+xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --max-context 524288
+```
+
+From a source checkout, use `./xxq` in place of `xxq`. The server listens on `http://127.0.0.1:8097` (API base `http://127.0.0.1:8097/v1`, chat page at `/`). If the checkpoint is in `~/models/Qwen4-35B-A3B-EXL3-v3-24GB`, the current directory, or one of the default locations, `--model` can be omitted.
 
 ```bash
 curl -s http://127.0.0.1:8097/v1/chat/completions \
@@ -77,10 +84,9 @@ curl -s http://127.0.0.1:8097/v1/chat/completions \
 sudo apt install build-essential liburing-dev   # Debian/Ubuntu; see docs/BUILD.md for other distros
 export CUDA_HOME=/usr/local/cuda                # /opt/cuda on Arch/CachyOS; auto-detected from nvcc otherwise
 make -j"$(nproc)"
-./xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
 ```
 
-`CUDA_ARCH` defaults to `native` (the build machine's GPU). For a portable build, pass `make CUDA_ARCH="80 86 89 90 100 120"`.
+`CUDA_ARCH` defaults to `native` (the build machine's GPU); for a portable build, pass `make CUDA_ARCH="80 86 89 90 100 120"`. See [docs/BUILD.md](docs/BUILD.md) for requirements, tests and packaging.
 
 ## Documentation
 
