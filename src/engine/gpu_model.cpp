@@ -734,6 +734,11 @@ GpuModel::~GpuModel() {
             qsa_load_ev_[i] = nullptr;
         }
     }
+    if (qsa_load_done_ev_) {
+        cudaEventSynchronize(qsa_load_done_ev_);
+        cudaEventDestroy(qsa_load_done_ev_);
+        qsa_load_done_ev_ = nullptr;
+    }
     if (qsa_load_pin_) {
         cudaFreeHost(qsa_load_pin_);
         qsa_load_pin_ = nullptr;
@@ -3890,6 +3895,9 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                         cuda_ok(cudaEventCreateWithFlags(&qsa_load_ev_[i], cudaEventDisableTiming),
                                  "create qsa load event");
                 }
+                if (!qsa_load_done_ev_)
+                    cuda_ok(cudaEventCreateWithFlags(&qsa_load_done_ev_, cudaEventDisableTiming),
+                             "create qsa load done event");
                 const size_t data_step = (size_t)step * (size_t)kvdim;
                 const size_t scale_step = (size_t)step * (size_t)kv_scale_count_;
                 int step_idx = 0;
@@ -3905,21 +3913,27 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                     uint16_t* hvs = hks + scale_step;
                     kv_.read_sequential_q8(slot, t0, n, hk, hv, hks, hvs);
                     cuda_ok(cudaMemcpyAsync(pref_kq_ + (size_t)t0 * kvdim, hk,
-                                            (size_t)n * kvdim, cudaMemcpyHostToDevice, 0),
+                                            (size_t)n * kvdim, cudaMemcpyHostToDevice,
+                                            aux_stream_),
                              "prefill q8 ctx k h2d");
                     cuda_ok(cudaMemcpyAsync(pref_vq_ + (size_t)t0 * kvdim, hv,
-                                            (size_t)n * kvdim, cudaMemcpyHostToDevice, 0),
+                                            (size_t)n * kvdim, cudaMemcpyHostToDevice,
+                                            aux_stream_),
                              "prefill q8 ctx v h2d");
                     cuda_ok(cudaMemcpyAsync(pref_kqs_ + (size_t)t0 * kv_scale_count_, hks,
                                             (size_t)n * kv_scale_count_ * sizeof(uint16_t),
-                                            cudaMemcpyHostToDevice, 0),
+                                            cudaMemcpyHostToDevice, aux_stream_),
                              "prefill q8 ctx ks h2d");
                     cuda_ok(cudaMemcpyAsync(pref_vqs_ + (size_t)t0 * kv_scale_count_, hvs,
                                             (size_t)n * kv_scale_count_ * sizeof(uint16_t),
-                                            cudaMemcpyHostToDevice, 0),
+                                            cudaMemcpyHostToDevice, aux_stream_),
                              "prefill q8 ctx vs h2d");
-                    cuda_ok(cudaEventRecord(qsa_load_ev_[b], 0), "record qsa load staging");
+                    cuda_ok(cudaEventRecord(qsa_load_ev_[b], aux_stream_), "record qsa load staging");
                 }
+                cuda_ok(cudaEventRecord(qsa_load_done_ev_, aux_stream_),
+                         "record qsa load done");
+                cuda_ok(cudaStreamWaitEvent(0, qsa_load_done_ev_, 0),
+                         "qsa load wait on compute stream");
             } else {
                 std::vector<uint16_t> hk((size_t)step * kvdim), hv((size_t)step * kvdim);
                 for (int64_t t0 = 0; t0 < pos0; t0 += step) {
