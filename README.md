@@ -1,5 +1,5 @@
 <p align="left">
-  <img src="assets/xxq-logo.svg" alt="xxq" width="320">
+  <img src="assets/xxq-logo-thin.svg" alt="xxq" width="320">
 </p>
 
 A native C++/CUDA inference engine for **Qwen4-35B-A3B-EXL3** (Mia-AiLab `Qwen4-35B-A3B-EXL3-v3-24GB`), built for low-VRAM NVIDIA GPUs and long context. It reads the original EXL3 safetensors checkpoint directly — no repacking or conversion step.
