@@ -1,4 +1,5 @@
 #include "gpu_model.hpp"
+#include "engine_log.hpp"
 
 #include "../cuda/vision_ops.hpp"
 #include "../vision/preprocess.hpp"
@@ -49,20 +50,40 @@ namespace {
 constexpr size_t kArenaFloats = 12u * 1024u * 1024u;  // 48 MiB decode activation bump arena
 inline void cuda_ok(cudaError_t e, const char* what) { cuda::check_cuda(e, what); }
 inline bool is_bf16(const TensorRef& t) { return t.dtype == "BF16"; }
+inline bool env_flag(const char* name, bool def) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return def;
+    return std::atoi(e) != 0;
+}
+inline bool ram_exclusive_mode() {
+    static const bool excl = env_flag("XXQ_RAM_EXCLUSIVE", true);
+    return excl;
+}
+inline bool keep_decode_page_cache() {
+    static const bool keep = []() {
+        const char* e = std::getenv("XXQ_DECODE_FADVISE");
+        return e && std::atoi(e) == 0;
+    }();
+    return keep;
+}
 
-size_t read_mem_available_bytes() {
+size_t read_meminfo_bytes(const char* key) {
     FILE* f = std::fopen("/proc/meminfo", "r");
     if (!f) return 0;
     char line[256];
-    size_t avail_kb = 0;
+    size_t got = 0;
+    const size_t klen = std::strlen(key);
     while (std::fgets(line, sizeof(line), f)) {
-        unsigned long long v = 0;
-        if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1) { avail_kb = (size_t)v; break; }
+        if (std::strncmp(line, key, klen) == 0) {
+            unsigned long long v = 0;
+            if (std::sscanf(line + klen, ": %llu kB", &v) == 1) { got = (size_t)v * 1024u; break; }
+        }
     }
     std::fclose(f);
-    return avail_kb * 1024u;
+    return got;
 }
-
+size_t read_mem_available_bytes() { return read_meminfo_bytes("MemAvailable"); }
+size_t read_mem_total_bytes() { return read_meminfo_bytes("MemTotal"); }
 inline void lru_unlink(int s, std::vector<int>& prev, std::vector<int>& next, int& head, int& tail) {
     const int p = prev[(size_t)s], n = next[(size_t)s];
     if (p >= 0) next[(size_t)p] = n; else head = n;
@@ -88,7 +109,12 @@ inline int lru_pop_back(std::vector<int>& prev, std::vector<int>& next, int& hea
 }  // namespace
 
 void GpuModel::tick_freq() {
-    if ((++freq_accesses_ & ((1ull << 24) - 1)) == 0) {
+    static const int decay_shift = []() {
+        const char* e = std::getenv("XXQ_FREQ_DECAY_SHIFT");
+        int v = e ? std::atoi(e) : 24;
+        return std::max(8, std::min(30, v));
+    }();
+    if ((++freq_accesses_ & ((1ull << decay_shift) - 1)) == 0) {
         for (auto& v : exp_freq_) v >>= 1;
         for (auto& v : ram_freq_) v >>= 1;
     }
@@ -163,8 +189,7 @@ bool GpuModel::ensure_kv_registered(int slot, int64_t block_needed) {
                                          cudaHostRegisterMapped | cudaHostRegisterPortable);
         if (e != cudaSuccess) {
             cudaGetLastError();
-            std::fprintf(stderr, "[xxq] cudaHostRegister KV chunk failed (%s)\n",
-                         cudaGetErrorString(e));
+            log_warn("cudaHostRegister KV chunk failed (%s)", cudaGetErrorString(e));
             return false;
         }
         if (!kv_gpu_mapped_) {
@@ -172,7 +197,7 @@ bool GpuModel::ensure_kv_registered(int slot, int64_t block_needed) {
             cudaError_t ge = cudaHostGetDevicePointer(&dp, map, 0);
             if (ge != cudaSuccess || dp != map) {
                 if (ge != cudaSuccess) cudaGetLastError();
-                std::fprintf(stderr, "[xxq] KV GPU UVA mapping unavailable; falling back\n");
+                log_warn("KV GPU UVA mapping unavailable; falling back");
                 cudaHostUnregister(map + off);
                 return false;
             }
@@ -249,9 +274,9 @@ void GpuModel::warm_vram_from_ram() {
         cuda_ok(cudaStreamSynchronize(aux_stream_), "warm vram sync");
         for (auto& b : pin_ring_busy_) b = 0;
         expert_copies_pending_ = false;
-        // For long contexts (where host RAM is dominated by the KV store), make the pinned RAM tier
-        // exclusive with the warmed VRAM set so the two tiers add capacity instead of duplicating.
-        if (true) {
+        // Exclusive mode makes the pinned RAM tier disjoint from the warmed VRAM set so the two
+        // tiers add capacity instead of duplicating; inclusive mode keeps the RAM copies.
+        if (ram_exclusive_mode()) {
             for (int i = 0; i < n; ++i) {
                 const int key = entries[(size_t)i].second;
                 if (key < 0 || key >= (int)ram_map_.size()) continue;
@@ -330,7 +355,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         kv_.open(kp, n_qsa_, kv_dim_, max_context_tokens_, W_.cfg.indexer_head_dim, cache_blocks, mode,
                  kv_q8_, kv_heads_);
         if (kv_q8_)
-            std::fprintf(stderr, "[xxq] KV quantization: int8 per-32-dim-block scales (default; XXQ_KV_Q8=0 for fp16)\n");
+            log_info("KV quantization: int8 per-32-dim-block scales (default; XXQ_KV_Q8=0 for fp16)");
     }
     // rotary inv_freq
     inv_freq_len_ = W_.cfg.rotary_dim / 2;
@@ -368,8 +393,8 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
                 (std::getenv("XXQ_MTP_SPEC") != nullptr || std::getenv("XXQ_MTP") != nullptr);
     if (mtp_spec_ && max_context_tokens_ > (kv_q8_ ? 800000 : 400000)) {
         // Draft KV is host-mapped planar; keep it within a sane host RAM budget for now.
-        std::fprintf(stderr, "[xxq] MTP disabled: max-context %lld too large for host draft KV\n",
-                     (long long)max_context_tokens_);
+        log_warn("MTP disabled: max-context %lld too large for host draft KV",
+                 (long long)max_context_tokens_);
         mtp_spec_ = false;
     }
     if (mtp_probe_ || mtp_spec_) {
@@ -510,15 +535,15 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         int auto_slots = (int)(avail / (size_t)exp_record_size_);
         auto_slots = std::max(256, std::min(auto_slots, max_keys));
         exp_slots_ = auto_slots;
-        std::fprintf(stderr, "[xxq] auto expert cache slots=%d (free=%.0f MiB, reserve=128 MiB)\n",
-                     exp_slots_, free_b / (1024.0 * 1024.0));
+        log_info("auto expert cache slots=%d (free=%.0f MiB, reserve=128 MiB)",
+                 exp_slots_, free_b / (1024.0 * 1024.0));
     }
     exp_slots_ = std::max(1, exp_slots_);
     if (exp_slots_ < (int)W_.cfg.num_experts) {
         // A prefill batch can touch every expert of a layer at once; fewer slots than the layer's
         // expert count would force mid-batch eviction and corrupt that layer's computation.
-        std::fprintf(stderr, "[xxq] expert cache slots %d raised to %d (one full MoE layer) for correctness\n",
-                     exp_slots_, (int)W_.cfg.num_experts);
+        log_warn("expert cache slots %d raised to %d (one full MoE layer) for correctness",
+                 exp_slots_, (int)W_.cfg.num_experts);
         exp_slots_ = (int)W_.cfg.num_experts;
     }
     size_t cache_bytes = (size_t)exp_slots_ * (size_t)exp_record_size_;
@@ -538,20 +563,33 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         ram_slots_ = 0;
     } else if (ram_slots_ <= 0 && exp_record_size_ > 0) {
         const size_t avail = read_mem_available_bytes();
+        const size_t total_ram = read_mem_total_bytes();
         const size_t kv_ram = (kv_.backend() == KvDiskStore::Backend::Disk) ? 0 : kv_.memory_bytes();
-        const size_t reserve = 2560ull << 20;
-        const size_t need_head = kv_ram + reserve;
-        size_t budget = avail > need_head ? avail - need_head : 0;
+        size_t engine_budget = 0;
+        if (const char* re = std::getenv("XXQ_RAM_RESERVE_MB")) {
+            const long v = std::atol(re);
+            const size_t reserve = (v >= 0 && v <= 65536) ? ((size_t)v << 20) : (2560ull << 20);
+            engine_budget = (avail > kv_ram + reserve) ? (avail - kv_ram - reserve) : 0;
+        } else {
+            // Stable cap independent of reclaimable page cache: reserve ~40% of system RAM for
+            // OS/desktop/staging, and never take more than MemAvailable - 1 GiB. The RAM KV store
+            // shares this budget, so long contexts automatically shrink the expert cache.
+            const size_t cap = total_ram ? (total_ram * 60u / 100u) : 0;
+            const size_t avail_cap = (avail > (1ull << 30)) ? avail - (1ull << 30) : 0;
+            const size_t total_budget = total_ram ? std::min(cap, avail_cap) : avail_cap;
+            engine_budget = total_budget > kv_ram ? total_budget - kv_ram : 0;
+        }
         const int max_keys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
-        int auto_ram = (int)std::min<size_t>(budget / (size_t)exp_record_size_, (size_t)max_keys);
+        int auto_ram = (int)std::min<size_t>(engine_budget / (size_t)exp_record_size_, (size_t)max_keys);
         if (auto_ram < 0) auto_ram = 0;
         ram_slots_ = auto_ram;
         if (ram_slots_ > 0) {
-            std::fprintf(stderr,
-                         "[xxq] auto RAM expert cache slots=%d (%.0f MiB, avail=%.0f MiB, "
-                         "reserve=%.0f MiB)\n",
-                         ram_slots_, (double)ram_slots_ * (double)exp_record_size_ / (1024.0 * 1024.0),
-                         (double)avail / (1024.0 * 1024.0), (double)(kv_ram + reserve) / (1024.0 * 1024.0));
+            log_info("auto RAM expert cache slots=%d (%.0f MiB; budget=%.0f MiB, kv=%.0f MiB, "
+                     "avail=%.0f MiB, total=%.0f MiB)",
+                     ram_slots_, (double)ram_slots_ * (double)exp_record_size_ / (1024.0 * 1024.0),
+                     (double)(engine_budget + kv_ram) / (1024.0 * 1024.0),
+                     (double)kv_ram / (1024.0 * 1024.0), (double)avail / (1024.0 * 1024.0),
+                     (double)total_ram / (1024.0 * 1024.0));
         }
     }
     if (ram_slots_ > 0) {
@@ -561,8 +599,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         if (he == cudaSuccess) {
             ram_cache_ = reinterpret_cast<uint8_t*>(pinned);
             ram_pinned_ = true;
-            std::fprintf(stderr, "[xxq] RAM expert cache pinned %.0f MiB\n",
-                         (double)ram_bytes_ / (1024.0 * 1024.0));
+            log_info("RAM expert cache pinned %.0f MiB", (double)ram_bytes_ / (1024.0 * 1024.0));
         } else {
             cudaGetLastError();  // clear the host allocation error
             ram_cache_ = (uint8_t*)mmap(nullptr, ram_bytes_, PROT_READ | PROT_WRITE,
@@ -584,11 +621,16 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         if (ensure_kv_registered(0, 0)) {
             kv_map_dev_ = reinterpret_cast<uint16_t*>(kv_.host_ptr());
             kv_gpu_mapped_ = true;
-            std::fprintf(stderr, "[xxq] KV host-mapped to GPU (lazy 16 MiB chunks)\n");
+            log_info("KV host-mapped to GPU (lazy 16 MiB chunks)");
         }
     }
     cuda_ok(cudaHostAlloc(&pin_ring_, (size_t)kPinRingSlots * (size_t)exp_record_size_,
                           cudaHostAllocDefault), "cudaHostAlloc expert ring");
+    cuda_ok(cudaHostAlloc(&demote_buf_a_, (size_t)exp_record_size_, cudaHostAllocDefault),
+             "cudaHostAlloc demote a");
+    cuda_ok(cudaHostAlloc(&demote_buf_b_, (size_t)exp_record_size_, cudaHostAllocDefault),
+             "cudaHostAlloc demote b");
+    cuda_ok(cudaEventCreateWithFlags(&demote_ev_, cudaEventDisableTiming), "cudaEventCreate demote");
     {
         void* pstage = nullptr;
         const size_t sb = (size_t)kExpStageSlots * (size_t)exp_record_size_;
@@ -640,6 +682,9 @@ GpuModel::~GpuModel() {
         else free(exp_prefetch_buf_);
     }
     if (exp_prefetch_bounce_) free(exp_prefetch_bounce_);
+    if (demote_buf_a_) cudaFreeHost(demote_buf_a_);
+    if (demote_buf_b_) cudaFreeHost(demote_buf_b_);
+    if (demote_ev_) cudaEventDestroy(demote_ev_);
     if (dense_dev_) cudaFree(dense_dev_);
     if (lmhead_dev_) cudaFree(lmhead_dev_);
     if (mtp_dev_) cudaFree(mtp_dev_);
@@ -776,8 +821,8 @@ void GpuModel::init_mtp_spec_fields() {
     cuda_ok(cudaMalloc(&mtp_stack_cur_dev_, hc * sizeof(float)), "mtp cur stack");
     vram_bytes_ += 3 * hc * sizeof(float);
     cuda_ok(cudaMemset(target_last_hidden_dev_, 0, hc * sizeof(float)), "zero mtp target hidden");
-    std::fprintf(stderr, "[xxq] MTP speculative mode enabled: draft KV host %.0f MiB (lazy mapped)\n",
-                 (double)mtp_kv_bytes_ / (1024.0 * 1024.0));
+    log_info("MTP speculative mode enabled: draft KV host %.0f MiB (lazy mapped)",
+             (double)mtp_kv_bytes_ / (1024.0 * 1024.0));
 }
 
 void GpuModel::free_mtp_spec_buffers() {
@@ -828,8 +873,7 @@ bool GpuModel::ensure_mtp_kv_registered(int64_t block_needed) {
                                          cudaHostRegisterMapped | cudaHostRegisterPortable);
         if (e != cudaSuccess) {
             cudaGetLastError();
-            std::fprintf(stderr, "[xxq] MTP KV chunk register failed: %s\n",
-                         cudaGetErrorString(e));
+            log_warn("MTP KV chunk register failed: %s", cudaGetErrorString(e));
             return false;
         }
         mtp_kv_reg_blocks_ += n;
@@ -1440,6 +1484,22 @@ void GpuModel::ensure_gpu_kv_mirror() {
     mirror_freed_bytes_ = 0;
 }
 
+void GpuModel::print_cache_summary() const {
+    int vram_occ = 0, ram_occ = 0, dup = 0, either = 0;
+    if (!exp_map_.empty() && exp_map_.size() == ram_map_.size()) {
+        for (size_t i = 0; i < exp_map_.size(); ++i) {
+            const bool v = exp_map_[i] >= 0, r = ram_map_[i] >= 0;
+            vram_occ += v; ram_occ += r; dup += (v && r); either += (v || r);
+        }
+    }
+    std::fprintf(stderr,
+                 "[cache] vram=%d/%d ram=%d/%d ram_free=%zu dup=%d unique=%d exp_hits=%llu exp_misses=%llu "
+                 "ram_hits=%llu ram_misses=%llu\n",
+                 vram_occ, exp_slots_, ram_occ, ram_slots_, ram_free_.size(), dup, either,
+                 (unsigned long long)exp_hits_, (unsigned long long)exp_misses_,
+                 (unsigned long long)ram_hits_, (unsigned long long)ram_misses_);
+}
+
 void GpuModel::init_expert_cache_meta() {
     const int nkeys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
     if ((int)exp_freq_.size() != nkeys) exp_freq_.assign((size_t)nkeys, 0);
@@ -1563,6 +1623,283 @@ void GpuModel::finish_expert_copies(int layer_idx) {
     expert_copies_pending_ = false;
 }
 
+// Promote a decoded expert into VRAM while demoting the evicted VRAM victim into the RAM tier so
+// the two tiers stay disjoint (no duplicate slots, no key lost between tiers). All record movement
+// is queued on aux_stream_; the MoE caller's finish_expert_copies() orders the compute stream.
+uint8_t* GpuModel::promote_expert_demote(int layer, int expert) {
+    const int E = W_.cfg.num_experts;
+    const int midx = layer * E + expert;
+    tick_freq();
+    auto bump = [&](std::vector<uint32_t>& f) {
+        const uint32_t old = f[(size_t)midx];
+        if (old < UINT32_MAX - 8u) f[(size_t)midx] = old + 8u; else f[(size_t)midx] = UINT32_MAX;
+    };
+    bump(exp_freq_);
+    if ((int)ram_freq_.size() > midx) bump(ram_freq_);
+    const int eslot = (midx >= 0 && midx < (int)exp_map_.size()) ? exp_map_[(size_t)midx] : -1;
+    if (eslot >= 0) {
+        exp_hits_++;
+        lru_touch(eslot, exp_prev_, exp_next_, exp_head_, exp_tail_);
+        return exp_cache_dev_ + (size_t)eslot * (size_t)exp_record_size_;
+    }
+    exp_misses_++;
+    if (in_prefill_ || ram_slots_ <= 0 || !ram_pinned_ || !demote_buf_a_ || !demote_buf_b_ ||
+        midx < 0 || midx >= (int)ram_map_.size()) {
+        return expert_slot_base(layer, expert);
+    }
+    auto tl0 = std::chrono::steady_clock::now();
+    int slot = -1;
+    int victim_key = -1;
+    if (!exp_free_.empty()) {
+        slot = exp_free_.back();
+        exp_free_.pop_back();
+        exp_loaded_++;
+    } else {
+        slot = lfu_evict_slot(exp_prev_, exp_next_, exp_head_, exp_tail_, exp_slot_mapidx_,
+                              exp_freq_, layer, E);
+        victim_key = exp_slot_mapidx_[(size_t)slot];
+        if (victim_key >= 0) exp_map_[(size_t)victim_key] = -1;
+    }
+    exp_slot_mapidx_[(size_t)slot] = midx;
+    exp_map_[(size_t)midx] = slot;
+    lru_push_front(slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
+    const size_t rec = (size_t)exp_record_size_;
+    uint8_t* base = exp_cache_dev_ + (size_t)slot * rec;
+    if (demote_ev_pending_) {
+        cuda_ok(cudaEventSynchronize(demote_ev_), "wait demote event");
+        demote_ev_pending_ = false;
+    }
+    const int k_rslot = ram_map_[(size_t)midx];
+    const bool victim_in_ram = (victim_key >= 0 && victim_key < (int)ram_map_.size() &&
+                                ram_map_[(size_t)victim_key] >= 0);
+    if (k_rslot >= 0 && ram_protected_[(size_t)k_rslot]) {
+        // Protected RAM slot: keep its copy and just stage K into the VRAM slot (duplicate).
+        cuda_ok(cudaMemcpyAsync(base, ram_cache_ + (size_t)k_rslot * rec, rec,
+                                cudaMemcpyHostToDevice, aux_stream_), "demote duplicate h2d");
+        cuda_ok(cudaEventRecord(demote_ev_, aux_stream_), "record demote duplicate");
+        demote_ev_pending_ = true;
+        expert_copies_pending_ = true;
+        return base;
+    }
+    if (k_rslot >= 0) {
+        const bool move_victim = (victim_key >= 0 && !victim_in_ram);
+        if (move_victim) {
+            cuda_ok(cudaMemcpyAsync(demote_buf_a_, base, rec, cudaMemcpyDeviceToHost, aux_stream_),
+                    "demote d2h victim");
+            cuda_ok(cudaEventRecord(demote_ev_, aux_stream_), "record demote d2h");
+            cuda_ok(cudaEventSynchronize(demote_ev_), "wait demote d2h");
+        }
+        std::memcpy(demote_buf_b_, ram_cache_ + (size_t)k_rslot * rec, rec);
+        cuda_ok(cudaMemcpyAsync(base, demote_buf_b_, rec, cudaMemcpyHostToDevice, aux_stream_),
+                "demote promote h2d");
+        cuda_ok(cudaEventRecord(demote_ev_, aux_stream_), "record demote promote");
+        demote_ev_pending_ = true;
+        expert_copies_pending_ = true;
+        ram_map_[(size_t)midx] = -1;
+        lru_unlink(k_rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+        ram_slot_mapidx_[(size_t)k_rslot] = -1;
+        ram_protected_[(size_t)k_rslot] = 0;
+        if (move_victim) {
+            std::memcpy(ram_cache_ + (size_t)k_rslot * rec, demote_buf_a_, rec);
+            ram_map_[(size_t)victim_key] = k_rslot;
+            ram_slot_mapidx_[(size_t)k_rslot] = victim_key;
+            lru_push_front(k_rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+        } else {
+            ram_free_.push_back(k_rslot);
+        }
+        exp_load_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+        return base;
+    }
+    // K is not in RAM: save the victim to a RAM slot (if it is unique), then load K into VRAM.
+    if (victim_key >= 0 && !victim_in_ram) {
+        int wslot = -1;
+        bool fresh = false;
+        if (!ram_free_.empty()) {
+            wslot = ram_free_.back();
+            ram_free_.pop_back();
+            fresh = true;
+        } else {
+            wslot = ram_find_victim();
+            if (wslot >= 0) {
+                const int oldk = ram_slot_mapidx_[(size_t)wslot];
+                if (oldk >= 0) ram_map_[(size_t)oldk] = -1;
+                lru_unlink(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+            }
+        }
+        if (wslot >= 0) {
+            ram_slot_mapidx_[(size_t)wslot] = victim_key;
+            ram_map_[(size_t)victim_key] = wslot;
+            ram_protected_[(size_t)wslot] = 0;
+            lru_push_front(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+            (void)fresh;
+            cuda_ok(cudaMemcpyAsync(ram_cache_ + (size_t)wslot * rec, base, rec,
+                                    cudaMemcpyDeviceToHost, aux_stream_), "demote victim to ram");
+        }
+    }
+    load_expert_record(demote_buf_b_, layer, expert, using_odirect());
+    cuda_ok(cudaMemcpyAsync(base, demote_buf_b_, rec, cudaMemcpyHostToDevice, aux_stream_),
+            "demote cold promote h2d");
+    cuda_ok(cudaEventRecord(demote_ev_, aux_stream_), "record demote cold promote");
+    demote_ev_pending_ = true;
+    expert_copies_pending_ = true;
+    exp_load_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+    return base;
+}
+
+// Victim selection for the pinned RAM expert cache. A RAM entry whose key is already resident in
+// VRAM is a duplicate and adds no unique coverage, so evict the coldest unprotected duplicate
+// first even if it sits far from the LRU tail. Otherwise pick the lowest-frequency among the LRU
+// tail sample (the classic scan-resistant choice).
+int GpuModel::ram_find_victim() const {
+    if (ram_tail_ < 0) return -1;
+    int best_dup = -1;
+    uint32_t best_dup_f = UINT32_MAX;
+    for (int s = 0; s < ram_slots_; ++s) {
+        if (ram_protected_[(size_t)s]) continue;
+        const int k = ram_slot_mapidx_[(size_t)s];
+        if (k < 0) continue;
+        if (exp_map_[(size_t)k] < 0) continue;
+        const uint32_t f = ram_freq_[(size_t)k];
+        if (best_dup < 0 || f < best_dup_f || (f == best_dup_f && s < best_dup)) {
+            best_dup = s; best_dup_f = f;
+        }
+    }
+    if (best_dup >= 0) return best_dup;
+    constexpr int kSample = 48;
+    int best = ram_tail_;
+    int best_key = ram_slot_mapidx_[(size_t)best];
+    uint32_t best_f = (best_key >= 0) ? ram_freq_[(size_t)best_key] : UINT32_MAX;
+    int cur = ram_tail_;
+    for (int n = 1; n < kSample && cur >= 0; ++n) {
+        cur = ram_prev_[(size_t)cur];
+        if (cur < 0) break;
+        if (ram_protected_[(size_t)cur]) continue;
+        const int k = ram_slot_mapidx_[(size_t)cur];
+        if (k < 0) continue;
+        const uint32_t f = ram_freq_[(size_t)k];
+        if (f < best_f) { best = cur; best_key = k; best_f = f; }
+    }
+    return best;
+}
+
+// Frequency of the slot the LFU policy would evict next (no mutation), for TinyLFU admission.
+uint32_t GpuModel::peek_vram_victim_freq(int protect_layer) const {
+    const int E = W_.cfg.num_experts;
+    const bool evict_lru = std::getenv("XXQ_EVICT_LRU") != nullptr;
+    const int kSample = evict_lru ? 1 : 32;
+    uint32_t bestf = UINT32_MAX;
+    int best = -1;
+    int cur = exp_tail_;
+    int seen = 0;
+    while (cur >= 0 && seen < kSample) {
+        const int k = exp_slot_mapidx_[(size_t)cur];
+        const bool eligible =
+            !(k >= 0 && E > 0 && protect_layer >= 0 && k / E == protect_layer);
+        if (eligible) {
+            const uint32_t f = (k >= 0) ? exp_freq_[(size_t)k] : UINT32_MAX;
+            if (best < 0 || f < bestf) { bestf = f; best = cur; }
+            ++seen;
+        }
+        cur = exp_prev_[(size_t)cur];
+    }
+    return best >= 0 ? bestf : 0;
+}
+
+// Decode-only expert resolution for zero-copy host access: returns a device-accessible pointer to
+// the expert record, either from the VRAM cache or directly from the pinned RAM cache, without
+// copying misses into VRAM. The caller runs one grouped kernel over all K experts.
+uint8_t* GpuModel::decode_expert_ptr(int layer, int expert) {
+    const int E = W_.cfg.num_experts;
+    const int midx = layer * E + expert;
+    tick_freq();
+    auto bump = [&](std::vector<uint32_t>& f) {
+        const uint32_t old = f[(size_t)midx];
+        if (old < UINT32_MAX - 8u) f[(size_t)midx] = old + 8u; else f[(size_t)midx] = UINT32_MAX;
+    };
+    bump(exp_freq_);
+    if ((int)ram_freq_.size() > midx) bump(ram_freq_);
+    const int slot = (midx >= 0 && midx < (int)exp_map_.size()) ? exp_map_[(size_t)midx] : -1;
+    if (slot >= 0) {
+        exp_hits_++;
+        lru_touch(slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
+        return exp_cache_dev_ + (size_t)slot * (size_t)exp_record_size_;
+    }
+    exp_misses_++;
+    if (ram_slots_ <= 0 || !ram_pinned_ || midx < 0 || midx >= (int)ram_map_.size())
+        return expert_slot_base(layer, expert);
+    const size_t rec = (size_t)exp_record_size_;
+    int rslot = ram_map_[(size_t)midx];
+    if (rslot >= 0) {
+        ram_hits_++;
+        if (!ram_protected_[(size_t)rslot])
+            lru_touch(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+        if (!(ram_protected_[(size_t)rslot] & 2)) {
+            ram_protected_[(size_t)rslot] |= 2;
+            zc_pin_slots_.push_back(rslot);
+        }
+        return ram_cache_ + (size_t)rslot * rec;
+    }
+    ram_misses_++;
+    auto tl0 = std::chrono::steady_clock::now();
+    const bool want_pin = (layer < ram_pin_layers_);
+    rslot = -1;
+    if (!ram_free_.empty()) {
+        rslot = ram_free_.back();
+        ram_free_.pop_back();
+    }
+    if (rslot < 0) {
+        for (int ri = (int)ram_released_.size() - 1; ri >= 0; --ri) {
+            const int cand = ram_released_[(size_t)ri];
+            cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
+            bool ready = (ev == nullptr);
+            if (ev) {
+                cudaError_t q = cudaEventQuery(ev);
+                if (q == cudaSuccess) ready = true;
+                else if (q != cudaErrorNotReady) cuda_ok(q, "ram release event query");
+            }
+            if (ready) {
+                ram_released_.erase(ram_released_.begin() + ri);
+                rslot = cand;
+                break;
+            }
+        }
+    }
+    if (rslot < 0 && !ram_released_.empty()) {
+        const int cand = ram_released_.back();
+        cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
+        if (ev) cuda_ok(cudaEventSynchronize(ev), "wait ram release event");
+        ram_released_.pop_back();
+        rslot = cand;
+    }
+    if (rslot < 0) {
+        rslot = ram_find_victim();
+        lru_unlink(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+        const int old = ram_slot_mapidx_[(size_t)rslot];
+        if (old >= 0) ram_map_[(size_t)old] = -1;
+    }
+    ram_protected_[(size_t)rslot] = 0;
+    ram_slot_mapidx_[(size_t)rslot] = midx;
+    ram_map_[(size_t)midx] = rslot;
+    if (want_pin) {
+        ram_protected_[(size_t)rslot] = 1;
+    } else {
+        lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+    }
+    uint8_t* rbuf = ram_cache_ + (size_t)rslot * rec;
+    load_expert_record(rbuf, layer, expert, using_odirect());
+    if (!using_odirect() && !keep_decode_page_cache()) {
+        const ExpertBlock& blk = W_.source.expert_block(layer, expert);
+        (void)::posix_fadvise(W_.source.file_fd(blk.file), (off_t)blk.offset,
+                              (off_t)blk.bytes, POSIX_FADV_DONTNEED);
+    }
+    if (!(ram_protected_[(size_t)rslot] & 2)) {
+        ram_protected_[(size_t)rslot] |= 2;
+        zc_pin_slots_.push_back(rslot);
+    }
+    exp_load_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
+    return rbuf;
+}
+
 uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
     const int E = W_.cfg.num_experts;
     const int midx = layer * E + expert;
@@ -1617,24 +1954,26 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
             ram_misses_++;
             const bool want_pin = (layer < ram_pin_layers_);
             rslot = -1;
-            for (int ri = (int)ram_released_.size() - 1; ri >= 0; --ri) {
-                const int cand = ram_released_[(size_t)ri];
-                cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
-                bool ready = (ev == nullptr);
-                if (ev) {
-                    cudaError_t q = cudaEventQuery(ev);
-                    if (q == cudaSuccess) ready = true;
-                    else if (q != cudaErrorNotReady) cuda_ok(q, "ram release event query");
-                }
-                if (ready) {
-                    ram_released_.erase(ram_released_.begin() + ri);
-                    rslot = cand;
-                    break;
-                }
-            }
-            if (rslot < 0 && !ram_free_.empty()) {
+            if (!ram_free_.empty()) {
                 rslot = ram_free_.back();
                 ram_free_.pop_back();
+            }
+            if (rslot < 0) {
+                for (int ri = (int)ram_released_.size() - 1; ri >= 0; --ri) {
+                    const int cand = ram_released_[(size_t)ri];
+                    cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
+                    bool ready = (ev == nullptr);
+                    if (ev) {
+                        cudaError_t q = cudaEventQuery(ev);
+                        if (q == cudaSuccess) ready = true;
+                        else if (q != cudaErrorNotReady) cuda_ok(q, "ram release event query");
+                    }
+                    if (ready) {
+                        ram_released_.erase(ram_released_.begin() + ri);
+                        rslot = cand;
+                        break;
+                    }
+                }
             }
             if (rslot < 0 && !ram_released_.empty()) {
                 const int cand = ram_released_.back();
@@ -1645,28 +1984,13 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
             }
             bool bypass = false;
             if (rslot < 0) {
-                // Inclusive L2 victim choice: prefer evicting a slot whose key is already resident in
-                // VRAM (a duplicate) before evicting a unique victim copy needed for future VRAM misses.
-                constexpr int kSample = 48;
-                int best = ram_tail_;
-                int best_key = ram_slot_mapidx_[(size_t)best];
-                bool best_dup = (best_key >= 0 && exp_map_[(size_t)best_key] >= 0);
-                uint32_t best_f = (best_key >= 0) ? ram_freq_[(size_t)best_key] : UINT32_MAX;
-                int cur = ram_tail_;
-                for (int n = 1; n < kSample && cur >= 0; ++n) {
-                    cur = ram_prev_[(size_t)cur];
-                    if (cur < 0) break;
-                    const int k = ram_slot_mapidx_[(size_t)cur];
-                    if (k < 0) continue;
-                    const bool dup = (exp_map_[(size_t)k] >= 0);
-                    const uint32_t f = ram_freq_[(size_t)k];
-                    if ((dup && !best_dup) || (dup == best_dup && f < best_f)) {
-                        best = cur; best_key = k; best_dup = dup; best_f = f;
-                    }
-                }
+                const int best = ram_find_victim();
+                const int best_key = (best >= 0) ? ram_slot_mapidx_[(size_t)best] : -1;
+                const bool best_dup = (best_key >= 0 && exp_map_[(size_t)best_key] >= 0);
+                const uint32_t best_f = (best_key >= 0) ? ram_freq_[(size_t)best_key] : UINT32_MAX;
                 // Frequency admission: optionally bypass cold misses to the OS page cache.
                 static const bool no_bypass = std::getenv("XXQ_RAM_NO_BYPASS") != nullptr;
-                if (!no_bypass && !in_prefill_ && !want_pin &&
+                if (!no_bypass && !in_prefill_ && !want_pin && !best_dup &&
                     ram_freq_[(size_t)midx] < best_f) {
                     bypass = true;
                 } else {
@@ -1692,7 +2016,7 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
                     load_expert_record(rbuf, layer, expert, use_direct);
                 }
                 src = rbuf;
-                if (!in_prefill_ && !use_direct) {
+                if (!in_prefill_ && !use_direct && !keep_decode_page_cache()) {
                     (void)::posix_fadvise(W_.source.file_fd(blk.file), (off_t)blk.offset,
                                           (off_t)blk.bytes, POSIX_FADV_DONTNEED);
                 }
@@ -1706,11 +2030,7 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
         src = exp_prefetch_buf_ + (size_t)expert * rec;
         prefetch_src = true;
     }
-    static const bool ram_exclusive = []() {
-        const char* e = std::getenv("XXQ_RAM_EXCLUSIVE");
-        return !(e && std::atoi(e) == 0);
-    }();
-    const bool release_promoted = ram_exclusive && ram_hit_rslot >= 0 && !in_prefill_;
+    const bool release_promoted = ram_exclusive_mode() && ram_hit_rslot >= 0 && !in_prefill_;
     if (src && (ram_pinned_ || (prefetch_src && exp_prefetch_pinned_))) {
         // Source is pinned host memory: direct async DMA with no staging copy.
         cuda_ok(cudaMemcpyAsync(base, src, rec, cudaMemcpyHostToDevice, aux_stream_),
@@ -2238,7 +2558,7 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
                              std::vector<int32_t>* sel_out) {
     const bool mprof = std::getenv("XXQ_PROFILE") != nullptr;
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-    double mt_route=0, mt_sel=0, mt_load=0, mt_pre=0, mt_experts=0, mt_shared=0;
+    double mt_route=0, mt_sel=0, mt_load=0, mt_experts=0, mt_shared=0;
     double t0 = pnow();
     const ModelConfig& cfg = W_.cfg;
     const int H = cfg.hidden_size, I = cfg.moe_intermediate_size;
@@ -2254,9 +2574,13 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
     cuda::moe_route_mapped(logits, E, K, sel_map_dev, rw_map_dev, flag_map_dev, 0);
     double t1 = pnow(); mt_route += t1 - t0;
 
-    // Shared expert (dense weights resident in VRAM) is queued immediately after the route kernel
-    // on the main stream; the host then polls the mapped completion flag and loads routed experts
-    // while the GPU executes the shared expert.
+    const ExpertLayout& L = W_.source.layout;
+    const int kt_gu = H / 16, nt_gu = I / 16;
+    const int kt_d = I / 16, nt_d = H / 16;
+    const bool grouped = (K <= 16 && kt_gu == 128 && nt_gu == 32 && kt_d == 32 && nt_d == 128);
+    // Shared expert (5-bit EXL3 dense weights) is queued immediately after the route kernel on
+    // the main stream; the host polls the mapped route flag and resolves routed experts while the
+    // GPU executes the shared expert.
     float* sg = alloc_f32(1);
     cuda::matvec_raw_fast(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate), x_half, sg, 1, H);
     float* sgy = alloc_f32(I);
@@ -2282,6 +2606,8 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
             }
         }
     }
+    for (int s : zc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~2u;
+    zc_pin_slots_.clear();
     double t2 = pnow(); mt_sel += t2 - t1;
     int32_t sel[64];
     float rw[64];
@@ -2289,19 +2615,45 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
     std::memcpy(rw, reinterpret_cast<const char*>(route_map_host_) + 64, K * sizeof(float));
     if (sel_out) sel_out->assign(sel, sel + K);
 
-    const ExpertLayout& L = W_.source.layout;
-    const int kt_gu = H / 16, nt_gu = I / 16;
-    const int kt_d = I / 16, nt_d = H / 16;
-    const bool grouped = (K <= 16 && kt_gu == 128 && nt_gu == 32 && kt_d == 32 && nt_d == 128);
     uint8_t* bases[64];
     float* dy_all = nullptr;
     float* routed = nullptr;
     double t3 = t2;
+    static const bool zc_env = env_flag("XXQ_DECODE_ZEROCOPY", true);
+    const bool zero_copy = zc_env && grouped && !in_prefill_ && ram_slots_ > 0 && ram_pinned_;
     if (grouped) {
         for (int k = 0; k < K; ++k) bases[k] = nullptr;
         std::vector<int> hit_k, miss_k;
         hit_k.reserve((size_t)K);
         miss_k.reserve((size_t)K);
+        if (zero_copy) {
+            prefetch_experts_host_decode(layer_idx, sel, K);
+            const uint32_t victim_f = exp_free_.empty() ? peek_vram_victim_freq(layer_idx) : 0;
+            for (int k = 0; k < K; ++k) {
+                const int midx = layer_idx * E + sel[k];
+                const int slot = (midx >= 0 && midx < (int)exp_map_.size()) ? exp_map_[(size_t)midx] : -1;
+                if (slot >= 0) {
+                    bases[k] = expert_slot_base(layer_idx, sel[k]);
+                    hit_k.push_back(k);
+                } else {
+                    static const uint64_t admit_k = []() {
+                        const char* e = std::getenv("XXQ_ZC_ADMIT_K");
+                        long v = e ? std::atol(e) : 4;
+                        return (uint64_t)(v < 1 ? 1 : v);
+                    }();
+                    static const bool demote_on = env_flag("XXQ_DECODE_DEMOTE", true);
+                    if (!exp_free_.empty() ||
+                        (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k) {
+                        bases[k] = demote_on ? promote_expert_demote(layer_idx, sel[k])
+                                             : expert_slot_base(layer_idx, sel[k]);
+                        miss_k.push_back(k);
+                    } else {
+                        bases[k] = decode_expert_ptr(layer_idx, sel[k]);
+                        hit_k.push_back(k);
+                    }
+                }
+            }
+        } else {
         for (int k = 0; k < K; ++k) {
             const int midx = layer_idx * E + sel[k];
             const bool in_vram = (midx >= 0 && midx < (int)exp_map_.size() &&
@@ -2313,11 +2665,12 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
                 miss_k.push_back(k);
             }
         }
+        }
         dy_all = alloc_f32((size_t)K * H);
-        const int ks_gu = (K <= 8 && ((kt_gu / 8) % 8) == 0 &&
-                           (size_t)2 * K * 8 * (nt_gu * 16) <= 65536) ? 8 : 4;
-        const int ks_dn = (K <= 8 && ((kt_d / 8) % 4) == 0 &&
-                           (size_t)K * 4 * (nt_d * 16) <= 65536) ? 4 : 2;
+        const int ks_gu = (K <= 16 && ((kt_gu / 8) % 8) == 0 &&
+                           (size_t)2 * K * 8 * (nt_gu * 16) <= 262144) ? 8 : 4;
+        const int ks_dn = (K <= 16 && ((kt_d / 8) % 4) == 0 &&
+                           (size_t)K * 4 * (nt_d * 16) <= 262144) ? 4 : 2;
         auto run_subset = [&](const std::vector<int>& ks) {
             const int n = (int)ks.size();
             if (n <= 0) return;
@@ -2334,8 +2687,8 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
             }
             float* gu_gate = alloc_f32((size_t)n * I);
             float* gu_up = alloc_f32((size_t)n * I);
-            cuda::moe_gate_up_grouped(gu, n, kt_gu, nt_gu, ks_gu, x_half, gu_gate, gu_up, I, exl3_ws_,
-                                      0);
+            cuda::moe_gate_up_grouped(gu, n, kt_gu, nt_gu, ks_gu, x_half, gu_gate, gu_up, I,
+                                      exl3_ws_, 0);
             cuda::silu_mul_half(gu_gate, gu_up, gu_gate, n * I);
             cuda::MoeDownExpert dn[16];
             for (int e = 0; e < n; ++e) {
@@ -2350,16 +2703,18 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
             }
             cuda::moe_down_grouped(dn, n, kt_d, nt_d, ks_dn, exl3_ws_, 0);
         };
-        // Start VRAM-hit experts immediately (overlapped with shared expert on stream0); load
-        // missing experts while hit kernels execute, then append miss kernel work after copies.
+        // Start VRAM-hit experts immediately; load missing experts while hit kernels execute, then
+        // append miss kernel work after copies.
         run_subset(hit_k);
         if (!miss_k.empty()) {
-            std::vector<int32_t> miss_sel(miss_k.size());
-            for (size_t i = 0; i < miss_k.size(); ++i)
-                miss_sel[i] = sel[miss_k[i]];
-            if (!in_prefill_)
-                prefetch_experts_host_decode(layer_idx, miss_sel.data(), (int)miss_k.size());
-            for (int k : miss_k) bases[k] = expert_slot_base(layer_idx, sel[k]);
+            if (!zero_copy) {
+                std::vector<int32_t> miss_sel(miss_k.size());
+                for (size_t i = 0; i < miss_k.size(); ++i)
+                    miss_sel[i] = sel[miss_k[i]];
+                if (!in_prefill_)
+                    prefetch_experts_host_decode(layer_idx, miss_sel.data(), (int)miss_k.size());
+                for (int k : miss_k) bases[k] = expert_slot_base(layer_idx, sel[k]);
+            }
             finish_expert_copies(layer_idx);
             run_subset(miss_k);
         }
@@ -2447,10 +2802,17 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
                             cudaMemcpyDeviceToHost, aux_stream_), "verify rw d2h");
     cuda_ok(cudaEventRecord(route_copy_ev_, aux_stream_), "verify route copy event");
 
-    // Shared expert (overlaps the route readback). Per-row ops keep exact single-token values.
+    // Shared expert (overlaps the route readback). In the default Q8 mode it is folded into the
+    // grouped MoE kernels as extra expert tasks; in exact FP16 mode it keeps the per-row dense
+    // path so reference greedy tokens are unchanged.
+    const int kt_gu = H / 16, nt_gu = I / 16;
+    const int kt_d = I / 16, nt_d = H / 16;
+    const bool grouped = (K <= 16 && kt_gu == 128 && nt_gu == 32 && kt_d == 32 && nt_d == 128);
+    // Shared expert (5-bit EXL3 dense weights) overlaps the route readback.
     float* sg = alloc_f32((size_t)m);
     cuda::matvec_raw_rows(tensor_dev_u16(lw.moe.shared_gate), is_bf16(lw.moe.shared_gate),
                           x_batch, m, D_, sg, 1, 0, 0.0f);
+    float* sdown = alloc_f32((size_t)m * H);
     float* sgy = alloc_f32((size_t)m * I);
     float* suy = alloc_f32((size_t)m * I);
     auto gemv_split_rows = [&](const Exl3Ref& ref, const float* xin, int rows, float* yout,
@@ -2465,56 +2827,133 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
     gemv_split_rows(lw.moe.shared.gate, x_batch, m, sgy, true);
     gemv_split_rows(lw.moe.shared.up, x_batch, m, suy, true);
     cuda::silu_mul_half(sgy, suy, sgy, m * I, 0);
-    float* sdown = alloc_f32((size_t)m * H);
     gemv_split_rows(lw.moe.shared.down, sgy, m, sdown, false);
 
     cuda_ok(cudaEventSynchronize(route_copy_ev_), "verify route sync");
+    for (int s : zc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~2u;
+    zc_pin_slots_.clear();
     const ExpertLayout& L = W_.source.layout;
-    const int kt_gu = H / 16, nt_gu = I / 16;
-    const int kt_d = I / 16, nt_d = H / 16;
-    if (!in_prefill_) prefetch_experts_host_decode(layer_idx, verify_sel_pin_, m * K);
+    const bool fast_m2 = grouped && m == 2 && K == 8;
+    if (!fast_m2) {
+        if (!in_prefill_) prefetch_experts_host_decode(layer_idx, verify_sel_pin_, m * K);
+    }
     std::vector<uint8_t*> bases((size_t)m * K);
-    for (int t = 0; t < m; ++t)
-        for (int k = 0; k < K; ++k)
-            bases[(size_t)t * K + k] =
-                expert_slot_base(layer_idx, verify_sel_pin_[(size_t)t * K + k]);
-    finish_expert_copies(layer_idx);
-    const bool grouped = (K <= 16 && kt_gu == 128 && nt_gu == 32 && kt_d == 32 && nt_d == 128);
-    if (grouped && m == 2 && K == 8) {
-        // Two verified rows: merge the 16 expert kernels into single grouped launches (same
-        // per-expert math/kernels, fewer launches). Partial workspace capacity fits exactly:
-        // gate/up 16*2*4*512 = 65536 floats; down 16*2*2048 = 65536 floats.
-        const int NE = 16;
-        cuda::MoeGateUpExpert gu[16];
-        cuda::MoeDownExpert dn[16];
-        const float* xptrs[16];
-        for (int e = 0; e < NE; ++e) {
-            uint8_t* base = bases[(size_t)e];
-            auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
-            gu[e].gate_trellis = u16(L.gate_trellis);
-            gu[e].gate_suh = u16(L.gate_suh);
-            gu[e].gate_svh = u16(L.gate_svh);
-            gu[e].up_trellis = u16(L.up_trellis);
-            gu[e].up_suh = u16(L.up_suh);
-            gu[e].up_svh = u16(L.up_svh);
-            xptrs[e] = x_batch + (size_t)(e / K) * D_;
+    if (!fast_m2) {
+        for (int t = 0; t < m; ++t)
+            for (int k = 0; k < K; ++k)
+                bases[(size_t)t * K + k] =
+                    expert_slot_base(layer_idx, verify_sel_pin_[(size_t)t * K + k]);
+        finish_expert_copies(layer_idx);
+    }
+    if (fast_m2) {
+        // Two verified rows: resolve experts with the zero-copy/admission policy, launch the hit +
+        // shared expert subset while disk misses are prefetched and promoted misses are copied,
+        // then run the remaining experts. Same per-expert kernels and split-K order as single-token
+        // decode, so results stay bit-identical.
+        const int NR = 2 * K;
+        static const uint64_t admit_k_v = []() {
+            const char* e = std::getenv("XXQ_ZC_ADMIT_K");
+            long v = e ? std::atol(e) : 4;
+            return (uint64_t)(v < 1 ? 1 : v);
+        }();
+        static const bool demote_v = env_flag("XXQ_DECODE_DEMOTE", true);
+        const bool use_zc = env_flag("XXQ_DECODE_ZEROCOPY", true) && ram_slots_ > 0 && ram_pinned_ &&
+                            !in_prefill_;
+        const uint32_t victim_f = use_zc ? peek_vram_victim_freq(layer_idx) : 0;
+        std::vector<int> hit_e, miss_e, disk_pos;
+        std::vector<uint8_t*> bases_v((size_t)NR, nullptr);
+        for (int e = 0; e < NR; ++e) {
+            const int expert = verify_sel_pin_[(size_t)e];
+            const int midx = layer_idx * E + expert;
+            const int slot = (midx >= 0 && midx < (int)exp_map_.size()) ? exp_map_[(size_t)midx] : -1;
+            if (!use_zc) {
+                miss_e.push_back(e);
+            } else if (slot >= 0) {
+                bases_v[(size_t)e] = expert_slot_base(layer_idx, expert);
+                hit_e.push_back(e);
+            } else if (midx >= 0 && midx < (int)ram_map_.size() && ram_map_[(size_t)midx] >= 0) {
+                if (!exp_free_.empty() ||
+                    (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k_v) {
+                    bases_v[(size_t)e] = demote_v ? promote_expert_demote(layer_idx, expert)
+                                                  : expert_slot_base(layer_idx, expert);
+                    miss_e.push_back(e);
+                } else {
+                    bases_v[(size_t)e] = decode_expert_ptr(layer_idx, expert);
+                    hit_e.push_back(e);
+                }
+            } else {
+                disk_pos.push_back(e);
+            }
         }
-        float* gu_gate = alloc_f32((size_t)NE * I);
-        float* gu_up = alloc_f32((size_t)NE * I);
-        cuda::moe_gate_up_grouped_multi(gu, xptrs, NE, kt_gu, nt_gu, 4, gu_gate, gu_up, I,
-                                        exl3_ws_, 0);
-        cuda::silu_mul_half(gu_gate, gu_up, gu_gate, NE * I);
-        float* dy_all = alloc_f32((size_t)NE * H);
-        for (int e = 0; e < NE; ++e) {
-            uint8_t* base = bases[(size_t)e];
-            auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
-            dn[e].down_trellis = u16(L.down_trellis);
-            dn[e].down_suh = u16(L.down_suh);
-            dn[e].down_svh = u16(L.down_svh);
-            dn[e].x = gu_gate + (size_t)e * I;
-            dn[e].y = dy_all + (size_t)e * H;
+        float* dy_all = alloc_f32((size_t)NR * H);
+        auto run_set = [&](const std::vector<int>& es) {
+            const int n = (int)es.size();
+            if (n <= 0) return;
+            cuda::MoeGateUpExpert gu[32];
+            cuda::MoeDownExpert dn[32];
+            const float* xptrs[32];
+            for (int i = 0; i < n; ++i) {
+                const int e = es[(size_t)i];
+                uint8_t* base = bases_v[(size_t)e];
+                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+                gu[i].gate_trellis = u16(L.gate_trellis);
+                gu[i].gate_suh = u16(L.gate_suh);
+                gu[i].gate_svh = u16(L.gate_svh);
+                gu[i].up_trellis = u16(L.up_trellis);
+                gu[i].up_suh = u16(L.up_suh);
+                gu[i].up_svh = u16(L.up_svh);
+                xptrs[i] = x_batch + (size_t)(e / K) * D_;
+            }
+            float* gu_gate = alloc_f32((size_t)n * I);
+            float* gu_up = alloc_f32((size_t)n * I);
+            cuda::moe_gate_up_grouped_multi(gu, xptrs, n, kt_gu, nt_gu, 8, gu_gate, gu_up, I,
+                                            exl3_ws_, 0);
+            cuda::silu_mul_half(gu_gate, gu_up, gu_gate, n * I);
+            for (int i = 0; i < n; ++i) {
+                const int e = es[(size_t)i];
+                uint8_t* base = bases_v[(size_t)e];
+                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
+                dn[i].down_trellis = u16(L.down_trellis);
+                dn[i].down_suh = u16(L.down_suh);
+                dn[i].down_svh = u16(L.down_svh);
+                dn[i].x = gu_gate + (size_t)i * I;
+                dn[i].y = dy_all + (size_t)e * H;
+            }
+            cuda::moe_down_grouped(dn, n, kt_d, nt_d, 4, exl3_ws_, 0);
+        };
+        // Hit + zero-copy experts first (shared expert runs on the dense path while the route is
+        // read back), overlapping prefetch/promotion of disk misses.
+        run_set(hit_e);
+        if (!disk_pos.empty()) {
+            std::vector<int32_t> dsel(disk_pos.size());
+            for (size_t i = 0; i < disk_pos.size(); ++i)
+                dsel[i] = verify_sel_pin_[(size_t)disk_pos[i]];
+            prefetch_experts_host_decode(layer_idx, dsel.data(), (int)dsel.size());
+            for (int e : disk_pos) {
+                const int expert = verify_sel_pin_[(size_t)e];
+                const int midx = layer_idx * E + expert;
+                if (!exp_free_.empty() ||
+                    (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k_v) {
+                    bases_v[(size_t)e] = demote_v ? promote_expert_demote(layer_idx, expert)
+                                                  : expert_slot_base(layer_idx, expert);
+                } else {
+                    bases_v[(size_t)e] = decode_expert_ptr(layer_idx, expert);
+                }
+                miss_e.push_back(e);
+            }
         }
-        cuda::moe_down_grouped(dn, NE, kt_d, nt_d, 2, exl3_ws_, 0);
+        if (!miss_e.empty()) {
+            if (!use_zc) {
+                std::vector<int32_t> msel(miss_e.size());
+                for (size_t i = 0; i < miss_e.size(); ++i)
+                    msel[i] = verify_sel_pin_[(size_t)miss_e[i]];
+                if (!in_prefill_) prefetch_experts_host_decode(layer_idx, msel.data(), (int)msel.size());
+                for (int e : miss_e)
+                    bases_v[(size_t)e] = expert_slot_base(layer_idx, verify_sel_pin_[(size_t)e]);
+            }
+            finish_expert_copies(layer_idx);
+            run_set(miss_e);
+        }
         cuda::moe_weighted_finalize_grouped_multi(dy_all, rw_dev, sdown, sg, out_batch, 2, H, K, 0);
         return;
     }
@@ -2522,7 +2961,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
         const float* x_row = x_batch + (size_t)t * D_;
         float* out_row = out_batch + (size_t)t * D_;
         if (grouped) {
-            cuda::MoeGateUpExpert gu[16];
+            cuda::MoeGateUpExpert gu[32];
             for (int k = 0; k < K; ++k) {
                 uint8_t* base = bases[(size_t)t * K + k];
                 auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
@@ -2535,10 +2974,10 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
             }
             float* gu_gate = alloc_f32((size_t)K * I);
             float* gu_up = alloc_f32((size_t)K * I);
-            cuda::moe_gate_up_grouped(gu, K, kt_gu, nt_gu, 4, x_row, gu_gate, gu_up, I, exl3_ws_, 0);
+            cuda::moe_gate_up_grouped(gu, K, kt_gu, nt_gu, 8, x_row, gu_gate, gu_up, I, exl3_ws_, 0);
             cuda::silu_mul_half(gu_gate, gu_up, gu_gate, K * I);
             float* dy_all = alloc_f32((size_t)K * H);
-            cuda::MoeDownExpert dn[16];
+            cuda::MoeDownExpert dn[32];
             for (int k = 0; k < K; ++k) {
                 uint8_t* base = bases[(size_t)t * K + k];
                 auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
@@ -2548,7 +2987,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
                 dn[k].x = gu_gate + (size_t)k * I;
                 dn[k].y = dy_all + (size_t)k * H;
             }
-            cuda::moe_down_grouped(dn, K, kt_d, nt_d, 2, exl3_ws_, 0);
+            cuda::moe_down_grouped(dn, K, kt_d, nt_d, 4, exl3_ws_, 0);
             cuda::moe_weighted_finalize_grouped(dy_all, rw_dev + (size_t)t * K,
                                                 sdown + (size_t)t * H, sg + (size_t)t, out_row, H, K);
         } else {
@@ -4531,7 +4970,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         // After prefill, decode expert misses use buffered reads so the OS page cache becomes a
         // third (clean, reclaimable) expert tier: repeated misses become memory reads with no SSD I/O.
         close_odirect_fds();
-        std::fprintf(stderr, "[xxq] expert reads: buffered decode (page-cache expert tier)\n");
+        log_info("expert reads: buffered decode (page-cache expert tier)");
         drop_page_cache_for_ram_keys();
     }
     in_prefill_ = false;
@@ -4602,7 +5041,7 @@ bool GpuModel::encode_image_file(const std::string& path, vision::EncodedImage& 
         try {
             resize_expert_cache(saved_slots);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[xxq] warning: could not restore expert cache after vision: %s\n", e.what());
+            log_warn("could not restore expert cache after vision: %s", e.what());
         }
     }
     return ok;

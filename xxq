@@ -172,6 +172,13 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--vision-max-pixels", type=int, default=_vmp_default,
                     help="cap image pixels fed to the vision tower (default 4194304; max 16777216)")
     ap.add_argument("--engine", help="path to xxq-engine binary")
+    ap.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=True,
+                    help="warm expert caches with built-in calibration tokens at startup (default on; --no-warmup skips)")
+    ap.add_argument("--log-level", choices=("error", "warn", "info", "debug"),
+                    default=os.environ.get("XXQ_LOG_LEVEL", "info"),
+                    help="engine log level (also XXQ_LOG_LEVEL)")
+    ap.add_argument("--log-file", default=os.environ.get("XXQ_LOG_FILE", ""),
+                    help="append timestamped engine logs to this file (also XXQ_LOG_FILE)")
     ap.add_argument("--api-key", default="", help="optional API key (also read from XXQ_API_KEY)")
     a = ap.parse_args(argv)
 
@@ -211,10 +218,15 @@ def cmd_serve(argv: list[str]) -> int:
     args += ["--vision" if a.vision else "--no-vision"]
     vision_max_pixels = max(65536, min(16 * 1024 * 1024, int(a.vision_max_pixels)))
     args += ["--vision-max-pixels", str(vision_max_pixels)]
+    args += ["--warmup" if a.warmup else "--no-warmup"]
+    args += ["--log-level", a.log_level]
 
+    log_file = (str(Path(a.log_file).expanduser().resolve()) if a.log_file
+                else str(cache / "engine.log"))
     cfg = {
         "exe": str(engine),
         "args": args,
+        "log": log_file,
         "cwd": str(ROOT),
         "tokenizer": str(tokenizer_dir),
         "model_name": "qwen4-35b-a3b-xxq",
@@ -245,9 +257,11 @@ def cmd_serve(argv: list[str]) -> int:
     env.pop("PYTHONHOME", None)
     env["XXQ_KV_MODE"] = env.get("XXQ_KV_MODE", "auto")
     env["XXQ_VISION_MAX_PIXELS"] = str(vision_max_pixels)
+    env["XXQ_LOG_LEVEL"] = a.log_level
     cmd = [py, "-m", "serve.server", "--engine", "xxq", "--config", str(cfg_path), "--port", str(a.port)]
     sys.stderr.write(f"xxq {VERSION}: serving {model_dir.name} on http://{a.host}:{a.port}/v1"
-                     f" (context {a.max_context}, MTP {'on' if a.mtp else 'off'})\n")
+                     f" (context {a.max_context}, MTP {'on' if a.mtp else 'off'}, "
+                     f"warmup {'on' if a.warmup else 'off'}, engine log {log_file})\n")
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         sys.stderr.write("xxq: warning: non-loopback host without TLS exposes the API on the network\n")
     os.chdir(server_dir)

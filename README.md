@@ -61,7 +61,7 @@ curl -s http://127.0.0.1:8097/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b-xxq","messages":[{"role":"user","content":"Say hello."}],"max_tokens":64,"temperature":0}'
 ```
 
-See [USAGE.md](USAGE.md) for options, context and memory sizing, vision, MTP, direct engine mode and API details.
+The server warms the expert caches with 512 calibration tokens at startup (`--warmup`, on by default; `--no-warmup` skips it), logs per-request prefill and decode throughput (`done: ... prefill ... tok/s`), and writes timestamped engine logs to `~/.cache/xxq/engine.log` (or `--log-file PATH`). See [USAGE.md](USAGE.md) for options, context and memory sizing, caching, logging, vision, MTP, direct engine mode and API details.
 
 ## Acknowledgements
 

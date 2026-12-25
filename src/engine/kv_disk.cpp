@@ -1,4 +1,5 @@
 #include "kv_disk.hpp"
+#include "engine_log.hpp"
 
 #include <cerrno>
 #include <cstring>
@@ -68,8 +69,8 @@ void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
         // Avoid transparent-hugepage compaction stalls when the pinned expert cache leaves
         // fragmented host memory; 4 KiB zero-fill faults are much cheaper under pressure.
         ::madvise(map_, map_bytes_, MADV_NOHUGEPAGE);
-        std::fprintf(stderr, "[xxq] KV backend=ram bytes=%.0f MiB (no disk I/O) kv=%s\n",
-                     (double)map_bytes_ / (1024.0 * 1024.0), q8_ ? "int8" : "fp16");
+        xxq::log_info("KV backend=ram bytes=%.0f MiB (no disk I/O) kv=%s",
+                      (double)map_bytes_ / (1024.0 * 1024.0), q8_ ? "int8" : "fp16");
         return;
     }
     if (b == "mmap") {
@@ -85,8 +86,8 @@ void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
         if (p == MAP_FAILED) throw std::runtime_error("KV mmap failed");
         map_ = reinterpret_cast<uint8_t*>(p);
         map_bytes_ = total;
-        std::fprintf(stderr, "[xxq] KV backend=mmap file=%s bytes=%.0f MiB kv=%s\n", kv_path.c_str(),
-                     (double)map_bytes_ / (1024.0 * 1024.0), q8_ ? "int8" : "fp16");
+        xxq::log_info("KV backend=mmap file=%s bytes=%.0f MiB kv=%s", kv_path.c_str(),
+                      (double)map_bytes_ / (1024.0 * 1024.0), q8_ ? "int8" : "fp16");
         return;
     }
     backend_ = Backend::Disk;
@@ -95,9 +96,9 @@ void KvDiskStore::open(const std::string& kv_path, int n_slots, int kv_dim,
     pending_buf_.assign((size_t)n_slots_ * (size_t)block_bytes_, 0);
     fd_kv_ = open_rw(kv_path);
     if (::ftruncate(fd_kv_, 0) != 0) throw std::runtime_error("truncate kv file failed");
-    std::fprintf(stderr, "[xxq] KV backend=disk file=%s cache=%.0f MiB kv=%s\n", kv_path.c_str(),
-                 (double)cache_blocks_ * (double)block_bytes_ / (1024.0 * 1024.0),
-                 q8_ ? "int8" : "fp16");
+    xxq::log_info("KV backend=disk file=%s cache=%.0f MiB kv=%s", kv_path.c_str(),
+                  (double)cache_blocks_ * (double)block_bytes_ / (1024.0 * 1024.0),
+                  q8_ ? "int8" : "fp16");
 }
 
 void KvDiskStore::reset_session() {

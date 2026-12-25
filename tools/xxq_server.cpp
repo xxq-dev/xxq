@@ -23,7 +23,9 @@
 #include <vector>
 
 #include "../src/engine/gpu_model.hpp"
+#include "../src/engine/engine_log.hpp"
 #include "../src/cuda/vision_ops.hpp"
+#include "../src/engine/warmup_tokens.hpp"
 
 #ifndef XXQ_VERSION_STR
 #define XXQ_VERSION_STR "dev"
@@ -238,6 +240,10 @@ static void print_usage(const char* argv0) {
         "  --vision             enable the built-in Qwen4 vision tower (default: on)\n"
         "  --no-vision          disable image input\n"
         "  --vision-max-pixels N  cap image pixels fed to vision (default 4194304)\n"
+        "  --warmup / --no-warmup  warm expert caches with calibration tokens at startup (default on)\n"
+        "  --warmup-tokens N    calibration token count (default 512, or XXQ_WARMUP_TOKENS)\n"
+        "  --log-level LEVEL    error | warn | info | debug (default info, or XXQ_LOG_LEVEL)\n"
+        "  --log-file PATH      also append timestamped log lines to PATH (or XXQ_LOG_FILE)\n"
         "  --version            print version and exit\n",
         argv0);
 }
@@ -253,6 +259,13 @@ int main(int argc, char** argv) {
     int gpu_kv_tokens = -1;
     bool vision_enabled = true;
     int64_t vision_max_pixels = 0;
+    std::string log_level, log_file;
+    bool warmup_enabled = !(std::getenv("XXQ_WARMUP") && std::atoi(std::getenv("XXQ_WARMUP")) == 0);
+    int warmup_tokens = kWarmupTokenCount;
+    if (const char* wt = std::getenv("XXQ_WARMUP_TOKENS")) {
+        int v = std::atoi(wt);
+        if (v > 0) warmup_tokens = std::min(v, kWarmupTokenCount);
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
@@ -268,6 +281,11 @@ int main(int argc, char** argv) {
         else if (a == "--vision") vision_enabled = true;
         else if (a == "--no-vision") vision_enabled = false;
         else if (a == "--vision-max-pixels" && i + 1 < argc) vision_max_pixels = std::atoll(argv[++i]);
+        else if (a == "--warmup") warmup_enabled = true;
+        else if (a == "--no-warmup") warmup_enabled = false;
+        else if (a == "--warmup-tokens" && i + 1 < argc) warmup_tokens = std::min(std::atoi(argv[++i]), kWarmupTokenCount);
+        else if (a == "--log-level" && i + 1 < argc) log_level = argv[++i];
+        else if (a == "--log-file" && i + 1 < argc) log_file = argv[++i];
         else {
             std::fprintf(stderr, "xxq-engine: unknown argument %s\n", a.c_str());
             print_usage(argv[0]);
@@ -278,6 +296,8 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 2;
     }
+    if (!log_level.empty()) log_set_level(log_level.c_str());
+    if (!log_file.empty()) log_set_file(log_file.c_str());
     try {
         ModelWeights W;
         W.open(model_dir);
@@ -299,6 +319,20 @@ int main(int argc, char** argv) {
         }
         GpuModel model(W, experts, max_context, ram_experts, kv_file);
         model.reset();
+        if (warmup_enabled && max_context >= 64 && warmup_tokens > 0) {
+            const int n = (int)std::min<int64_t>(warmup_tokens, std::max<int64_t>(1, max_context - 16));
+            log_info("warming expert caches with %d calibration tokens ...", n);
+            const double tw0 = now_ms();
+            std::vector<int64_t> warm(kWarmupTokens, kWarmupTokens + n);
+            model.forward_prefill(warm);
+            model.reset();
+            log_info("expert cache warm complete in %.1fs", (now_ms() - tw0) / 1000.0);
+        }
+        log_info("engine ready: xxq-%s context=%lld vram_experts=%d ram_experts=%d kv=%s mtp=%d vision=%d",
+                 XXQ_VERSION_STR, (long long)max_context, model.expert_cache_slots(),
+                 model.ram_cache_slots(), model.kv_q8_enabled() ? "int8" : "fp16",
+                 (model.mtp_spec_enabled() && mtp_width > 0) ? mtp_width : 0,
+                 (vision_enabled && model.has_vision_model()) ? 1 : 0);
 
         std::atomic<bool> stop_requested{false};
         std::mutex mu;
@@ -555,7 +589,7 @@ int main(int argc, char** argv) {
             double t_prefill0 = now_ms();
             std::vector<float> logits;
             bool cancelled = false;
-            int prompt_read = reused;
+            int prompt_read_new = 0;  // new prompt tokens actually read (excludes the reused prefix)
             if (reused > 0) {
                 std::printf("RESUME %d\n", reused);
                 std::fflush(stdout);
@@ -570,18 +604,19 @@ int main(int argc, char** argv) {
                     for (int i = reused; i < reused + bulk; ++i) ptok.push_back(prompt[(size_t)i]);
                     model.forward_prefill(ptok, [&](int64_t done) {
                         const int pr = reused + (int)done;
+                        prompt_read_new = (int)done;
                         double el = (now_ms() - t_prefill0) / 1000.0;
-                        double rate = el > 0 ? (double)(pr - reused) / el : 0.0;
+                        double rate = el > 0 ? (double)done / el : 0.0;
                         std::printf("PP %d %zu %.3f %.2f\n", pr, prompt.size(), el * 1000.0, rate);
                         std::fflush(stdout);
                     });
                     for (int i = reused; i < reused + bulk; ++i)
                         processed_tokens.push_back(prompt[(size_t)i]);
-                    prompt_read = reused + bulk;
                     if (stop_requested.load()) cancelled = true;
+                    if (!cancelled) prompt_read_new = bulk;
                     double el = (now_ms() - t_prefill0) / 1000.0;
                     double rate = el > 0 ? (double)bulk / el : 0.0;
-                    std::printf("PP %d %zu %.3f %.2f\n", prompt_read, prompt.size(), el * 1000.0, rate);
+                    std::printf("PP %d %zu %.3f %.2f\n", reused + bulk, prompt.size(), el * 1000.0, rate);
                     std::fflush(stdout);
                 }
                 if (!cancelled && need_logits) {
@@ -591,30 +626,72 @@ int main(int argc, char** argv) {
                     auto res = model.forward(prompt.back(), o);
                     logits = std::move(res.logits);
                     processed_tokens.push_back(prompt.back());
-                    prompt_read = (int)prompt.size();
+                    prompt_read_new = total_new;
                     double el = (now_ms() - t_prefill0) / 1000.0;
-                    double rate = el > 0 ? (double)(prompt.size() - reused) / el : 0.0;
-                    std::printf("PP %d %zu %.3f %.2f\n", prompt_read, prompt.size(), el * 1000.0, rate);
+                    double rate = el > 0 ? (double)total_new / el : 0.0;
+                    std::printf("PP %zu %zu %.3f %.2f\n", prompt.size(), prompt.size(), el * 1000.0, rate);
                     std::fflush(stdout);
                 }
             }
             double prompt_ms = now_ms() - t_prefill0;
+            const double t_ttft = prompt_ms;  // first token is emitted as soon as prompt logits exist
             chat_history.clear();
             chat_history.reserve(prompt.size() + 64);
             for (int id : prompt) chat_history.push_back(id);
 
-            auto emit_done = [&](int generated, const char* finish, double decode_ms, int pread) {
-                std::printf("DONE %d %zu %.3f %.3f %s 0 0 %d 0 0 0 0 0.0 %d 0\n", generated,
-                            prompt.size(), prompt_ms, decode_ms, finish, reused, pread);
+            unsigned long long d_hits0 = model.expert_hits(), d_misses0 = model.expert_misses();
+            unsigned long long d_rhits0 = model.ram_hits(), d_rmisses0 = model.ram_misses();
+            int drafts_accepted = 0, drafts_offered = 0, spec_rounds = 0;
+            auto emit_done = [&](int generated, const char* finish, double decode_ms, int pread,
+                                 bool have_decode_stats) {
+                const unsigned long long hits = have_decode_stats ? model.expert_hits() - d_hits0 : 0;
+                const unsigned long long misses = have_decode_stats ? model.expert_misses() - d_misses0 : 0;
+                const unsigned long long ram_hits = have_decode_stats ? model.ram_hits() - d_rhits0 : 0;
+                const unsigned long long ram_misses = have_decode_stats ? model.ram_misses() - d_rmisses0 : 0;
+                const unsigned long long lookups = hits + misses;
+                std::printf("DONE %d %zu %.3f %.3f %s %d %d %d %llu %llu 0 0 0.0 %d 0\n", generated,
+                            prompt.size(), prompt_ms, decode_ms, finish, drafts_accepted, drafts_offered,
+                            reused, hits, lookups, pread);
                 std::fflush(stdout);
+                const int new_tokens = (int)prompt.size() - reused;
+                const int read_new = std::max(0, std::min(new_tokens, pread));
+                const double pp_tps = prompt_ms > 0.0 ? read_new * 1000.0 / prompt_ms : 0.0;
+                const double tg_tps = decode_ms > 0.0 ? generated * 1000.0 / decode_ms : 0.0;
+                log_info("request prompt %zu tokens = %d reused + %d read in %.1f ms (%.1f tok/s), "
+                         "%d generated in %.1f ms (%.1f tok/s)",
+                         prompt.size(), reused, read_new, prompt_ms, pp_tps, generated, decode_ms, tg_tps);
+                const double hit_pct = lookups ? 100.0 * (double)hits / (double)lookups : 0.0;
+                log_debug("request detail: finish=%s new_prompt=%d reused=%d prefill_ms=%.1f "
+                          "prefill_tok_s=%.1f ttft_ms=%.1f decode_tokens=%d decode_ms=%.1f decode_tok_s=%.1f "
+                          "vram_hits=%llu vram_misses=%llu ram_hits=%llu ram_misses=%llu hit_pct=%.1f "
+                          "spec_rounds=%d drafts=%d/%d",
+                          finish, read_new, reused, prompt_ms, pp_tps, t_ttft, generated, decode_ms, tg_tps,
+                          hits, misses, ram_hits, ram_misses, hit_pct, spec_rounds, drafts_accepted,
+                          drafts_offered);
+                const char* mf = std::getenv("XXQ_METRICS_FILE");
+                if (mf && *mf) {
+                    if (FILE* f = std::fopen(mf, "a")) {
+                        std::fprintf(f,
+                                     "{\"prompt_tokens\":%zu,\"cached_tokens\":%d,\"prefill_tokens\":%d,"
+                                     "\"prefill_ms\":%.1f,\"prefill_tok_s\":%.1f,\"decode_tokens\":%d,"
+                                     "\"decode_ms\":%.1f,\"decode_tok_s\":%.1f,\"ttft_ms\":%.1f,"
+                                     "\"drafts_accepted\":%d,\"drafts_offered\":%d,\"spec_rounds\":%d,"
+                                     "\"expert_hits\":%llu,\"expert_misses\":%llu,\"ram_hits\":%llu,"
+                                     "\"ram_misses\":%llu,\"finish\":\"%s\"}\n",
+                                     prompt.size(), reused, read_new, prompt_ms, pp_tps, generated, decode_ms,
+                                     tg_tps, t_ttft, drafts_accepted, drafts_offered, spec_rounds, hits,
+                                     misses, ram_hits, ram_misses, finish);
+                        std::fclose(f);
+                    }
+                }
             };
 
             if (cancelled) {
-                emit_done(0, "stopped", 0.0, prompt_read);
+                emit_done(0, "stopped", 0.0, prompt_read_new, false);
                 continue;
             }
             if (prefill_only || left <= 0) {
-                emit_done(0, "length", 0.0, (int)prompt.size());
+                emit_done(0, "length", 0.0, prompt_read_new, false);
                 continue;
             }
 
@@ -668,6 +745,9 @@ int main(int argc, char** argv) {
                     // pending is already emitted and not yet consumed by the target; a speculative
                     // round consumes pending + accepted drafts and returns accepted drafts + bonus.
                     SpecRoundOutput rd = model.forward_spec_greedy_round((int64_t)pending, w);
+                    spec_rounds++;
+                    drafts_accepted += rd.accepted;
+                    drafts_offered += rd.drafted;
                     acc_window_acc += rd.accepted;
                     acc_window_draft += rd.drafted;
                     if (acc_window_draft >= 8) {
@@ -710,12 +790,12 @@ int main(int argc, char** argv) {
                 }
             }
             double decode_ms = now_ms() - t_gen0;
-            emit_done(generated, finish, decode_ms, (int)prompt.size());
+            emit_done(generated, finish, decode_ms, prompt_read_new, true);
             (void)t_start;
         }
         return 0;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "xxq fatal: %s\n", e.what());
+        log_error("fatal: %s", e.what());
         try { std::printf("ERR fatal: %s\n", e.what()); std::fflush(stdout); } catch (...) {}
         return 1;
     }

@@ -474,34 +474,59 @@ __global__ void argmax_final_kernel(const float* __restrict__ bval,
     *out = bi;
 }
 
+// Warp-parallel exact top-K routing: selection order and weight arithmetic are identical to the
+// original single-thread scan (ties keep the lower expert index; softmax expf/sum runs in the same
+// k order on lane 0), but the E*K comparisons run across 32 lanes.
 __global__ void moe_route_kernel(const float* __restrict__ logits, int E, int K,
                                  int32_t* __restrict__ sel, float* __restrict__ weights,
                                  int* __restrict__ done_flag) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    float maxlog = logits[0];
-    for (int e = 1; e < E; ++e) if (logits[e] > maxlog) maxlog = logits[e];
-    unsigned char chosen[256];
-    for (int e = 0; e < E; ++e) chosen[e] = 0;
+    if (blockIdx.x != 0) return;
+    const int lane = threadIdx.x & 31;
+    float lv[8];
+    int li[8];
+    int nc = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int e = lane + j * 32;
+        if (e < E) { lv[nc] = logits[e]; li[nc] = e; ++nc; }
+    }
+    unsigned int used = 0;
+    int sel_local[64];
     for (int k = 0; k < K; ++k) {
-        float best = -1e30f;
-        int bi = -1;
-        for (int e = 0; e < E; ++e) {
-            if (!chosen[e] && logits[e] > best) { best = logits[e]; bi = e; }
+        float bv = -1e30f;
+        int bi = 0x7fffffff;
+        for (int j = 0; j < nc; ++j) {
+            if ((used >> j) & 1u) continue;
+            const float v = lv[j];
+            if (v > bv || (v == bv && li[j] < bi)) { bv = v; bi = li[j]; }
         }
-        chosen[bi] = 1;
-        sel[k] = bi;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        for (int j = 0; j < nc; ++j) {
+            if (li[j] == bi) used |= (1u << j);
+        }
+        sel_local[k] = bi;
     }
-    float wtmp[64];
-    float sum = 0.0f;
-    for (int k = 0; k < K; ++k) {
-        wtmp[k] = expf(logits[sel[k]] - maxlog);
-        sum += wtmp[k];
-    }
-    sum += 1e-20f;
-    for (int k = 0; k < K; ++k) weights[k] = hval(wtmp[k] / sum);
-    if (done_flag) {
-        __threadfence_system();
-        *reinterpret_cast<volatile int*>(done_flag) = 1;
+    if (lane == 0) {
+        for (int k = 0; k < K; ++k) sel[k] = sel_local[k];
+        float maxlog = logits[0];
+        for (int e = 1; e < E; ++e) if (logits[e] > maxlog) maxlog = logits[e];
+        float wtmp[64];
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            wtmp[k] = expf(logits[sel_local[k]] - maxlog);
+            sum += wtmp[k];
+        }
+        sum += 1e-20f;
+        for (int k = 0; k < K; ++k) weights[k] = hval(wtmp[k] / sum);
+        if (done_flag) {
+            __threadfence_system();
+            *reinterpret_cast<volatile int*>(done_flag) = 1;
+        }
     }
 }
 
@@ -1610,12 +1635,12 @@ void expand_streams(const float* emb, float* streams, int H, int D, cudaStream_t
     check_cuda(cudaGetLastError(), "expand_streams");
 }
 void moe_route(const float* logits, int E, int K, int32_t* sel, float* weights, cudaStream_t s) {
-    moe_route_kernel<<<1, 1, 0, s>>>(logits, E, K, sel, weights, nullptr);
+    moe_route_kernel<<<1, 32, 0, s>>>(logits, E, K, sel, weights, nullptr);
     check_cuda(cudaGetLastError(), "moe_route");
 }
 void moe_route_mapped(const float* logits, int E, int K, int32_t* sel, float* weights,
                       int* done_flag, cudaStream_t s) {
-    moe_route_kernel<<<1, 1, 0, s>>>(logits, E, K, sel, weights, done_flag);
+    moe_route_kernel<<<1, 32, 0, s>>>(logits, E, K, sel, weights, done_flag);
     check_cuda(cudaGetLastError(), "moe_route_mapped");
 }
 void weighted_add(float* acc, const float* src, float weight, int n, cudaStream_t s) {

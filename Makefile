@@ -56,10 +56,10 @@ $(B)/vision_preprocess.o: src/vision/preprocess.cpp src/vision/preprocess.hpp sr
 $(B)/vision_ops.o: src/cuda/vision_ops.cu src/cuda/vision_ops.hpp src/model/weights.hpp src/cuda/prefill_ops.hpp | $(B)
 	$(NVCC) $(NVCCFLAGS) $(ARCH_FLAGS) $(INC) -c $< -o $@
 
-$(B)/kv_disk.o: src/engine/kv_disk.cpp src/engine/kv_disk.hpp | $(B)
+$(B)/kv_disk.o: src/engine/kv_disk.cpp src/engine/kv_disk.hpp src/engine/engine_log.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 
-$(B)/gpu_model.o: src/engine/gpu_model.cpp src/engine/gpu_model.hpp src/model/weights.hpp src/loader/model_source.hpp src/model/ngram.hpp src/cuda/ops.hpp src/cuda/exl3_gemv.hpp src/cuda/prefill_ops.hpp src/cuda/vision_ops.hpp src/vision/preprocess.hpp src/engine/kv_disk.hpp | $(B)
+$(B)/gpu_model.o: src/engine/gpu_model.cpp src/engine/gpu_model.hpp src/engine/engine_log.hpp src/engine/warmup_tokens.hpp src/model/weights.hpp src/loader/model_source.hpp src/model/ngram.hpp src/cuda/ops.hpp src/cuda/exl3_gemv.hpp src/cuda/prefill_ops.hpp src/cuda/vision_ops.hpp src/vision/preprocess.hpp src/engine/kv_disk.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 
 $(B)/cpu_reference.o: src/engine/cpu_reference.cpp src/engine/cpu_reference.hpp src/model/weights.hpp src/loader/model_source.hpp src/model/config.hpp src/model/ngram.hpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)

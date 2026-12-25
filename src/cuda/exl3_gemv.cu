@@ -29,7 +29,7 @@ namespace xxq::cuda {
 namespace {
 
 constexpr float kInvSqrt128 = 0.08838834764831845f;
-constexpr size_t kGemmMaxPartialFloats = 65536;
+constexpr size_t kGemmMaxPartialFloats = 262144;
 constexpr size_t kGemmMaxCounters = 8192;
 constexpr size_t kGemmMaxInputsPerRow = 8192;
 constexpr int kLanesPerTile = 8;
@@ -349,19 +349,19 @@ void launch_impl(const uint16_t* trellis, const void* suh, const void* svh_half,
 
 
 struct MoeGateUpArgs {
-    const uint32_t* tr[16];
-    const __half* suh[16];
-    const __half* svh[16];
-    float* out[16];
+    const uint32_t* tr[32];
+    const __half* suh[32];
+    const __half* svh[32];
+    float* out[32];
     int kt, nt, ksplit, blocks_n;
 };
 
 struct MoeDownArgs {
-    const uint32_t* tr[16];
-    const __half* suh[16];
-    const __half* svh[16];
-    const float* x[16];
-    float* y[16];
+    const uint32_t* tr[32];
+    const __half* suh[32];
+    const __half* svh[32];
+    const float* x[32];
+    float* y[32];
     int kt, nt, ksplit, blocks_n;
 };
 
@@ -507,11 +507,11 @@ void moe_gate_up_kernel(MoeGateUpArgs a, const float* x, float* partials, int* c
 }
 
 struct MoeGateUpArgsMulti {
-    const uint32_t* tr[32];
-    const __half* suh[32];
-    const __half* svh[32];
-    float* out[32];
-    const float* x[32];
+    const uint32_t* tr[64];
+    const __half* suh[64];
+    const __half* svh[64];
+    float* out[64];
+    const float* x[64];
     int kt, nt, ksplit, blocks_n;
 };
 __global__ __launch_bounds__(256)
@@ -1861,7 +1861,7 @@ void moe_gate_up_grouped_multi(const MoeGateUpExpert* experts, const float* cons
                                int n_experts, int kt, int nt, int ksplit, float* gate_out,
                                float* up_out, int out_stride, void* workspace,
                                cudaStream_t stream) {
-    if (n_experts < 1 || n_experts > 16) throw std::runtime_error("moe_gate_up_grouped_multi: n_experts");
+    if (n_experts < 1 || n_experts > 32) throw std::runtime_error("moe_gate_up_grouped_multi: n_experts");
     if (nt % 32 != 0) throw std::runtime_error("moe_gate_up_grouped_multi: nt must be multiple of 32");
     if (kt % 8 != 0) throw std::runtime_error("moe_gate_up_grouped_multi: kt must be multiple of 8");
     if (ksplit < 1 || (kt / 8) % ksplit != 0)
@@ -1898,7 +1898,7 @@ void moe_gate_up_grouped_multi(const MoeGateUpExpert* experts, const float* cons
 
 void moe_down_grouped(const MoeDownExpert* experts, int n_experts, int kt, int nt, int ksplit,
                       void* workspace, cudaStream_t stream) {
-    if (n_experts < 1 || n_experts > 16) throw std::runtime_error("moe_down_grouped: n_experts");
+    if (n_experts < 1 || n_experts > 32) throw std::runtime_error("moe_down_grouped: n_experts");
     if (nt % 32 != 0) throw std::runtime_error("moe_down_grouped: nt must be multiple of 32");
     if (kt % 8 != 0) throw std::runtime_error("moe_down_grouped: kt must be multiple of 8");
     if (ksplit < 1 || (kt / 8) % ksplit != 0)

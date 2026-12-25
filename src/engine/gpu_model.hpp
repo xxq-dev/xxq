@@ -66,6 +66,7 @@ public:
     size_t vram_bytes_used() const { return vram_bytes_; }
     int expert_cache_slots() const { return exp_slots_; }
     int ram_cache_slots() const { return ram_slots_; }
+    void print_cache_summary() const;
     bool kv_q8_enabled() const { return kv_q8_; }
     bool mtp_probe_enabled() const { return mtp_probe_; }
     bool mtp_spec_enabled() const { return mtp_spec_; }
@@ -253,6 +254,11 @@ private:
     std::vector<int> ram_prev_, ram_next_;
     int ram_head_ = -1, ram_tail_ = -1;
     std::vector<int> ram_free_;
+    std::vector<int> zc_pin_slots_;  // RAM slots referenced by pending zero-copy kernels
+    uint8_t* demote_buf_a_ = nullptr;
+    uint8_t* demote_buf_b_ = nullptr;
+    cudaEvent_t demote_ev_ = nullptr;
+    bool demote_ev_pending_ = false;
     std::vector<int> ram_released_;  // exclusive-cache slots pending async H2D completion
     std::vector<cudaEvent_t> ram_slot_ev_;
     int ram_pin_layers_ = 0;
@@ -378,6 +384,10 @@ private:
     uint8_t* expert_slot_base(int layer, int expert);
     void sync_expert_copies();
     void finish_expert_copies(int layer_idx);
+    uint8_t* decode_expert_ptr(int layer, int expert);
+    uint8_t* promote_expert_demote(int layer, int expert);
+    int ram_find_victim() const;
+    uint32_t peek_vram_victim_freq(int protect_layer) const;
     void init_expert_cache_meta();
     void init_ram_cache_meta();
     void select_prefill_admit(int layer);

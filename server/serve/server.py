@@ -7202,7 +7202,9 @@ class Service:
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
-            print(f"[xxq] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
+            pm = getattr(self.engine, "prefill_tok_s_mean", None)
+            speed = f", {pm:.1f} tok/s" if isinstance(pm, (int, float)) and pm > 0 else ""
+            print(f"[xxq] reading the prompt (prefill): {done} tokens, {el:.0f} s so far{speed}", flush=True)
         else:
             rate = s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
             # #984: while a thinking budget applies, the thinking line shows it, not the request's max_tokens
@@ -8157,7 +8159,17 @@ class Service:
                             # way to tell a client that hung up from a request the server ended
                             why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
                             why_msg = f": {why}" if why else ""
-                            print(f"[xxq] done: {n} tokens in {el:.0f} s ({rate_txt}) "
+                            prefill_msg = ""
+                            if getattr(self, "xxq", False) and last.get("prompt_ms") is not None:
+                                pt = int(seen or last.get("prompt_tokens") or 0)
+                                cached = int(last.get("reused") or 0)
+                                pp_n = max(0, pt - cached)
+                                pp_ms = float(last.get("prompt_ms") or 0.0)
+                                pp_txt = f", {pp_n * 1000.0 / pp_ms:.1f} tok/s" if pp_n and pp_ms > 0 else ""
+                                prefill_msg = (f"; prefill {pp_n} tokens"
+                                               + (f" ({cached:,} cached)" if cached else "")
+                                               + f" in {pp_ms / 1000.0:.2f} s{pp_txt}")
+                            print(f"[xxq] done: {n} tokens in {el:.0f} s ({rate_txt}{prefill_msg}) "
                                   f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
                                   f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall") and not (looped or repeated):  # #530

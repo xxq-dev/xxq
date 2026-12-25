@@ -55,14 +55,17 @@ The server handles one generation at a time (later requests wait in a queue). Fo
 
 The checkpoint is about 29 GiB, so experts are cached/streamed across VRAM, pinned host RAM and the checkpoint files:
 
-- **Chat / short context**: `--experts 0 --ram-experts 0` auto-sizes both caches from free VRAM and available RAM.
-- **200K context**: default INT8 KV uses roughly 2.1 GiB; opt-in FP16 KV uses roughly 3.8 GiB. On a 14–16 GiB RAM machine, keep the default `--max-context 200000` with auto caches.
-- **Longer context**: up to 1M tokens fits a disk/mmap KV file (roughly 11 GiB at 1M with default INT8 KV, ~20 GiB with FP16 KV). `XXQ_KV_MODE=disk` forces a disk KV file; the default `auto` picks RAM when it fits. Long prefills on a 6 GiB GPU are slow and read a lot of expert data from disk; 200K is the practical target.
+- **Chat / short context**: `--experts 0 --ram-experts 0` auto-sizes both caches from free VRAM and available RAM. The default pinned-RAM budget is stable across page-cache fluctuations: 60% of MemTotal (also capped at MemAvailable − 1 GiB), shared with the RAM KV store. At engine start the expert caches are warmed with 512 built-in calibration tokens (`--warmup`, default on; `--no-warmup` skips the ~11 s one-time read and warms lazily).
+- **200K context**: default INT8 KV uses roughly 2.1 GiB; opt-in FP16 KV uses roughly 3.8 GiB. On a 15–16 GiB RAM machine auto caches reserve the KV store from the same RAM budget, so the pinned expert cache shrinks automatically.
+- **Longer context**: up to 1M tokens fits a disk/mmap KV file (roughly 11 GiB at 1M with default INT8 KV, ~20 GiB with FP16 KV). `XXQ_KV_MODE=disk` forces a disk KV file; the default `auto` picks RAM when it fits. 512K uses ~5.4 GiB of INT8 KV and is supported; 400K+ runs were verified. Long prefills on a 6 GiB GPU are compute/IO heavy; 200K–400K are practical targets.
 
-KV is INT8 (symmetric per-token, per-KV-head, per-32-dim block with FP16 scales) by default: it halves KV memory/bandwidth and is statistically near-lossless, but it is not bit-exact. `XXQ_KV_Q8=0` or `XXQ_KV_FP16=1` restores the original FP16 KV path with exact greedy parity. Decode uses a two-tier expert cache: VRAM slots (auto-sized from free VRAM) plus an auto-sized pinned host RAM cache (default when `--ram-experts 0`, sized from available RAM after reserving the RAM KV store and ~2.5 GiB headroom; explicit positive `--ram-experts N` sets the slot count, and `XXQ_RAM_EXPERTS=0` or `XXQ_RAM_CACHE_DISABLE=1` disables it). Decode missing experts are prefetched concurrently with io_uring and copied H2D asynchronously.
+KV is INT8 (symmetric per-token, per-KV-head, per-32-dim block with FP16 scales) by default: it halves KV memory/bandwidth and is statistically near-lossless, but it is not bit-exact. `XXQ_KV_Q8=0` or `XXQ_KV_FP16=1` restores the original FP16 KV path with exact greedy parity reference tokens. Decode uses a two-tier expert cache: VRAM slots (auto-sized from free VRAM) plus an auto-sized pinned host RAM cache (explicit positive `--ram-experts N` sets the slot count; `XXQ_RAM_EXPERTS=0` or `XXQ_RAM_CACHE_DISABLE=1` disables it). By default decode uses zero-copy host access for non-admitted RAM misses, TinyLFU admission (`XXQ_ZC_ADMIT_K`, default 4), and demotion of evicted VRAM experts into RAM so both tiers stay disjoint (`XXQ_DECODE_ZEROCOPY=0` / `XXQ_DECODE_DEMOTE=0` restore the copy-to-VRAM path). Missing experts are prefetched concurrently with io_uring when needed.
 
 Other useful environment overrides:
-- `XXQ_KV_MODE=ram|disk|mmap|auto`, `XXQ_KV_FILE=/path/kv.bin`, `XXQ_RAM_RESERVE_MB=N`
+- `XXQ_KV_MODE=ram|disk|mmap|auto`, `XXQ_KV_FILE=/path/kv.bin`, `XXQ_RAM_RESERVE_MB=N` (fixed headroom formula instead of the default MemTotal-ratio budget)
+- `XXQ_WARMUP=0`, `XXQ_WARMUP_TOKENS=N` — startup expert-cache warmup (engine `--warmup` / `--no-warmup` / `--warmup-tokens N`)
+- `XXQ_DECODE_ZEROCOPY=0`, `XXQ_DECODE_DEMOTE=0`, `XXQ_ZC_ADMIT_K=N`, `XXQ_FREQ_DECAY_SHIFT=N` — decode cache policy tuning
+- Logging: `--log-level error|warn|info|debug` (or `XXQ_LOG_LEVEL`), `--log-file PATH` / `XXQ_LOG_FILE=...` for timestamped engine logs, `XXQ_METRICS_FILE=/path/requests.jsonl` for per-request JSON metrics. `xxq serve` writes engine stderr to `~/.cache/xxq/engine.log` by default (or `--log-file`) and prints prefill and decode tok/s in its `done:` line.
 - `XXQ_PREFILL_BATCH=4096|8192|12288` — prefill MoE/attention batch size override (default auto: 8192, or 12288 when the temporary VRAM arena fits; larger batches are faster and bit-exact)
 - `XXQ_EXPERT_NO_ODIRECT=1` (buffered reads everywhere), `XXQ_EXPERT_ODIRECT_ALWAYS=1` (O_DIRECT also for short prefills)
 - `XXQ_RAM_EXCLUSIVE=0` — keep the pinned RAM copy of an expert after promoting it to VRAM (default releases it to make room)
@@ -95,7 +98,7 @@ engine's cached prompt prefix.
 xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --mtp 1
 ```
 
-For greedy requests (`temperature: 0`), the built-in MTP layer drafts tokens that are verified exactly against the target model, so accepted text is identical to non-speculative decoding. It helps most on high-acceptance workloads and can be slower when acceptance is low; the server pauses speculation automatically after low-acceptance batches. Non-greedy requests use ordinary decoding. Off by default because the benefit is prompt-dependent.
+For greedy requests (`temperature: 0`), the built-in MTP layer drafts tokens that are verified exactly against the target model (bit-identical greedy tokens in tests with split-K order matched between verify and decode), so accepted text is identical to non-speculative decoding. It helps most on high-acceptance workloads and can be slower when acceptance is low; the server pauses speculation automatically after low-acceptance batches. Non-greedy requests use ordinary decoding. Off by default because the benefit is prompt-dependent.
 
 ## 6. Direct engine mode
 
