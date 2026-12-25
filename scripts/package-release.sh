@@ -31,8 +31,8 @@ install -m 755 "$ROOT/xxq" "$stage/bin/xxq"
 cp -a "$ROOT/server/." "$stage/server/"
 find "$stage/server" -type d -name __pycache__ -prune -exec rm -rf {} +
 find "$stage/server" -type f -name '*.pyc' -delete
-install -m 644 "$ROOT/README.md" "$ROOT/USAGE.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/VERSION" "$stage/"
-install -m 644 "$ROOT/docs/BUILD.md" "$stage/docs/BUILD.md"
+install -m 644 "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/VERSION" "$stage/"
+install -m 644 "$ROOT/docs/BUILD.md" "$ROOT/docs/USAGE.md" "$stage/docs/"
 cp -a "$ROOT/assets/." "$stage/assets/"
 
 # Bundle liburing so the engine runs without installing liburing on the target machine.
