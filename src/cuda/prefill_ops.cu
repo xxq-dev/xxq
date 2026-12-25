@@ -952,6 +952,38 @@ void gdn_conv_chunk_kernel(const float* __restrict__ qkv, const uint16_t* __rest
     st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
 }
 
+__global__ __launch_bounds__(256)
+void gdn_conv_chunk_bf16_kernel(const float* __restrict__ qkv, const uint16_t* __restrict__ conv_w,
+                                uint16_t* __restrict__ state, uint16_t* __restrict__ conv_out,
+                                int m, int channels, int K) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    uint16_t* st = state + (size_t)c * K;
+    uint16_t s0 = st[0], s1 = st[1], s2 = st[2], s3 = st[3];
+    const uint16_t w0 = conv_w[(size_t)c * 4 + 0];
+    const uint16_t w1 = conv_w[(size_t)c * 4 + 1];
+    const uint16_t w2 = conv_w[(size_t)c * 4 + 2];
+    const uint16_t w3 = conv_w[(size_t)c * 4 + 3];
+    for (int t = 0; t < m; ++t) {
+        const float q = qkv[(size_t)t * channels + c];
+        float win[4];
+        win[0] = bf16v(s1);
+        win[1] = bf16v(s2);
+        win[2] = bf16v(s3);
+        win[3] = q;
+        uint16_t o1 = s1, o2 = s2, o3 = s3;
+        float acc = 0.0f;
+        acc = __fmaf_rn(bf16v(w0), win[0], acc);
+        acc = __fmaf_rn(bf16v(w1), win[1], acc);
+        acc = __fmaf_rn(bf16v(w2), win[2], acc);
+        acc = __fmaf_rn(bf16v(w3), win[3], acc);
+        acc *= sigmoid_d(acc);
+        conv_out[(size_t)t * channels + c] = bf16b(acc);
+        s0 = o1; s1 = o2; s2 = o3; s3 = bf16b(q);
+    }
+    st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
+}
+
 // Packed-column GDN chunk recurrence: 64 threads/block, each owns 2 adjacent v columns stored as a
 // packed half2 uint32 word. Shared state is [kd][64] uint32 (conflict-free consecutive words per
 // warp), unrolled 4x for independent accumulator chains. math order per cell preserved exactly.
@@ -1125,6 +1157,49 @@ void gdn_norm_qk_kernel(float* __restrict__ conv_out, int m, int nk, int nv, int
     conv_out[base + tid + 64] = q1 * sh_inv[0];
     conv_out[kbase + tid] = k0 * sh_inv[1];
     conv_out[kbase + tid + 64] = k1 * sh_inv[1];
+}
+
+// Q/K inverse-RMS extraction from packed BF16 conv output, matching gdn_norm_qk_kernel's
+// 2-warp tree + 4-chunk sum order exactly. WY applies the scale while loading Q/K.
+__global__ __launch_bounds__(64)
+void gdn_norm_qk_inv_bf16_kernel(const uint16_t* __restrict__ conv_out,
+                                 float* __restrict__ qinv, float* __restrict__ kinv, int m,
+                                 int nk, int nv, int kd) {
+    const int t = blockIdx.x, kh = blockIdx.y;
+    if (t >= m) return;
+    const int tid = threadIdx.x;
+    const int kdim = nk * kd;
+    const int channels = 2 * kdim + nv * kd;
+    const size_t base = (size_t)t * channels + (size_t)kh * kd;
+    const size_t kbase = base + (size_t)kdim;
+    const float q0 = bf16v(conv_out[base + tid]);
+    const float q1 = bf16v(conv_out[base + tid + 64]);
+    const float k0 = bf16v(conv_out[kbase + tid]);
+    const float k1 = bf16v(conv_out[kbase + tid + 64]);
+    float sq0 = q0 * q0, sq1 = q1 * q1, sk0 = k0 * k0, sk1 = k1 * k1;
+    const int warp = tid >> 5, lane = tid & 31;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq0 += __shfl_down_sync(0xffffffffu, sq0, off);
+        sq1 += __shfl_down_sync(0xffffffffu, sq1, off);
+        sk0 += __shfl_down_sync(0xffffffffu, sk0, off);
+        sk1 += __shfl_down_sync(0xffffffffu, sk1, off);
+    }
+    __shared__ float sh_rq[4], sh_rk[4];
+    if (lane == 0) {
+        sh_rq[warp] = sq0;
+        sh_rq[2 + warp] = sq1;
+        sh_rk[warp] = sk0;
+        sh_rk[2 + warp] = sk1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tq = 0.0f, tk = 0.0f;
+        for (int w = 0; w < 4; ++w) { tq += sh_rq[w]; tk += sh_rk[w]; }
+        const int idx = t * nk + kh;
+        qinv[idx] = 1.0f / sqrtf(tq + 1e-6f);
+        kinv[idx] = 1.0f / sqrtf(tk + 1e-6f);
+    }
 }
 
 // Bit-exact fp16-state variant: each thread stores its 128 K states as 64 packed half2 words
@@ -2439,6 +2514,21 @@ void gdn_conv_chunk(const float* qkv, const uint16_t* conv_w, uint16_t* state, f
     gdn_conv_chunk_kernel<<<(channels + 255) / 256, 256, 0, s>>>(qkv, conv_w, state, conv_out, m,
                                                                  channels, K);
     ck(cudaGetLastError(), "gdn_conv_chunk");
+}
+
+void gdn_conv_chunk_bf16(const float* qkv, const uint16_t* conv_w, uint16_t* state,
+                         uint16_t* conv_out, int m, int channels, int K, cudaStream_t s) {
+    if (K != 4) throw std::runtime_error("gdn_conv_chunk_bf16: K must be 4");
+    gdn_conv_chunk_bf16_kernel<<<(channels + 255) / 256, 256, 0, s>>>(qkv, conv_w, state, conv_out,
+                                                                       m, channels, K);
+    ck(cudaGetLastError(), "gdn_conv_chunk_bf16");
+}
+
+void gdn_norm_qk_inv_bf16(const uint16_t* conv_out, float* qinv, float* kinv, int m, int nk,
+                          int nv, int kd, cudaStream_t s) {
+    if (m <= 0) return;
+    gdn_norm_qk_inv_bf16_kernel<<<dim3(m, nk, 1), 64, 0, s>>>(conv_out, qinv, kinv, m, nk, nv, kd);
+    ck(cudaGetLastError(), "gdn_norm_qk_inv_bf16");
 }
 
 void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* beta, uint16_t* state,
@@ -3983,6 +4073,74 @@ __device__ __forceinline__ void load_v_bv(const float* __restrict__ src, int row
     }
 }
 
+// Packed-BF16 variants: apply per-row Q/K inverse RMS while converting to half.
+__device__ __forceinline__ void load_tile_sw128_bf16(const uint16_t* __restrict__ src,
+                                                     int row_stride, int col_off, int nreal,
+                                                     const float* __restrict__ inv_head,
+                                                     int inv_stride, int t0, half* __restrict__ dst) {
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    uint2 raw[8];
+    float f[8];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int row = warp * 8 + u;
+        if (row < nreal) {
+            raw[u] = *reinterpret_cast<const uint2*>(src + (size_t)row * row_stride + col_off +
+                                                     lane * 4);
+            f[u] = inv_head[(size_t)(t0 + row) * inv_stride];
+        } else {
+            raw[u] = make_uint2(0u, 0u);
+            f[u] = 0.0f;
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int row = warp * 8 + u;
+        const float x0 = bf16v((uint16_t)(raw[u].x & 0xffffu)) * f[u];
+        const float x1 = bf16v((uint16_t)(raw[u].x >> 16)) * f[u];
+        const float x2 = bf16v((uint16_t)(raw[u].y & 0xffffu)) * f[u];
+        const float x3 = bf16v((uint16_t)(raw[u].y >> 16)) * f[u];
+        half2* p = reinterpret_cast<half2*>(&dst[swz(row, lane * 4, 128)]);
+        p[0] = __float22half2_rn(make_float2(x0, x1));
+        p[1] = __float22half2_rn(make_float2(x2, x3));
+    }
+}
+
+__device__ __forceinline__ void load_v_bv_bf16(const uint16_t* __restrict__ src, int row_stride,
+                                               int col_off, const float* __restrict__ shB,
+                                               int nreal, half* __restrict__ dst) {
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int v_sub = lane & 7;
+    const int jp = (lane >> 3) & 3;
+    for (int tb = 0; tb < 16; tb += 4) {
+        float f0[4], f1[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int t = tb + u;
+            const int jc = t & 7;
+            const int vh = warp + 8 * (t >> 3);
+            const int v = vh * 8 + v_sub;
+            const int j0 = jc * 8 + jp * 2;
+            f0[u] = (j0 < nreal)
+                ? bf16v(src[(size_t)j0 * row_stride + col_off + v]) : 0.0f;
+            f1[u] = (j0 + 1 < nreal)
+                ? bf16v(src[(size_t)(j0 + 1) * row_stride + col_off + v]) : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int t = tb + u;
+            const int jc = t & 7;
+            const int vh = warp + 8 * (t >> 3);
+            const int v = vh * 8 + v_sub;
+            const int j0 = jc * 8 + jp * 2;
+            const half2 h = __floats2half2_rn(shB[j0] * f0[u], shB[j0 + 1] * f1[u]);
+            *reinterpret_cast<half2*>(&dst[swz(v, j0, 64)]) = h;
+        }
+    }
+}
+
 // Chunkwise WY GDN recurrence, C=64, 256 threads (8 warps).
 // Shared layout (97 KB):
 //   S      [128][128] half sw128 (transposed state S_T[v][k])             32 KB
@@ -3996,13 +4154,18 @@ __device__ __forceinline__ void load_v_bv(const float* __restrict__ src, int row
 //   regionA: A'(float, diag set to 1) -> B_K -> B_V -> Vnew
 //   regionB: T(float) -> W -> Q
 //   regionC: inversion scratch -> T(half, lower 8KB) -> Lh(half, overwrites T) -> KT
+template <bool BF16_CONV>
 __global__ __launch_bounds__(256, 1)
-void gdn_recurrence_chunk_wy_kernel(const float* __restrict__ conv_out,
+void gdn_recurrence_chunk_wy_kernel(const void* __restrict__ conv_out_raw,
+                                    const float* __restrict__ qinv,
+                                    const float* __restrict__ kinv,
                                     const float* __restrict__ g,
                                     const float* __restrict__ beta,
                                     uint16_t* __restrict__ state,
                                     float* __restrict__ core_out, int m, int nk, int nv,
                                     int kd, int vd) {
+    const float* __restrict__ conv_out = reinterpret_cast<const float*>(conv_out_raw);
+    const uint16_t* __restrict__ conv_h = reinterpret_cast<const uint16_t*>(conv_out_raw);
     extern __shared__ __align__(16) unsigned char smem_raw[];
     half* S = reinterpret_cast<half*>(smem_raw);
     half* regionK = S + 16384;
@@ -4044,7 +4207,12 @@ void gdn_recurrence_chunk_wy_kernel(const float* __restrict__ conv_out,
     for (int t0 = 0; t0 < m; t0 += 64) {
         const int nreal = min(64, m - t0);
         // load K [64][128] sw128 into regionK (coalesced float4)
-        load_tile_sw128(conv_out + (size_t)t0 * channels, channels, koff, nreal, regionK);
+        if constexpr (BF16_CONV) {
+            load_tile_sw128_bf16(conv_h + (size_t)t0 * channels, channels, koff, nreal,
+                                 kinv + kh, nk, t0, regionK);
+        } else {
+            load_tile_sw128(conv_out + (size_t)t0 * channels, channels, koff, nreal, regionK);
+        }
         if (tid < 64) {
             const bool ok = tid < nreal;
             shG[tid] = ok ? g[(size_t)(t0 + tid) * nv + vh] : 0.0f;
@@ -4227,7 +4395,11 @@ void gdn_recurrence_chunk_wy_kernel(const float* __restrict__ conv_out,
         __syncthreads();
 
         // Build B_V [128][64] sw64 into regionA (overwrites B_K), coalesced global reads.
-        load_v_bv(conv_out + (size_t)t0 * channels, channels, voff, shB, nreal, regionA);
+        if constexpr (BF16_CONV) {
+            load_v_bv_bf16(conv_h + (size_t)t0 * channels, channels, voff, shB, nreal, regionA);
+        } else {
+            load_v_bv(conv_out + (size_t)t0 * channels, channels, voff, shB, nreal, regionA);
+        }
         __syncthreads();
 
         // Vnew_T[v][i] = -S_T W^T + B_V T^T (fused) -> regionA (overwrites B_V after barrier)
@@ -4264,7 +4436,12 @@ void gdn_recurrence_chunk_wy_kernel(const float* __restrict__ conv_out,
         __syncthreads();
 
         // Reload Q into regionB [64][128] sw128; regionK still holds K.
-        load_tile_sw128(conv_out + (size_t)t0 * channels, channels, qoff, nreal, regionB);
+        if constexpr (BF16_CONV) {
+            load_tile_sw128_bf16(conv_h + (size_t)t0 * channels, channels, qoff, nreal,
+                                 qinv + kh, nk, t0, regionB);
+        } else {
+            load_tile_sw128(conv_out + (size_t)t0 * channels, channels, qoff, nreal, regionB);
+        }
         __syncthreads();
 
         // L_{ij} = exp(cum_i-cum_j) * (q_i . k_j) for j <= i -> half regionC [64][64] sw64
@@ -4354,6 +4531,24 @@ void gdn_recurrence_chunk_wy_kernel(const float* __restrict__ conv_out,
 
 }  // namespace wy_impl
 
+static void set_wy_kernel_attrs_once() {
+    static bool attr_set = false;
+    if (attr_set) return;
+    ck(cudaFuncSetAttribute(
+           reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<false>),
+           cudaFuncAttributePreferredSharedMemoryCarveout, 100), "wy carveout");
+    ck(cudaFuncSetAttribute(
+           reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<false>),
+           cudaFuncAttributeMaxDynamicSharedMemorySize, 101376), "wy max smem");
+    ck(cudaFuncSetAttribute(
+           reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<true>),
+           cudaFuncAttributePreferredSharedMemoryCarveout, 100), "wy bf16 carveout");
+    ck(cudaFuncSetAttribute(
+           reinterpret_cast<const void*>(wy_impl::gdn_recurrence_chunk_wy_kernel<true>),
+           cudaFuncAttributeMaxDynamicSharedMemorySize, 101376), "wy bf16 max smem");
+    attr_set = true;
+}
+
 void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float* beta,
                              uint16_t* state, float* core_out, int m, int nk, int nv, int kd,
                              int vd, cudaStream_t s) {
@@ -4362,22 +4557,26 @@ void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float*
         gdn_recurrence_chunk(conv_out, g, beta, state, core_out, m, nk, nv, kd, vd, s);
         return;
     }
-    static bool attr_set = false;
-    if (!attr_set) {
-        ck(cudaFuncSetAttribute(wy_impl::gdn_recurrence_chunk_wy_kernel,
-                                cudaFuncAttributePreferredSharedMemoryCarveout, 100),
-           "wy carveout");
-        ck(cudaFuncSetAttribute(wy_impl::gdn_recurrence_chunk_wy_kernel,
-                                cudaFuncAttributeMaxDynamicSharedMemorySize, 101376),
-           "wy max smem");
-        attr_set = true;
-    }
+    set_wy_kernel_attrs_once();
     constexpr int kSmem = 128 * 128 * 2 + 4 * 128 * 64 * 2 + (6 * 64 + 2) * 4;
     gdn_norm_qk_kernel<<<dim3(m, nk, 1), 64, 0, s>>>(
         const_cast<float*>(conv_out), m, nk, nv, kd);
-    wy_impl::gdn_recurrence_chunk_wy_kernel<<<nv, 256, kSmem, s>>>(
-        conv_out, g, beta, state, core_out, m, nk, nv, kd, vd);
+    wy_impl::gdn_recurrence_chunk_wy_kernel<false><<<nv, 256, kSmem, s>>>(
+        conv_out, nullptr, nullptr, g, beta, state, core_out, m, nk, nv, kd, vd);
     ck(cudaGetLastError(), "gdn_recurrence_chunk_wy");
+}
+
+void gdn_recurrence_chunk_wy_bf16(const uint16_t* conv_out, const float* qinv, const float* kinv,
+                                  const float* g, const float* beta, uint16_t* state,
+                                  float* core_out, int m, int nk, int nv, int kd, int vd,
+                                  cudaStream_t s) {
+    if (m <= 0) return;
+    if (kd != 128 || vd != 128) throw std::runtime_error("wy_bf16: unsupported head dims");
+    set_wy_kernel_attrs_once();
+    constexpr int kSmem = 128 * 128 * 2 + 4 * 128 * 64 * 2 + (6 * 64 + 2) * 4;
+    wy_impl::gdn_recurrence_chunk_wy_kernel<true><<<nv, 256, kSmem, s>>>(
+        conv_out, qinv, kinv, g, beta, state, core_out, m, nk, nv, kd, vd);
+    ck(cudaGetLastError(), "gdn_recurrence_chunk_wy_bf16");
 }
 
 }  // namespace xxq::cuda

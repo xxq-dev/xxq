@@ -3475,22 +3475,39 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                            gv, m, nv, 0);
     if (gprof) cudaStreamSynchronize(0);
     double gt1 = gnow();
-    float* conv_out = alloc_f32(m * channels);
-    cuda::gdn_conv_chunk(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out, m, channels,
-                         cfg.linear_conv_kernel_dim, 0);
-    if (gprof) cudaStreamSynchronize(0);
-    double gt2 = gnow();
     float* core = alloc_f32(m * zn);
     static const bool gdn_wy_on = []() {
         const char* e = std::getenv("XXQ_GDN_WY");
         return !(e && std::atoi(e) == 0);
     }();
-    if (kv_q8_ && gdn_wy_on && m >= 256)
-        cuda::gdn_recurrence_chunk_wy(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
-    else
-        cuda::gdn_recurrence_chunk(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
-    if (gprof) cudaStreamSynchronize(0);
-    double gt3 = gnow();
+    const bool use_wy_bf16 = kv_q8_ && gdn_wy_on && m >= 256 && kd == 128 && vd == 128;
+    double gt2 = gt1, gt3 = gt1;
+    if (use_wy_bf16) {
+        uint16_t* conv_packed = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)m * (size_t)channels + 1) / 2)));
+        cuda::gdn_conv_chunk_bf16(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_packed, m,
+                                  channels, cfg.linear_conv_kernel_dim, 0);
+        if (gprof) cudaStreamSynchronize(0);
+        gt2 = gnow();
+        float* qk_inv = alloc_f32((size_t)m * (size_t)nk * 2);
+        cuda::gdn_norm_qk_inv_bf16(conv_packed, qk_inv, qk_inv + (size_t)m * nk, m, nk, nv, kd, 0);
+        cuda::gdn_recurrence_chunk_wy_bf16(conv_packed, qk_inv, qk_inv + (size_t)m * nk, gv, beta,
+                                           ls.gdn, core, m, nk, nv, kd, vd, 0);
+        if (gprof) cudaStreamSynchronize(0);
+        gt3 = gnow();
+    } else {
+        float* conv_out = alloc_f32(m * channels);
+        cuda::gdn_conv_chunk(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out, m, channels,
+                             cfg.linear_conv_kernel_dim, 0);
+        if (gprof) cudaStreamSynchronize(0);
+        gt2 = gnow();
+        if (kv_q8_ && gdn_wy_on && m >= 256)
+            cuda::gdn_recurrence_chunk_wy(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
+        else
+            cuda::gdn_recurrence_chunk(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
+        if (gprof) cudaStreamSynchronize(0);
+        gt3 = gnow();
+    }
     static const bool gdn_fuse_out = []() {
         const char* e = std::getenv("XXQ_GDN_FUSE_OUT");
         return !(e && std::atoi(e) == 0);

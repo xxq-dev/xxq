@@ -60,6 +60,10 @@ void gdn_beta_g_batch(const float* b, const float* a, const uint16_t* dt_bias,
 // Sequential conv-state update over m tokens in one launch (exact per-token bf16 state updates).
 void gdn_conv_chunk(const float* qkv, const uint16_t* conv_w, uint16_t* state, float* conv_out,
                     int m, int channels, int K, cudaStream_t s = 0);
+void gdn_conv_chunk_bf16(const float* qkv, const uint16_t* conv_w, uint16_t* state,
+                         uint16_t* conv_out, int m, int channels, int K, cudaStream_t s = 0);
+void gdn_norm_qk_inv_bf16(const uint16_t* conv_out, float* qinv, float* kinv, int m, int nk,
+                          int nv, int kd, cudaStream_t s = 0);
 // Exact per-token gdn_ba_fused over m tokens (same per-row FMA order, shared weight reads).
 void gdn_ba_fused_batch(const uint16_t* wb, const uint16_t* wa, bool bf16,
                         const uint16_t* dt_bias, const uint16_t* a_log, const float* x, int m,
@@ -76,6 +80,10 @@ void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* be
 void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float* beta,
                              uint16_t* state, float* core_out, int m, int nk, int nv, int kd,
                              int vd, cudaStream_t s = 0);
+void gdn_recurrence_chunk_wy_bf16(const uint16_t* conv_out, const float* qinv, const float* kinv,
+                                  const float* g, const float* beta, uint16_t* state,
+                                  float* core_out, int m, int nk, int nv, int kd, int vd,
+                                  cudaStream_t s = 0);
 
 // MTP probe helpers: flattened RMSNorm (optional early half-round of normalized x) and broadcast add.
 void mtp_norm_flat(const float* x, const void* w, bool w_bf16, float* y, int dim, float eps,
