@@ -531,10 +531,14 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo auto expert cache");
         const size_t reserve = 128ull << 20;
-        const bool vcache_off = std::getenv("XXQ_NO_VISION") ||
-            (std::getenv("XXQ_VISION_CACHE") && std::atoi(std::getenv("XXQ_VISION_CACHE")) == 0);
+        const char* vcache_env = std::getenv("XXQ_VISION_CACHE");
+        const bool vcache_disabled = std::getenv("XXQ_NO_VISION") ||
+            (vcache_env && std::atoi(vcache_env) == 0);
+        const bool vcache_forced = vcache_env && std::atoi(vcache_env) != 0;
+        const bool vcache_auto = max_context_tokens_ < 262144;
         size_t vision_reserve = 0;
-        if (W_.source.has_section("vision") && !vcache_off) {
+        if (W_.source.has_section("vision") && !vcache_disabled &&
+            (vcache_forced || vcache_auto)) {
             vision_reserve = vision::vision_weight_cache_bytes() +
                 vision::make_vision_activation_layout(32, 32).total;
         }
@@ -3152,17 +3156,25 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
         }
         float* dinj_fused = combine ? alloc_f32(m * H_) : nullptr;
         const int kMaxSubM = 640;
+        double t_rms = 0, t_down = 0, t_up = 0;
         for (int off = 0; off < m; off += kMaxSubM) {
             const int m_sub = std::min(kMaxSubM, m - off);
             const float* ssub = streams_batch + (size_t)off * H_ * D_;
             float* dinj_sub = combine ? (dinj_fused + (size_t)off * H_) : nullptr;
+            double q0 = hprof ? hnow() : 0.0;
             cuda::hc_tc_rmsnorm_inject_half(ssub, m_sub, tensor_dev_u16(hc.hc_norm),
                                             is_bf16(hc.hc_norm), winj, wi_bf, hc_normed16_,
                                             dinj_sub, (float)W_.cfg.rms_norm_eps, 0);
+            if (hprof) { cudaStreamSynchronize(0); double q1 = hnow(); t_rms += q1 - q0; q0 = q1; }
             cuda::hc_tc_down_silu(hc_normed16_, down_ptr, hc_dm16_, m_sub, hc_fp16_acc, 0);
+            if (hprof) { cudaStreamSynchronize(0); double q1 = hnow(); t_down += q1 - q0; q0 = q1; }
             cuda::hc_tc_up_mixed(hc_dm16_, up_ptr, hc_normed16_,
                                  mixed_batch + (size_t)off * D_, m_sub, hc_fp16_acc, 0);
+            if (hprof) { cudaStreamSynchronize(0); t_up += hnow() - q0; }
         }
+        if (hprof)
+            std::fprintf(stderr, "hcpf_parts[m=%d c=%d]: rms=%.4f down=%.4f up=%.4f\n", m,
+                         combine ? 1 : 0, t_rms, t_down, t_up);
         if (combine) cuda::hc_post_batch(dinj_fused, post_batch, m, H_, 0);
         if (hprof) {
             cudaStreamSynchronize(0);
@@ -3258,17 +3270,27 @@ void GpuModel::apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch,
         const bool wi_bf = is_bf16(hc.inject);
         float* dinj_fused = alloc_f32(m * H_);
         const int kMaxSubM = 640;
+        static const bool hprof2 = std::getenv("XXQ_HC_PROFILE") != nullptr;
+        auto hnow2 = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+        double t_rms2 = 0, t_down2 = 0, t_up2 = 0;
         for (int off = 0; off < m; off += kMaxSubM) {
             const int m_sub = std::min(kMaxSubM, m - off);
+            double q0 = hprof2 ? hnow2() : 0.0;
             cuda::hc_tc_apply_rmsnorm_inject_half(
                 streams_batch + (size_t)off * H_ * D_, post_in + (size_t)off * H_,
                 y_in + (size_t)off * D_, m_sub, tensor_dev_u16(hc.hc_norm),
                 is_bf16(hc.hc_norm), winj, wi_bf, hc_normed16_,
                 dinj_fused + (size_t)off * H_, (float)W_.cfg.rms_norm_eps, 0);
+            if (hprof2) { cudaStreamSynchronize(0); double q1 = hnow2(); t_rms2 += q1 - q0; q0 = q1; }
             cuda::hc_tc_down_silu(hc_normed16_, down_ptr, hc_dm16_, m_sub, hc_fp16_acc, 0);
+            if (hprof2) { cudaStreamSynchronize(0); double q1 = hnow2(); t_down2 += q1 - q0; q0 = q1; }
             cuda::hc_tc_up_mixed(hc_dm16_, up_ptr, hc_normed16_,
                                  mixed_out + (size_t)off * D_, m_sub, hc_fp16_acc, 0);
+            if (hprof2) { cudaStreamSynchronize(0); t_up2 += hnow2() - q0; }
         }
+        if (hprof2)
+            std::fprintf(stderr, "hcap_parts[m=%d]: rms=%.4f down=%.4f up=%.4f\n", m, t_rms2,
+                         t_down2, t_up2);
         cuda::hc_post_batch(dinj_fused, post_out, m, H_, 0);
         return;
     }
@@ -4082,7 +4104,8 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
 }
 
 void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const float* x_batch,
-                                 int m, float* out_batch) {
+                                 int m, float* out_batch, float* streams_apply,
+                                 const float* post_apply) {
     static const bool mprof = std::getenv("XXQ_PREFILL_PROFILE_DETAIL") != nullptr;
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double p_t0 = pnow();
@@ -4162,7 +4185,10 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         alloc_f32((int)(((size_t)total_assign * I + 1) / 2)));
     uint16_t* up_rows = reinterpret_cast<uint16_t*>(
         alloc_f32((int)(((size_t)total_assign * I + 1) / 2)));
-    float* dy_all = alloc_f32((size_t)total_assign * H);
+    float* dy_all = nullptr;
+    void* dy_half = nullptr;
+    if (kv_q8_) dy_half = alloc_f32((size_t)total_assign * H / 2);
+    else dy_all = alloc_f32((size_t)total_assign * H);
 
     // Resolve expert VRAM slots for all routed experts and wait for their H2D (usually already
     // complete from the layer-start preload overlapping attention).
@@ -4343,16 +4369,32 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                             L.down_suh, slot_dev + base,
                                             reinterpret_cast<void*>(a_gate), rows, I, 0);
         if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_pred += x - wt0; wt0 = x; }
-        cuda::moe_preh_gemm_tasks(dn_dev + w.dn_off, w.dn_cnt, 4, I, H,
-                                  exp_cache_dev_, rec_bytes, L.down_trellis, L.down_svh,
-                                  a_gate, dy_all, false, false, 0);
+        if (kv_q8_) {
+            cuda::moe_preh_gemm_tasks(dn_dev + w.dn_off, w.dn_cnt, 4, I, H,
+                                      exp_cache_dev_, rec_bytes, L.down_trellis, L.down_svh,
+                                      a_gate, dy_half, true, true, 0);
+        } else {
+            cuda::moe_preh_gemm_tasks(dn_dev + w.dn_off, w.dn_cnt, 4, I, H,
+                                      exp_cache_dev_, rec_bytes, L.down_trellis, L.down_svh,
+                                      a_gate, dy_all, false, false, 0);
+        }
         if (mprof) { cudaStreamSynchronize(0); w_dn += wnow() - wt0; }
     }
 
     if (mprof) cuda_ok(cudaStreamSynchronize(0), "moepf detail sync");
     double p_t3 = pnow(); p_tasks += p_t3 - p_t2;
-    cuda::moe_weighted_finalize_chunk(dy_all, sel_assign_dev, rw_dev, sdown, sg, out_batch, m, H,
-                                      K, 0);
+    if (streams_apply && post_apply) {
+        cuda::moe_weighted_finalize_apply(kv_q8_ ? dy_half : (void*)dy_all, kv_q8_,
+                                          sel_assign_dev, rw_dev, sdown, sg,
+                                          streams_apply ? nullptr : out_batch, streams_apply,
+                                          post_apply, m, H, K, H_, 0);
+    } else if (kv_q8_) {
+        cuda::moe_weighted_finalize_chunk_half(dy_half, sel_assign_dev, rw_dev, sdown, sg,
+                                               out_batch, m, H, K, 0);
+    } else {
+        cuda::moe_weighted_finalize_chunk(dy_all, sel_assign_dev, rw_dev, sdown, sg, out_batch, m,
+                                          H, K, 0);
+    }
     if (mprof) {
         cuda_ok(cudaStreamSynchronize(0), "moepf detail sync2");
         double p_t4 = pnow();
@@ -4990,16 +5032,15 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 psync(); tp_hc += pnow() - th1p;
                 arena_used_ = keep_end;
                 psync(); double tm0p = pnow();
-                moe_layer_prefill(lw, i, mixed2_all, batch_tokens, mlp_out_all);
+                moe_layer_prefill(lw, i, mixed2_all, batch_tokens, mlp_out_all, batch_streams,
+                                  post2_all);
                 psync(); tp_moe += pnow() - tm0p;
                 if (layer_prefetch && !prefetch_double && bsub == 0 &&
                     i + 1 < cfg.num_hidden_layers)
                     launch_prefetch(i + 1);
                 arena_used_ = keep_end;
-                double tap1 = pnow();
-                cuda::apply_streams_batch(batch_streams, post2_all, mlp_out_all, batch_tokens,
-                                          H_, D_, 0);
-                psync(); tp_apply += pnow() - tap1;
+                // apply_streams is fused into the MoE finalize epilogue above.
+                psync();
                 arena_used_ = persist_end;
             }
             if (i == last_ple_layer && ple_pf_started) {

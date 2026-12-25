@@ -2083,6 +2083,67 @@ __global__ void moe_weighted_finalize_chunk_kernel(const float* __restrict__ dy_
     out[idx] = acc + shared_down[idx] * sg;
 }
 
+__global__ void moe_weighted_finalize_half_kernel(const __half* __restrict__ dy_all,
+                                                  const int32_t* __restrict__ sel_assign,
+                                                  const float* __restrict__ rw,
+                                                  const float* __restrict__ shared_down,
+                                                  const float* __restrict__ shared_logit,
+                                                  float* __restrict__ out, int m, int H, int K) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= m * H) return;
+    const int t = idx / H;
+    const int h = idx - t * H;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        const int ar = sel_assign[(size_t)t * K + k];
+        acc = __fmaf_rn(rw[(size_t)t * K + k], __half2float(dy_all[(size_t)ar * H + h]), acc);
+    }
+    const float sg = sigmoid_d(shared_logit[t]);
+    out[idx] = acc + shared_down[idx] * sg;
+}
+
+template <bool DY_HALF>
+__global__ void moe_finalize_apply_kernel(const void* __restrict__ dy_all,
+                                          const int32_t* __restrict__ sel_assign,
+                                          const float* __restrict__ rw,
+                                          const float* __restrict__ shared_down,
+                                          const float* __restrict__ shared_logit,
+                                          float* __restrict__ out,
+                                          float* __restrict__ streams,
+                                          const float* __restrict__ post, int m, int H, int K,
+                                          int nstreams) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= m * H) return;
+    const int t = idx / H;
+    const int h = idx - t * H;
+    float acc = 0.0f;
+    if constexpr (DY_HALF) {
+        const __half* dy = reinterpret_cast<const __half*>(dy_all);
+        for (int k = 0; k < K; ++k) {
+            const int ar = sel_assign[(size_t)t * K + k];
+            acc = __fmaf_rn(rw[(size_t)t * K + k], __half2float(dy[(size_t)ar * H + h]), acc);
+        }
+    } else {
+        const float* dy = reinterpret_cast<const float*>(dy_all);
+        for (int k = 0; k < K; ++k) {
+            const int ar = sel_assign[(size_t)t * K + k];
+            acc = __fmaf_rn(rw[(size_t)t * K + k], dy[(size_t)ar * H + h], acc);
+        }
+    }
+    const float sg = sigmoid_d(shared_logit[t]);
+    const float y = acc + shared_down[idx] * sg;
+    if (out) out[idx] = y;
+    const float* pr = post + (size_t)t * nstreams;
+    float* sr = streams + (size_t)t * H * nstreams + h;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        if (s < nstreams) {
+            float* sp = sr + (size_t)s * H;
+            *sp = __fmaf_rn(pr[s], y, *sp);
+        }
+    }
+}
+
 inline void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
@@ -2912,6 +2973,34 @@ void moe_weighted_finalize_chunk(const float* dy_all, const int32_t* sel_assign,
     moe_weighted_finalize_chunk_kernel<<<(total + 255) / 256, 256, 0, s>>>(
         dy_all, sel_assign, rw, shared_down, shared_logit, out, m, H, K);
     ck(cudaGetLastError(), "moe_weighted_finalize_chunk");
+}
+
+void moe_weighted_finalize_chunk_half(const void* dy_all_half, const int32_t* sel_assign,
+                                      const float* rw, const float* shared_down,
+                                      const float* shared_logit, float* out, int m, int H, int K,
+                                      cudaStream_t s) {
+    const int total = m * H;
+    moe_weighted_finalize_half_kernel<<<(total + 255) / 256, 256, 0, s>>>(
+        reinterpret_cast<const __half*>(dy_all_half), sel_assign, rw, shared_down, shared_logit,
+        out, m, H, K);
+    ck(cudaGetLastError(), "moe_weighted_finalize_chunk_half");
+}
+
+void moe_weighted_finalize_apply(const void* dy_all, bool dy_half, const int32_t* sel_assign,
+                                 const float* rw, const float* shared_down,
+                                 const float* shared_logit, float* out, float* streams,
+                                 const float* post, int m, int H, int K, int nstreams,
+                                 cudaStream_t s) {
+    const int total = m * H;
+    if (dy_half)
+        moe_finalize_apply_kernel<true><<<(total + 255) / 256, 256, 0, s>>>(
+            dy_all, sel_assign, rw, shared_down, shared_logit, out, streams, post, m, H, K,
+            nstreams);
+    else
+        moe_finalize_apply_kernel<false><<<(total + 255) / 256, 256, 0, s>>>(
+            dy_all, sel_assign, rw, shared_down, shared_logit, out, streams, post, m, H, K,
+            nstreams);
+    ck(cudaGetLastError(), "moe_weighted_finalize_apply");
 }
 
 

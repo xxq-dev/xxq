@@ -166,5 +166,14 @@ void moe_route_batch(const float* logits, int m, int E, int K, int32_t* sel, flo
 void moe_weighted_finalize_chunk(const float* dy_all, const int32_t* sel_assign, const float* rw,
                                  const float* shared_down, const float* shared_logit, float* out,
                                  int m, int H, int K, cudaStream_t s = 0);
+void moe_weighted_finalize_chunk_half(const void* dy_all_half, const int32_t* sel_assign,
+                                      const float* rw, const float* shared_down,
+                                      const float* shared_logit, float* out, int m, int H, int K,
+                                      cudaStream_t s = 0);
+void moe_weighted_finalize_apply(const void* dy_all, bool dy_half, const int32_t* sel_assign,
+                                 const float* rw, const float* shared_down,
+                                 const float* shared_logit, float* out, float* streams,
+                                 const float* post, int m, int H, int K, int nstreams,
+                                 cudaStream_t s = 0);
 
 }  // namespace xxq::cuda

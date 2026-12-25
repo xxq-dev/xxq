@@ -420,7 +420,8 @@ private:
                            int m, int64_t pos0, float* out_batch, bool load_prior_kv,
                            bool force_long = false);
     void moe_layer_prefill(const LayerWeights& lw, int layer_idx, const float* x_batch, int m,
-                           float* out_batch);
+                           float* out_batch, float* streams_apply = nullptr,
+                           const float* post_apply = nullptr);
     void ensure_prefill_kv(int64_t tokens);
     void free_prefill_kv();
     void resize_expert_cache(int new_slots);
