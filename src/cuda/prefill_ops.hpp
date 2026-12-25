@@ -73,6 +73,9 @@ void gdn_recurrence_chunk_exact(const float* conv_out, const float* g, const flo
 void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* beta, uint16_t* state,
                           float* core_out, int m, int nk, int nv, int kd, int vd,
                           cudaStream_t s = 0);
+void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float* beta,
+                             uint16_t* state, float* core_out, int m, int nk, int nv, int kd,
+                             int vd, cudaStream_t s = 0);
 
 // MTP probe helpers: flattened RMSNorm (optional early half-round of normalized x) and broadcast add.
 void mtp_norm_flat(const float* x, const void* w, bool w_bf16, float* y, int dim, float eps,

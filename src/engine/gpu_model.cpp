@@ -3328,7 +3328,14 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     if (gprof) cudaStreamSynchronize(0);
     double gt2 = gnow();
     float* core = alloc_f32(m * zn);
-    cuda::gdn_recurrence_chunk(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
+    static const bool gdn_wy_on = []() {
+        const char* e = std::getenv("XXQ_GDN_WY");
+        return !(e && std::atoi(e) == 0);
+    }();
+    if (kv_q8_ && gdn_wy_on && m >= 256)
+        cuda::gdn_recurrence_chunk_wy(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
+    else
+        cuda::gdn_recurrence_chunk(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd, 0);
     if (gprof) cudaStreamSynchronize(0);
     double gt3 = gnow();
     float* norm_half = alloc_f32(m * zn);

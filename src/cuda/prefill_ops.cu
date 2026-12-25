@@ -3803,7 +3803,544 @@ void hc_tc_up_mixed(const void* dm16, const void* up16, const void* normed16, fl
             reinterpret_cast<const half*>(dm16), reinterpret_cast<const half*>(up16),
             reinterpret_cast<const half*>(normed16), mixed, m, 2048);
     }
+
     ck(cudaGetLastError(), "hc_tc_up_mixed");
+}
+
+// -----------------------------------------------------------------------------
+// Chunkwise WY GDN recurrence (default Q8 path; exact v4 remains for FP16 parity).
+// One block per value head processes 64-token chunks sequentially, keeping the transposed
+// state S_T[V=128][K=128] in shared FP16 and using mma.m16n8k16 for all matrix products.
+// -----------------------------------------------------------------------------
+namespace wy_impl {
+
+__device__ __forceinline__ int swz(int row, int col, int width) {
+    const int c8 = (col >> 3) ^ (row & 7);
+    return row * width + (c8 << 3) + (col & 7);
+}
+
+// acc[NT][4] += A[M16,K] * B[N=NT*8,K]^T (row-major A and B, FP16, FP32 accum).
+template <int NT>
+__device__ __forceinline__ void gemm_m16(const half* __restrict__ A, int lda,
+                                         const half* __restrict__ B, int ldb, int K,
+                                         int mrow_base, int n_base, float acc[NT][4]) {
+    const int lane = (int)threadIdx.x & 31;
+    const int ksteps = K >> 4;
+#pragma unroll
+    for (int ks = 0; ks < ksteps; ++ks) {
+        uint32_t a[4];
+        const int ar = mrow_base + (lane & 15);
+        const int ac = ((ks << 1) + (lane >> 4)) ^ (ar & 7);
+        hc_tc_impl::ldmatrix_x4(a[0], a[1], a[2], a[3],
+                                hc_tc_impl::smem_u32(&A[ar * lda + (ac << 3)]));
+#pragma unroll
+        for (int p = 0; p < NT / 2; ++p) {
+            uint32_t r0, r1, r2, r3;
+            const int nr = n_base + p * 16 + ((lane >> 4) << 3) + (lane & 7);
+            const int nc = ((ks << 1) + ((lane >> 3) & 1)) ^ (nr & 7);
+            hc_tc_impl::ldmatrix_x4(r0, r1, r2, r3,
+                                    hc_tc_impl::smem_u32(&B[nr * ldb + (nc << 3)]));
+            uint32_t b0[2] = {r0, r1};
+            uint32_t b1[2] = {r2, r3};
+            hc_tc_impl::mma_m16n8k16_f32(acc[p * 2 + 0], a, b0);
+            hc_tc_impl::mma_m16n8k16_f32(acc[p * 2 + 1], a, b1);
+        }
+    }
+}
+
+// 16x16 block product C = A * B on row-major float matrices with row stride 64.
+__device__ __forceinline__ float dot16_ff(const float* __restrict__ A, int a_row, int a_col,
+                                          const float* __restrict__ B, int b_row, int b_col) {
+    const float* ar = A + a_row * 64 + a_col;
+    const float* bc = B + b_row * 64 + b_col;
+    const float4* a4 = reinterpret_cast<const float4*>(ar);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float4 av = a4[k];
+        const int kk = k * 4;
+        a0 = fmaf(av.x, bc[(kk + 0) * 64], a0);
+        a1 = fmaf(av.y, bc[(kk + 1) * 64], a1);
+        a2 = fmaf(av.z, bc[(kk + 2) * 64], a2);
+        a3 = fmaf(av.w, bc[(kk + 3) * 64], a3);
+    }
+    return (a0 + a1) + (a2 + a3);
+}
+
+// 16x16 block product where B is a contiguous row-major 16x16 float block.
+__device__ __forceinline__ float dot16_fb(const float* __restrict__ A, int a_row, int a_col,
+                                          const float* __restrict__ Bblk, int m, int n) {
+    const float* ar = A + (a_row + m) * 64 + a_col;
+    const float4* a4 = reinterpret_cast<const float4*>(ar);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float4 av = a4[k];
+        const int kk = k * 4;
+        a0 = fmaf(av.x, Bblk[(kk + 0) * 16 + n], a0);
+        a1 = fmaf(av.y, Bblk[(kk + 1) * 16 + n], a1);
+        a2 = fmaf(av.z, Bblk[(kk + 2) * 16 + n], a2);
+        a3 = fmaf(av.w, Bblk[(kk + 3) * 16 + n], a3);
+    }
+    return (a0 + a1) + (a2 + a3);
+}
+
+// Coalesced float4 load of a [64][128] tile from conv_out into half swizzled-width-128.
+// One warp per 8 rows; each lane loads 4 consecutive channels.
+__device__ __forceinline__ void load_tile_sw128(const float* __restrict__ src, int row_stride,
+                                                int col_off, int nreal,
+                                                half* __restrict__ dst) {
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    float4 v[8];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int row = warp * 8 + u;
+        if (row < nreal) {
+            v[u] = *reinterpret_cast<const float4*>(src + (size_t)row * row_stride + col_off +
+                                                    lane * 4);
+        } else {
+            v[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const int row = warp * 8 + u;
+        half2* p = reinterpret_cast<half2*>(&dst[swz(row, lane * 4, 128)]);
+        p[0] = __float22half2_rn(make_float2(v[u].x, v[u].y));
+        p[1] = __float22half2_rn(make_float2(v[u].z, v[u].w));
+    }
+}
+
+__device__ __forceinline__ void load_v_bv(const float* __restrict__ src, int row_stride,
+                                          int col_off, const float* __restrict__ shB, int nreal,
+                                          half* __restrict__ dst) {
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int v_sub = lane & 7;
+    const int jp = (lane >> 3) & 3;
+    for (int tb = 0; tb < 16; tb += 4) {
+        float f0[4], f1[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int t = tb + u;
+            const int jc = t & 7;
+            const int vh = warp + 8 * (t >> 3);
+            const int v = vh * 8 + v_sub;
+            const int j0 = jc * 8 + jp * 2;
+            f0[u] = (j0 < nreal)
+                ? src[(size_t)j0 * row_stride + col_off + v] : 0.0f;
+            f1[u] = (j0 + 1 < nreal)
+                ? src[(size_t)(j0 + 1) * row_stride + col_off + v] : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int t = tb + u;
+            const int jc = t & 7;
+            const int vh = warp + 8 * (t >> 3);
+            const int v = vh * 8 + v_sub;
+            const int j0 = jc * 8 + jp * 2;
+            const half2 h = __floats2half2_rn(shB[j0] * f0[u], shB[j0 + 1] * f1[u]);
+            *reinterpret_cast<half2*>(&dst[swz(v, j0, 64)]) = h;
+        }
+    }
+}
+
+// Chunkwise WY GDN recurrence, C=64, 256 threads (8 warps).
+// Shared layout (97 KB):
+//   S      [128][128] half sw128 (transposed state S_T[v][k])             32 KB
+//   regionK [64][128] half sw128 (K)                                      16 KB
+//   regionA float L/A' -> half B_K -> half B_V -> half Vnew [128][64] sw64 16 KB
+//   regionB float T    -> half W   -> half Q   [64][128] sw128             16 KB
+//   regionC float blk  -> half T (8KB) / Lh (8KB) -> half KT [128][64] sw64 16 KB
+//   scalars cum[64], D[64], beta[64], g[64]                                 1 KB
+// Buffer lifecycle per chunk:
+//   regionK: K (kept for the entire chunk)
+//   regionA: A'(float, diag set to 1) -> B_K -> B_V -> Vnew
+//   regionB: T(float) -> W -> Q
+//   regionC: inversion scratch -> T(half, lower 8KB) -> Lh(half, overwrites T) -> KT
+__global__ __launch_bounds__(256, 1)
+void gdn_recurrence_chunk_wy_kernel(const float* __restrict__ conv_out,
+                                    const float* __restrict__ g,
+                                    const float* __restrict__ beta,
+                                    uint16_t* __restrict__ state,
+                                    float* __restrict__ core_out, int m, int nk, int nv,
+                                    int kd, int vd) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    half* S = reinterpret_cast<half*>(smem_raw);
+    half* regionK = S + 16384;
+    half* regionA = regionK + 8192;
+    half* regionB = regionA + 8192;
+    half* regionC = regionB + 8192;
+    float* shCum = reinterpret_cast<float*>(regionC + 8192);
+    float* shD = shCum + 64;
+    float* shB = shD + 64;
+    float* shG = shB + 64;
+    float* shBD = shG + 64;
+    float* shKS = shBD + 64;
+    float* shWarp = shKS + 64;
+
+    const int vh = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int warp_m = warp >> 1;   // 0..3
+    const int warp_n = warp & 1;    // 0..1
+    const int g_lane = lane >> 2, t_lane = lane & 3;
+    const int group = nv / nk;
+    const int kh = vh / group;
+    const int kdim = nk * kd;
+    const int channels = 2 * kdim + nv * vd;
+    const int zn = nv * vd;
+    const int qoff = kh * kd;
+    const int koff = kdim + kh * kd;
+    const int voff = 2 * kdim + vh * vd;
+    const float scale = 1.0f / sqrtf(128.0f);
+
+    // load transposed state [vh][k][v] -> S[v][k] swizzled width 128
+    for (int idx = tid; idx < 128 * 128; idx += 256) {
+        const int v = idx >> 7, k = idx & 127;
+        S[swz(v, k, 128)] = __ushort_as_half(state[(size_t)vh * 16384 + (size_t)k * 128 + v]);
+    }
+    __syncthreads();
+
+    for (int t0 = 0; t0 < m; t0 += 64) {
+        const int nreal = min(64, m - t0);
+        // load K [64][128] sw128 into regionK (coalesced float4)
+        load_tile_sw128(conv_out + (size_t)t0 * channels, channels, koff, nreal, regionK);
+        if (tid < 64) {
+            const bool ok = tid < nreal;
+            shG[tid] = ok ? g[(size_t)(t0 + tid) * nv + vh] : 0.0f;
+            shB[tid] = ok ? beta[(size_t)(t0 + tid) * nv + vh] : 0.0f;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int l = tid;
+            float a = shG[2 * l];
+            float b = shG[2 * l + 1];
+            // inclusive scan of pair sums using warp shuffle (lane l holds sum of 2l,2l+1)
+            float pair = a + b;
+            float incl = pair;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const float y = __shfl_up_sync(0xffffffffu, incl, off);
+                if (l >= off) incl += y;
+            }
+            const float base = incl - pair;  // sum of all pairs before lane l
+            const float ca = base + a;
+            const float cb = base + pair;
+            shCum[2 * l] = ca;
+            shCum[2 * l + 1] = cb;
+            shD[2 * l] = __expf(ca);
+            shD[2 * l + 1] = __expf(cb);
+        }
+        __syncthreads();
+        if (tid < 64) shBD[tid] = shB[tid] * shD[tid];
+
+        // A'_{ij} = b_i (k_i . k_j) exp(cum_i - cum_j) for j<i -> float regionA [64][64]
+        {
+            float acc[4][4] = {};
+            gemm_m16<4>(regionK, 128, regionK, 128, 128, warp_m * 16, warp_n * 32, acc);
+            const int r0 = warp_m * 16 + g_lane, r1 = r0 + 8;
+            float* Ap = reinterpret_cast<float*>(regionA);
+            for (int ni = 0; ni < 4; ++ni) {
+                const int c0 = warp_n * 32 + ni * 8 + t_lane * 2;
+                for (int e = 0; e < 4; ++e) {
+                    const int row = (e < 2) ? r0 : r1;
+                    const int col = c0 + (e & 1);
+                    float v = acc[ni][e];
+                    if (col < row) v *= shB[row] * __expf(shCum[row] - shCum[col]);
+                    else v = 0.0f;
+                    Ap[row * 64 + col] = v;
+                }
+            }
+        }
+        __syncthreads();
+        float* Lf = reinterpret_cast<float*>(regionA);
+        float* Tf = reinterpret_cast<float*>(regionB);
+        float* Sf = reinterpret_cast<float*>(regionC);
+        // L = I + A' (diagonal identity) and zero T buffer.
+        for (int idx = tid; idx < 64 * 64; idx += 256) {
+            const int r = idx >> 6, c = idx & 63;
+            if (r == c) Lf[idx] = 1.0f;
+            Tf[idx] = 0.0f;
+        }
+        if (tid < 64) shKS[tid] = __expf(shCum[63] - shCum[tid]);
+        __syncthreads();
+
+        // Blocked inversion of unit lower triangular L (4x4 blocks of 16x16), float.
+        // Diagonal 16x16 inverse blocks: threads 0..63 (2 full warps), one column each.
+        // Branchless formulation: tc[j]=0 for j<col automatically contributes zero.
+        if (tid < 64) {
+            const int blk = tid >> 4;
+            const int col = tid & 15;
+            const float* arow0 = Lf + blk * 16 * 64 + blk * 16;
+            float tc[16];
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; j += 4) {
+                    if (j + 0 < r) a0 = fmaf(arow0[r * 64 + j + 0], tc[j + 0], a0);
+                    if (j + 1 < r) a1 = fmaf(arow0[r * 64 + j + 1], tc[j + 1], a1);
+                    if (j + 2 < r) a2 = fmaf(arow0[r * 64 + j + 2], tc[j + 2], a2);
+                    if (j + 3 < r) a3 = fmaf(arow0[r * 64 + j + 3], tc[j + 3], a3);
+                }
+                const float sum = -((a0 + a1) + (a2 + a3));
+                tc[r] = (r == col) ? 1.0f : ((r < col) ? 0.0f : sum);
+            }
+#pragma unroll
+            for (int r = 0; r < 16; ++r)
+                Tf[(blk * 16 + r) * 64 + blk * 16 + col] = tc[r];
+        }
+        __syncthreads();
+
+        // Off-diagonal blocks: 256 threads, each computes one (m,n) element of each 16x16 block.
+        const int bm = tid >> 4, bn = tid & 15;
+        {
+            // Stage 1: X10=L10*T00, X21=L21*T11, X32=L32*T22 -> Sf blocks 0,1,2
+            Sf[0 * 256 + bm * 16 + bn] = dot16_ff(Lf, 16 + bm, 0, Tf, 0, bn);
+            Sf[1 * 256 + bm * 16 + bn] = dot16_ff(Lf, 32 + bm, 16, Tf, 16, 16 + bn);
+            Sf[2 * 256 + bm * 16 + bn] = dot16_ff(Lf, 48 + bm, 32, Tf, 32, 32 + bn);
+        }
+        __syncthreads();
+        {
+            // Stage 2: T10=-T11*X10, T21=-T22*X21, T32=-T33*X32
+            Tf[(16 + bm) * 64 + 0 + bn] =
+                -dot16_fb(Tf, 16 + bm, 16, Sf + 0 * 256, 0, bn);
+            Tf[(32 + bm) * 64 + 16 + bn] =
+                -dot16_fb(Tf, 32 + bm, 32, Sf + 1 * 256, 0, bn);
+            Tf[(48 + bm) * 64 + 32 + bn] =
+                -dot16_fb(Tf, 48 + bm, 48, Sf + 2 * 256, 0, bn);
+        }
+        __syncthreads();
+        {
+            // Stage 3: Y20 = L20*T00 + L21*T10
+            const float y = dot16_ff(Lf, 32 + bm, 0, Tf, 0, bn) +
+                            dot16_ff(Lf, 32 + bm, 16, Tf, 16, bn);
+            Sf[0 * 256 + bm * 16 + bn] = y;
+        }
+        __syncthreads();
+        {
+            // Stage 4: T20 = -T22 * Y20
+            Tf[(32 + bm) * 64 + 0 + bn] =
+                -dot16_fb(Tf, 32 + bm, 32, Sf + 0 * 256, 0, bn);
+        }
+        __syncthreads();
+        {
+            // Stage 5: Y30 = L30*T00 + L31*T10 + L32*T20
+            //          Y31 = L31*T11 + L32*T21
+            const float y30 = dot16_ff(Lf, 48 + bm, 0, Tf, 0, bn) +
+                              dot16_ff(Lf, 48 + bm, 16, Tf, 16, bn) +
+                              dot16_ff(Lf, 48 + bm, 32, Tf, 32, bn);
+            const float y31 = dot16_ff(Lf, 48 + bm, 16, Tf, 16, 16 + bn) +
+                              dot16_ff(Lf, 48 + bm, 32, Tf, 32, 16 + bn);
+            Sf[0 * 256 + bm * 16 + bn] = y30;
+            Sf[1 * 256 + bm * 16 + bn] = y31;
+        }
+        __syncthreads();
+        {
+            // Stage 6: T30 = -T33*Y30, T31 = -T33*Y31
+            Tf[(48 + bm) * 64 + 0 + bn] =
+                -dot16_fb(Tf, 48 + bm, 48, Sf + 0 * 256, 0, bn);
+            Tf[(48 + bm) * 64 + 16 + bn] =
+                -dot16_fb(Tf, 48 + bm, 48, Sf + 1 * 256, 0, bn);
+        }
+        __syncthreads();
+
+        // Convert T float -> half sw64 into regionC (lower 8 KB). regionC scratch no longer needed.
+        {
+            half* Th = regionC;
+            for (int idx = tid; idx < 64 * 64; idx += 256) {
+                const int r = idx >> 6, c = idx & 63;
+                Th[swz(r, c, 64)] = __float2half_rn(Tf[r * 64 + c]);
+            }
+        }
+        __syncthreads();
+
+        // Build B_K [128][64] sw64 into regionA (overwrites L): Bk[k][j] = b_j D_j K[j][k]
+        {
+            const int k = tid >> 1;
+            const int jbase = (tid & 1) * 32;
+            for (int p = 0; p < 16; ++p) {
+                const int j = jbase + 2 * p;
+                const float k0 = __half2float(regionK[swz(j, k, 128)]);
+                const float k1 = __half2float(regionK[swz(j + 1, k, 128)]);
+                const half2 h = __floats2half2_rn(shBD[j] * k0, shBD[j + 1] * k1);
+                *reinterpret_cast<half2*>(&regionA[swz(k, j, 64)]) = h;
+            }
+        }
+        __syncthreads();
+
+        const half* Th = regionC;
+        // W = T * B_K -> regionB [64][128] sw128
+        {
+            float acc[8][4] = {};
+            gemm_m16<8>(Th, 64, regionA, 64, 64, warp_m * 16, warp_n * 64, acc);
+            const int r0 = warp_m * 16 + g_lane, r1 = r0 + 8;
+            for (int ni = 0; ni < 8; ++ni) {
+                const int c0 = warp_n * 64 + ni * 8 + t_lane * 2;
+                for (int e = 0; e < 4; ++e) {
+                    const int row = (e < 2) ? r0 : r1;
+                    const int col = c0 + (e & 1);
+                    regionB[swz(row, col, 128)] = __float2half_rn(acc[ni][e]);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Build B_V [128][64] sw64 into regionA (overwrites B_K), coalesced global reads.
+        load_v_bv(conv_out + (size_t)t0 * channels, channels, voff, shB, nreal, regionA);
+        __syncthreads();
+
+        // Vnew_T[v][i] = -S_T W^T + B_V T^T (fused) -> regionA (overwrites B_V after barrier)
+        {
+            float tmp[2][4][4];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int mt = warp_m * 2 + mi;
+                float acc[4][4] = {};
+                gemm_m16<4>(S, 128, regionB, 128, 128, mt * 16, warp_n * 32, acc);
+                float acc2[4][4] = {};
+                gemm_m16<4>(regionA, 64, Th, 64, 64, mt * 16, warp_n * 32, acc2);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        tmp[mi][ni][e] = acc2[ni][e] - acc[ni][e];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int mt = warp_m * 2 + mi;
+                const int rr0 = mt * 16 + g_lane, rr1 = rr0 + 8;
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int c0 = warp_n * 32 + ni * 8 + t_lane * 2;
+                    for (int e = 0; e < 4; ++e) {
+                        const int row = (e < 2) ? rr0 : rr1;
+                        const int col = c0 + (e & 1);
+                        regionA[swz(row, col, 64)] = __float2half_rn(tmp[mi][ni][e]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // Reload Q into regionB [64][128] sw128; regionK still holds K.
+        load_tile_sw128(conv_out + (size_t)t0 * channels, channels, qoff, nreal, regionB);
+        __syncthreads();
+
+        // L_{ij} = exp(cum_i-cum_j) * (q_i . k_j) for j <= i -> half regionC [64][64] sw64
+        {
+            float acc[4][4] = {};
+            gemm_m16<4>(regionB, 128, regionK, 128, 128, warp_m * 16, warp_n * 32, acc);
+            const int r0 = warp_m * 16 + g_lane, r1 = r0 + 8;
+            for (int ni = 0; ni < 4; ++ni) {
+                const int c0 = warp_n * 32 + ni * 8 + t_lane * 2;
+                for (int e = 0; e < 4; ++e) {
+                    const int row = (e < 2) ? r0 : r1;
+                    const int col = c0 + (e & 1);
+                    float v = acc[ni][e];
+                    if (col <= row) v *= __expf(shCum[row] - shCum[col]);
+                    else v = 0.0f;
+                    regionC[swz(row, col, 64)] = __float2half_rn(v);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Output y = D_i*(Q * S) + L * Vnew -> bf16-truncated core_out * scale
+        {
+            float acc[8][4] = {};
+            gemm_m16<8>(regionB, 128, S, 128, 128, warp_m * 16, warp_n * 64, acc);
+            const int r0 = warp_m * 16 + g_lane, r1 = r0 + 8;
+            const float d0 = shD[r0], d1 = shD[r1];
+            for (int ni = 0; ni < 8; ++ni) {
+                acc[ni][0] *= d0; acc[ni][1] *= d0;
+                acc[ni][2] *= d1; acc[ni][3] *= d1;
+            }
+            gemm_m16<8>(regionC, 64, regionA, 64, 64, warp_m * 16, warp_n * 64, acc);
+            for (int ni = 0; ni < 8; ++ni) {
+                const int c0 = warp_n * 64 + ni * 8 + t_lane * 2;
+                for (int e = 0; e < 4; ++e) {
+                    const int row = (e < 2) ? r0 : r1;
+                    if (row >= nreal) continue;
+                    const int col = c0 + (e & 1);
+                    const float o = acc[ni][e] * scale;
+                    core_out[(size_t)(t0 + row) * zn + (size_t)vh * 128 + col] =
+                        __uint_as_float(__float_as_uint(o) & 0xffff0000u);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Build KT [128][64] sw64 into regionC (overwrites Lh): KT[k][j] = Kscale_j*K[j][k]
+        {
+            const int k = tid >> 1;
+            const int jbase = (tid & 1) * 32;
+            for (int p = 0; p < 16; ++p) {
+                const int j = jbase + 2 * p;
+                const float k0 = __half2float(regionK[swz(j, k, 128)]);
+                const float k1 = __half2float(regionK[swz(j + 1, k, 128)]);
+                const half2 h = __floats2half2_rn(shKS[j] * k0, shKS[j + 1] * k1);
+                *reinterpret_cast<half2*>(&regionC[swz(k, j, 64)]) = h;
+            }
+        }
+        __syncthreads();
+
+        // S_T_new = D_last * S_T + Vnew_T * KT (M=V128,N=K128,K=C64)
+        const float dlast = shD[63];
+        for (int mi = 0; mi < 2; ++mi) {
+            const int mt = warp_m * 2 + mi;
+            float acc[8][4] = {};
+            gemm_m16<8>(regionA, 64, regionC, 64, 64, mt * 16, warp_n * 64, acc);
+            const int r0 = mt * 16 + g_lane, r1 = r0 + 8;
+            for (int ni = 0; ni < 8; ++ni) {
+                const int c0 = warp_n * 64 + ni * 8 + t_lane * 2;
+                for (int e = 0; e < 4; ++e) {
+                    const int row = (e < 2) ? r0 : r1;
+                    const int col = c0 + (e & 1);
+                    const int off = swz(row, col, 128);
+                    const float old = __half2float(S[off]);
+                    S[off] = __float2half_rn(dlast * old + acc[ni][e]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    // store transposed state back [k][v] per value head
+    for (int idx = tid; idx < 128 * 128; idx += 256) {
+        const int v = idx >> 7, k = idx & 127;
+        state[(size_t)vh * 16384 + (size_t)k * 128 + v] = __half_as_ushort(S[swz(v, k, 128)]);
+    }
+}
+
+}  // namespace wy_impl
+
+void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float* beta,
+                             uint16_t* state, float* core_out, int m, int nk, int nv, int kd,
+                             int vd, cudaStream_t s) {
+    if (m <= 0) return;
+    if (kd != 128 || vd != 128) {
+        gdn_recurrence_chunk(conv_out, g, beta, state, core_out, m, nk, nv, kd, vd, s);
+        return;
+    }
+    static bool attr_set = false;
+    if (!attr_set) {
+        ck(cudaFuncSetAttribute(wy_impl::gdn_recurrence_chunk_wy_kernel,
+                                cudaFuncAttributePreferredSharedMemoryCarveout, 100),
+           "wy carveout");
+        ck(cudaFuncSetAttribute(wy_impl::gdn_recurrence_chunk_wy_kernel,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, 101376),
+           "wy max smem");
+        attr_set = true;
+    }
+    constexpr int kSmem = 128 * 128 * 2 + 4 * 128 * 64 * 2 + (6 * 64 + 2) * 4;
+    gdn_norm_qk_kernel<<<dim3(m, nk, 1), 64, 0, s>>>(
+        const_cast<float*>(conv_out), m, nk, nv, kd);
+    wy_impl::gdn_recurrence_chunk_wy_kernel<<<nv, 256, kSmem, s>>>(
+        conv_out, g, beta, state, core_out, m, nk, nv, kd, vd);
+    ck(cudaGetLastError(), "gdn_recurrence_chunk_wy");
 }
 
 }  // namespace xxq::cuda
