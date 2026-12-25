@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <unordered_map>
 #include <unordered_set>
 #include <stdexcept>
 
@@ -530,13 +531,27 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo auto expert cache");
         const size_t reserve = 128ull << 20;
-        const size_t avail = (free_b > reserve) ? (free_b - reserve) : 0;
+        const bool vcache_off = std::getenv("XXQ_NO_VISION") ||
+            (std::getenv("XXQ_VISION_CACHE") && std::atoi(std::getenv("XXQ_VISION_CACHE")) == 0);
+        size_t vision_reserve = 0;
+        if (W_.source.has_section("vision") && !vcache_off) {
+            vision_reserve = vision::vision_weight_cache_bytes() +
+                vision::make_vision_activation_layout(32, 32).total;
+        }
+        const size_t avail = (free_b > reserve + vision_reserve)
+            ? (free_b - reserve - vision_reserve) : 0;
         const int max_keys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
         int auto_slots = (int)(avail / (size_t)exp_record_size_);
         auto_slots = std::max(256, std::min(auto_slots, max_keys));
         exp_slots_ = auto_slots;
-        log_info("auto expert cache slots=%d (free=%.0f MiB, reserve=128 MiB)",
-                 exp_slots_, free_b / (1024.0 * 1024.0));
+        if (vision_reserve > 0)
+            log_info("auto expert cache slots=%d (free=%.0f MiB, reserve=128 MiB, "
+                     "vision_reserve=%.0f MiB)",
+                     exp_slots_, free_b / (1024.0 * 1024.0),
+                     vision_reserve / (1024.0 * 1024.0));
+        else
+            log_info("auto expert cache slots=%d (free=%.0f MiB, reserve=128 MiB)",
+                     exp_slots_, free_b / (1024.0 * 1024.0));
     }
     exp_slots_ = std::max(1, exp_slots_);
     if (exp_slots_ < (int)W_.cfg.num_experts) {
@@ -677,10 +692,13 @@ GpuModel::~GpuModel() {
     if (ple_pf_thread_.joinable()) ple_pf_thread_.join();
     if (ple_pf_buf_) { ::free(ple_pf_buf_); ple_pf_buf_ = nullptr; }
     if (exp_prefetch_thread_.joinable()) exp_prefetch_thread_.join();
+    if (vision_ws_) { cudaFree(vision_ws_); vision_ws_ = nullptr; }
+    if (vision_weight_cache_) { cudaFree(vision_weight_cache_); vision_weight_cache_ = nullptr; }
     if (exp_prefetch_buf_) {
         if (exp_prefetch_pinned_) cudaFreeHost(exp_prefetch_buf_);
         else free(exp_prefetch_buf_);
     }
+    if (exp_prefetch_buf2_) cudaFreeHost(exp_prefetch_buf2_);
     if (exp_prefetch_bounce_) free(exp_prefetch_bounce_);
     if (demote_buf_a_) cudaFreeHost(demote_buf_a_);
     if (demote_buf_b_) cudaFreeHost(demote_buf_b_);
@@ -944,9 +962,9 @@ void GpuModel::load_expert_record(uint8_t* dst, int layer, int expert, bool use_
             return;
         }
     }
-    if (exp_prefetch_buf_ && exp_prefetch_ready_layer_ == layer) {
+    if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) {
         const size_t rec = (size_t)exp_record_size_;
-        std::memcpy(dst, exp_prefetch_buf_ + (size_t)expert * rec, rec);
+        std::memcpy(dst, exp_prefetch_ready_buf_ + (size_t)expert * rec, rec);
         return;
     }
     const ExpertBlock& b = W_.source.expert_block(layer, expert);
@@ -996,7 +1014,7 @@ void GpuModel::load_expert_record(uint8_t* dst, int layer, int expert, bool use_
     }
 }
 
-void GpuModel::prefetch_expert_layer_host(int layer) {
+void GpuModel::prefetch_expert_layer_host(int layer, uint8_t* dst_buf) {
     const int E = W_.cfg.num_experts;
     const size_t rec = (size_t)exp_record_size_;
     uint8_t* bounced = exp_prefetch_bounce_;
@@ -1011,7 +1029,8 @@ void GpuModel::prefetch_expert_layer_host(int layer) {
     std::vector<LayerReq> meta((size_t)E);
     std::vector<int> order;
     order.reserve((size_t)E);
-    const bool allow_skip = (ram_slots_ > 0 && !prefill_ram_fill_);
+    const bool odirect = using_odirect();
+    const bool allow_skip = (ram_slots_ > 0 && ram_pinned_ && !prefill_ram_fill_);
     for (int e = 0; e < E; ++e) {
         if (allow_skip) {
             const int key = layer * E + e;
@@ -1019,14 +1038,23 @@ void GpuModel::prefetch_expert_layer_host(int layer) {
         }
         const ExpertBlock& b = W_.source.expert_block(layer, e);
         if (b.bytes == 0) throw std::runtime_error("prefetch expert source missing");
-        if (b.file < 0 || b.file >= (int)odirect_fds_.size() ||
-            odirect_fds_[(size_t)b.file] < 0)
-            throw std::runtime_error("prefetch O_DIRECT fd missing");
-        const uint64_t lo = b.offset & ~(uint64_t)4095;
-        const uint64_t hi = (b.offset + b.bytes + 4095) & ~(uint64_t)4095;
-        if (hi > W_.source.file_size(b.file))
-            throw std::runtime_error("prefetch block exceeds source file");
-        meta[(size_t)e] = {lo, b.offset - lo, (uint32_t)(hi - lo), (uint32_t)b.bytes, b.file, e};
+        if (odirect) {
+            if (b.file < 0 || b.file >= (int)odirect_fds_.size() ||
+                odirect_fds_[(size_t)b.file] < 0)
+                throw std::runtime_error("prefetch O_DIRECT fd missing");
+            const uint64_t lo = b.offset & ~(uint64_t)4095;
+            const uint64_t hi = (b.offset + b.bytes + 4095) & ~(uint64_t)4095;
+            if (hi > W_.source.file_size(b.file))
+                throw std::runtime_error("prefetch block exceeds source file");
+            meta[(size_t)e] = {lo, b.offset - lo, (uint32_t)(hi - lo), (uint32_t)b.bytes,
+                               b.file, e};
+        } else {
+            if (b.file < 0 || b.file >= W_.source.source_file_count())
+                throw std::runtime_error("prefetch buffered fd missing");
+            if (b.offset + b.bytes > W_.source.file_size(b.file))
+                throw std::runtime_error("prefetch block exceeds source file");
+            meta[(size_t)e] = {b.offset, 0, (uint32_t)b.bytes, (uint32_t)b.bytes, b.file, e};
+        }
         order.push_back(e);
     }
     const int N = (int)order.size();
@@ -1064,7 +1092,9 @@ void GpuModel::prefetch_expert_layer_host(int layer) {
                     if (!sqe) break;
                     const int e = order[(size_t)next_i];
                     const LayerReq& r = meta[(size_t)e];
-                    io_uring_prep_read(sqe, odirect_fds_[(size_t)r.file], slots[(size_t)slot],
+                    const int rfd = odirect ? odirect_fds_[(size_t)r.file]
+                                            : W_.source.file_fd(r.file);
+                    io_uring_prep_read(sqe, rfd, slots[(size_t)slot],
                                        r.len, (off_t)r.lo);
                     io_uring_sqe_set_data64(sqe, (uint64_t)slot);
                     state[slot].expert = e;
@@ -1093,7 +1123,7 @@ void GpuModel::prefetch_expert_layer_host(int layer) {
                         bad = true; err = "prefetch short O_DIRECT read";
                         break;
                     }
-                    W_.source.remap_expert_block(exp_prefetch_buf_ + (size_t)e * rec,
+                    W_.source.remap_expert_block(dst_buf + (size_t)e * rec,
                                                  slots[(size_t)slot] + r.src_rel);
                     state[slot].expert = -1;
                     --inflight;
@@ -1113,7 +1143,7 @@ void GpuModel::prefetch_expert_layer_host(int layer) {
     for (int e : order) {
         const LayerReq& r = meta[(size_t)e];
         size_t got = 0;
-        const int fd = odirect_fds_[(size_t)r.file];
+        const int fd = odirect ? odirect_fds_[(size_t)r.file] : W_.source.file_fd(r.file);
         while (got < r.len) {
             ssize_t rd = ::pread(fd, bounced + got, r.len - got, (off_t)(r.lo + got));
             if (rd < 0) {
@@ -1123,7 +1153,7 @@ void GpuModel::prefetch_expert_layer_host(int layer) {
             if (rd == 0) throw std::runtime_error("prefetch short read");
             got += (size_t)rd;
         }
-        W_.source.remap_expert_block(exp_prefetch_buf_ + (size_t)e * rec,
+        W_.source.remap_expert_block(dst_buf + (size_t)e * rec,
                                      bounced + r.src_rel);
     }
 }
@@ -1143,7 +1173,7 @@ void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K
         const int midx = layer * E + e;
         if (midx >= 0 && midx < (int)exp_map_.size() && exp_map_[(size_t)midx] >= 0) continue;
         if (!ram_map_.empty() && midx < (int)ram_map_.size() && ram_map_[(size_t)midx] >= 0) continue;
-        if (exp_prefetch_buf_ && exp_prefetch_ready_layer_ == layer) continue;
+        if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) continue;
         bool dup = false;
         for (int i = 0; i < nreq; ++i)
             if (exp_stage_meta_[i].layer == layer && exp_stage_meta_[i].expert == e) dup = true;
@@ -1586,11 +1616,11 @@ void GpuModel::fill_hot_ram_from_prefetch(int layer, bool do_select) {
     if (!ram_pinned_ || ram_slots_ <= 0 || prefill_admit_done_.size() <= (size_t)layer)
         return;
     if (do_select) select_prefill_admit(layer);
-    if (!exp_prefetch_buf_ || exp_prefetch_ready_layer_ != layer) return;
+    if (!exp_prefetch_ready_buf_ || exp_prefetch_ready_layer_ != layer) return;
     const int E = W_.cfg.num_experts;
     const size_t rec = (size_t)exp_record_size_;
     const size_t base_key = (size_t)layer * (size_t)E;
-    const uint8_t* base_buf = reinterpret_cast<const uint8_t*>(exp_prefetch_buf_);
+    const uint8_t* base_buf = reinterpret_cast<const uint8_t*>(exp_prefetch_ready_buf_);
     for (int e = 0; e < E; ++e) {
         const size_t key = base_key + (size_t)e;
         if (key >= prefill_admit_.size() || !prefill_admit_[key]) continue;
@@ -2010,8 +2040,8 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
                     lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
                 }
                 uint8_t* rbuf = ram_cache_ + (size_t)rslot * rec;
-                if (exp_prefetch_buf_ && exp_prefetch_ready_layer_ == layer) {
-                    std::memcpy(rbuf, exp_prefetch_buf_ + (size_t)expert * rec, rec);
+                if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) {
+                    std::memcpy(rbuf, exp_prefetch_ready_buf_ + (size_t)expert * rec, rec);
                 } else {
                     load_expert_record(rbuf, layer, expert, use_direct);
                 }
@@ -2026,8 +2056,8 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
         }
     }
     bool prefetch_src = false;
-    if (!src && exp_prefetch_buf_ && exp_prefetch_ready_layer_ == layer) {
-        src = exp_prefetch_buf_ + (size_t)expert * rec;
+    if (!src && exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) {
+        src = exp_prefetch_ready_buf_ + (size_t)expert * rec;
         prefetch_src = true;
     }
     const bool release_promoted = ram_exclusive_mode() && ram_hit_rslot >= 0 && !in_prefill_;
@@ -3823,6 +3853,7 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     float* qrope_all = nullptr;
     float* gg_all = nullptr;
     float* attn_probs = nullptr;
+    float* attn_probs_half = nullptr;
     int32_t* ntok_dev = nullptr;
     std::vector<int32_t> ntok_host;
     float* qidx_all = nullptr;
@@ -3834,6 +3865,7 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         qrope_all = alloc_f32((size_t)m * qdim);
         gg_all = alloc_f32((size_t)m * qdim);
         attn_probs = alloc_f32((size_t)std::min(m, 128) * qh * nmax);
+        attn_probs_half = alloc_f32((size_t)std::min(m, 128) * qh * nmax / 2);
         ntok_dev = reinterpret_cast<int32_t*>(alloc_f32(m));
         ntok_host.assign((size_t)m, 0);
     }
@@ -4010,7 +4042,8 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                     cuda::qsa_batch_attention_q8(
                         qb + (size_t)r0 * qdim, kq_src, ks_src, vq_src, vs_src,
                         ind_b ? (ind_b + (size_t)r0 * nmax) : nullptr, ntok_b + r0, mc, nmax,
-                        ob + (size_t)r0 * qdim, attn_probs, kvdim, kv_heads_, 0);
+                        ob + (size_t)r0 * qdim, attn_probs,
+                        reinterpret_cast<void*>(attn_probs_half), kvdim, kv_heads_, 0);
                 } else {
                     const uint16_t* k_src_b = long_ctx ? pref_k_ : ls.k_cache;
                     const uint16_t* v_src_b = long_ctx ? pref_v_ : ls.v_cache;
@@ -4172,7 +4205,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         layer_idx < W_.cfg.num_hidden_layers &&
         !prefill_admit_done_[(size_t)layer_idx]) {
         select_prefill_admit(layer_idx);
-        if (exp_prefetch_buf_ && exp_prefetch_ready_layer_ == layer_idx && ram_pinned_)
+        if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer_idx && ram_pinned_)
             hot_copy_thread = std::thread([this, layer_idx]() {
                 fill_hot_ram_from_prefetch(layer_idx, false);
             });
@@ -4286,26 +4319,34 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     const int a_floats = (int)((a_halves + 1) / 2);
     float* a_gate = alloc_f32(a_floats);
     float* a_up = alloc_f32(a_floats);
+    double w_pre=0, w_gu=0, w_silu=0, w_pred=0, w_dn=0;
+    auto wnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     for (const auto& w : waves) {
         const int base = w.base, rows = w.rows;
+        double wt0 = mprof ? wnow() : 0;
         cuda::moe_preh_precompute_dual(x_batch, D_, token_ids_dev + base,
                                        exp_cache_dev_, rec_bytes, L.gate_suh, L.up_suh,
                                        slot_dev + base, reinterpret_cast<void*>(a_gate),
                                        reinterpret_cast<void*>(a_up), rows, H, 0);
+        if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_pre += x - wt0; wt0 = x; }
         cuda::moe_preh_gemm_tasks(gu_dev + w.gu_off, w.gu_cnt, 4, H, I,
                                   exp_cache_dev_, rec_bytes, L.gate_trellis, L.gate_svh,
                                   a_gate, gate_rows, true, true, 0);
         cuda::moe_preh_gemm_tasks(gu_dev + w.gu_off, w.gu_cnt, 4, H, I,
                                   exp_cache_dev_, rec_bytes, L.up_trellis, L.up_svh,
                                   a_up, up_rows, true, true, 0);
+        if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_gu += x - wt0; wt0 = x; }
         cuda::silu_mul_half_h2h(gate_rows + (size_t)base * I, up_rows + (size_t)base * I,
                                 gate_rows + (size_t)base * I, rows * I, 0);
+        if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_silu += x - wt0; wt0 = x; }
         cuda::moe_preh_precompute_down_half(gate_rows, I, base, exp_cache_dev_, rec_bytes,
                                             L.down_suh, slot_dev + base,
                                             reinterpret_cast<void*>(a_gate), rows, I, 0);
+        if (mprof) { cudaStreamSynchronize(0); double x = wnow(); w_pred += x - wt0; wt0 = x; }
         cuda::moe_preh_gemm_tasks(dn_dev + w.dn_off, w.dn_cnt, 4, I, H,
                                   exp_cache_dev_, rec_bytes, L.down_trellis, L.down_svh,
                                   a_gate, dy_all, false, false, 0);
+        if (mprof) { cudaStreamSynchronize(0); w_dn += wnow() - wt0; }
     }
 
     if (mprof) cuda_ok(cudaStreamSynchronize(0), "moepf detail sync");
@@ -4317,8 +4358,8 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         double p_t4 = pnow();
         p_shared = p_t4 - p_t3;
         if (hot_copy_thread.joinable()) hot_copy_thread.join();
-        std::fprintf(stderr, "moepf_det[layer %d m=%d]: route=%.4f load=%.4f gu=%.4f dn+shared=%.4f total=%.4f tasks=%zu\n",
-                     layer_idx, m, p_route, p_load, p_tasks, p_shared, p_t4 - p_t0, gu_all.size());
+        std::fprintf(stderr, "moepf_det[layer %d m=%d]: route=%.4f load=%.4f pre=%.4f gu=%.4f silu=%.4f pred=%.4f dn=%.4f fin=%.4f total=%.4f tasks=%zu waves=%zu\n",
+                     layer_idx, m, p_route, p_load, w_pre, w_gu, w_silu, w_pred, w_dn, p_shared, p_t4 - p_t0, gu_all.size(), waves.size());
         std::fflush(stderr);
     } else if (hot_copy_thread.joinable()) {
         hot_copy_thread.join();
@@ -4356,6 +4397,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double tp_hc = 0, tp_gdn = 0, tp_qsa = 0, tp_moe = 0, tp_apply = 0, tp_ple = 0, tp_embed = 0, tp_exp = 0;
     double tp_prefwait = 0, tp_preload = 0, tp_kvwb = 0, tp_kvd2h = 0, tp_kvapp = 0;
+    double tp_emball = 0;
     auto psync = [&]() { if (pprof) cudaStreamSynchronize(0); };
     if (tokens.empty()) return;
     in_prefill_ = true;
@@ -4409,7 +4451,17 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         return !(e && std::atoi(e) == 0);
     }();
     const bool ple_pf = ple_pf_on && ram_slots_ <= 0 && !ple_raw_pf;
-    const bool layer_prefetch = using_odirect() && cfg.num_experts > 0 && exp_record_size_ > 0;
+    const bool will_long_ctx = (cache_len_ + (int64_t)total_new > gpu_kv_cap_);
+    static const bool prefetch_off = []() {
+        const char* e = std::getenv("XXQ_LAYER_PREFETCH");
+        return e && std::atoi(e) == 0;
+    }();
+    static const bool prefetch_double_on = []() {
+        const char* e = std::getenv("XXQ_PREFETCH_DOUBLE");
+        return e && std::atoi(e) != 0;
+    }();
+    const bool layer_prefetch =
+        will_long_ctx && !prefetch_off && cfg.num_experts > 0 && exp_record_size_ > 0;
     prefill_defer_fill_ = layer_prefetch;
     if (layer_prefetch && !exp_prefetch_buf_) {
         const size_t pbytes = (size_t)cfg.num_experts * (size_t)exp_record_size_;
@@ -4424,11 +4476,20 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             exp_prefetch_buf_ = reinterpret_cast<uint8_t*>(pbuf);
             exp_prefetch_pinned_ = false;
         }
+        if (exp_prefetch_pinned_ && prefetch_double_on) {
+            void* pbuf2 = nullptr;
+            if (cudaHostAlloc(&pbuf2, pbytes, cudaHostAllocDefault) == cudaSuccess) {
+                exp_prefetch_buf2_ = reinterpret_cast<uint8_t*>(pbuf2);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         void* bbuf = nullptr;
         if (posix_memalign(&bbuf, 4096, (size_t)exp_record_size_ + 8192) != 0)
             throw std::runtime_error("expert prefetch bounce allocation failed");
         exp_prefetch_bounce_ = reinterpret_cast<uint8_t*>(bbuf);
     }
+    const bool prefetch_double = (exp_prefetch_buf2_ != nullptr);
     auto launch_prefetch = [&](int layer) {
         if (exp_prefetch_thread_.joinable()) {
             exp_prefetch_thread_.join();
@@ -4436,11 +4497,14 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 throw std::runtime_error("expert prefetch failed: " + exp_prefetch_error_);
         }
         exp_prefetch_error_.clear();
+        uint8_t* dst = exp_prefetch_buf_;
+        if (prefetch_double && exp_prefetch_ready_buf_ == exp_prefetch_buf_)
+            dst = exp_prefetch_buf2_;
+        exp_prefetch_dst_buf_ = dst;
         exp_prefetch_target_ = layer;
-        exp_prefetch_ready_layer_ = -1;
-        exp_prefetch_thread_ = std::thread([this, layer]() {
+        exp_prefetch_thread_ = std::thread([this, layer, dst]() {
             try {
-                prefetch_expert_layer_host(layer);
+                prefetch_expert_layer_host(layer, dst);
             } catch (const std::exception& e) {
                 exp_prefetch_error_ = e.what();
             } catch (...) {
@@ -4456,21 +4520,29 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             if (exp_prefetch_target_ != layer)
                 throw std::runtime_error("expert prefetch target mismatch");
             exp_prefetch_ready_layer_ = layer;
+            exp_prefetch_ready_buf_ = exp_prefetch_dst_buf_;
         } else {
             exp_prefetch_ready_layer_ = -1;
+            exp_prefetch_ready_buf_ = nullptr;
         }
     };
     auto cleanup_prefetch = [&]() {
         if (exp_prefetch_thread_.joinable()) exp_prefetch_thread_.join();
         exp_prefetch_ready_layer_ = -1;
+        exp_prefetch_ready_buf_ = nullptr;
         exp_prefetch_target_ = -1;
         exp_prefetch_error_.clear();
         if (exp_prefetch_buf_) {
             if (exp_prefetch_pinned_) cudaFreeHost(exp_prefetch_buf_);
             else free(exp_prefetch_buf_);
             exp_prefetch_buf_ = nullptr;
-            exp_prefetch_pinned_ = false;
         }
+        if (exp_prefetch_buf2_) {
+            cudaFreeHost(exp_prefetch_buf2_);
+            exp_prefetch_buf2_ = nullptr;
+        }
+        exp_prefetch_pinned_ = false;
+        exp_prefetch_dst_buf_ = nullptr;
         if (exp_prefetch_bounce_) {
             free(exp_prefetch_bounce_);
             exp_prefetch_bounce_ = nullptr;
@@ -4630,32 +4702,128 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                          (long long)pos_chunk0, S, long_ctx ? 1 : 0, el);
             std::fflush(stderr);
         }
+        if (layer_prefetch) launch_prefetch(0);
         arena_used_ = 0;
         float* streams = alloc_f32((size_t)S * H_ * D_);
         const int persist_end = (int)arena_used_;
         std::vector<uint16_t> kv_host_k, kv_host_v;
         std::vector<int8_t> kv_host_kq, kv_host_vq;
         std::vector<uint16_t> kv_host_ks, kv_host_vs;
+        double temb0 = pnow();
+        // Batch-load unique token embeddings for the whole chunk with concurrent reads; random
+        // 4 KiB preads one token at a time dominated long-prompt host time.
+        std::vector<int32_t> tok_uid((size_t)S, -1);
+        std::vector<int64_t> uids;
+        std::vector<int8_t> tok_vision((size_t)S, 0);
+        {
+            std::unordered_map<int64_t, int32_t> uid_map;
+            uid_map.reserve((size_t)S * 2u);
+            for (size_t t = 0; t < (size_t)S; ++t) {
+                const int64_t tok = tokens[off + t];
+                if (tok < 0 || tok >= cfg.vocab_size)
+                    throw std::runtime_error("token out of range");
+                const int64_t gpos = pos_chunk0 + (int64_t)t;
+                bool vis = false;
+                for (const auto& sp : vision_spans_) {
+                    if (gpos >= sp.pos_start && gpos < sp.pos_start + sp.n_rows) {
+                        vis = true;
+                        break;
+                    }
+                }
+                if (vis) {
+                    tok_vision[t] = 1;
+                    continue;
+                }
+                auto ins = uid_map.emplace(tok, (int32_t)uids.size());
+                if (ins.second) uids.push_back(tok);
+                tok_uid[t] = ins.first->second;
+            }
+        }
+        const size_t erow_bytes = (size_t)D_ * 2;
+        std::vector<uint16_t> embed_unique(uids.size() * (size_t)D_);
+        if (!uids.empty()) {
+            const int efd = W_.source.file_fd(W_.embed.src_file);
+            bool ok_batch = false;
+            struct EIoRing {
+                struct io_uring ring{};
+                bool ok = false;
+                EIoRing() { ok = (io_uring_queue_init(128, &ring, 0) == 0); }
+                ~EIoRing() { if (ok) io_uring_queue_exit(&ring); }
+            };
+            EIoRing holder;
+            if (holder.ok && efd >= 0) {
+                struct io_uring& ring = holder.ring;
+                constexpr int kQD = 64;
+                size_t next = 0, done = 0;
+                int inflight = 0;
+                bool bad = false;
+                while (done < uids.size() && !bad) {
+                    while (next < uids.size() && inflight < kQD) {
+                        struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+                        if (!sqe) break;
+                        io_uring_prep_read(sqe, efd,
+                                           embed_unique.data() + next * (size_t)D_,
+                                           (unsigned)erow_bytes,
+                                           (off_t)(W_.embed.src_offset +
+                                                   (uint64_t)uids[next] * erow_bytes));
+                        io_uring_sqe_set_data64(sqe, (uint64_t)next);
+                        ++next;
+                        ++inflight;
+                    }
+                    if (inflight == 0) { bad = true; break; }
+                    if (io_uring_submit(&ring) < 0) { bad = true; break; }
+                    struct io_uring_cqe* cqe = nullptr;
+                    if (io_uring_wait_cqe(&ring, &cqe) < 0) { bad = true; break; }
+                    struct io_uring_cqe* batch[32];
+                    unsigned nr = io_uring_peek_batch_cqe(&ring, batch, 32);
+                    if (nr == 0) { batch[0] = cqe; nr = 1; }
+                    for (unsigned bi = 0; bi < nr; ++bi) {
+                        struct io_uring_cqe* cq = batch[bi];
+                        if (cq->res != (int)erow_bytes) bad = true;
+                        io_uring_cqe_seen(&ring, cq);
+                        --inflight;
+                        ++done;
+                    }
+                }
+                ok_batch = !bad && done == uids.size();
+            }
+            if (!ok_batch) {
+                for (size_t i = 0; i < uids.size(); ++i)
+                    W_.source.read_at(W_.embed.src_file, embed_unique.data() + i * (size_t)D_,
+                                      erow_bytes, W_.embed.src_offset +
+                                      (uint64_t)uids[i] * erow_bytes);
+            }
+        }
+        const bool embed_bf16 = (W_.embed.dtype == "BF16");
         for (int sub = 0; sub < S; sub += kSub) {
             const int m = std::min(kSub, S - sub);
             arena_used_ = persist_end;
             std::vector<float> emb_host((size_t)m * D_);
             for (int t = 0; t < m; ++t) {
-                const int64_t tok = tokens[off + (size_t)sub + (size_t)t];
-                if (tok < 0 || tok >= cfg.vocab_size) throw std::runtime_error("token out of range");
-                const int64_t gpos = pos_chunk0 + sub + (int64_t)t;
-                const float* vrow = nullptr;
-                for (const auto& sp : vision_spans_) {
-                    if (gpos >= sp.pos_start && gpos < sp.pos_start + sp.n_rows) {
-                        vrow = vision_rows_.data() + (sp.row_start + (gpos - sp.pos_start)) * (int64_t)D_;
-                        break;
+                const int tt = sub + t;
+                const int64_t gpos = pos_chunk0 + tt;
+                if (tok_vision[(size_t)tt]) {
+                    const float* vrow = nullptr;
+                    for (const auto& sp : vision_spans_) {
+                        if (gpos >= sp.pos_start && gpos < sp.pos_start + sp.n_rows) {
+                            vrow = vision_rows_.data() +
+                                   (sp.row_start + (gpos - sp.pos_start)) * (int64_t)D_;
+                            break;
+                        }
                     }
+                    if (vrow) std::memcpy(emb_host.data() + (size_t)t * D_, vrow,
+                                          (size_t)D_ * sizeof(float));
+                    continue;
                 }
-                if (vrow) {
-                    std::memcpy(emb_host.data() + (size_t)t * D_, vrow, (size_t)D_ * sizeof(float));
+                const uint16_t* raw = embed_unique.data() + (size_t)tok_uid[(size_t)tt] * (size_t)D_;
+                float* dst = emb_host.data() + (size_t)t * D_;
+                if (embed_bf16) {
+                    for (int i = 0; i < D_; ++i) {
+                        const uint32_t u = (uint32_t)raw[i] << 16;
+                        std::memcpy(dst + i, &u, 4);
+                    }
                 } else {
-                    auto emb = W_.embed_row(tok);
-                    std::memcpy(emb_host.data() + (size_t)t * D_, emb.data(), (size_t)D_ * sizeof(float));
+                    for (int i = 0; i < D_; ++i) dst[i] = f16_to_f32(raw[i]);
                 }
             }
             float* emb_dev = alloc_f32(m * D_);
@@ -4666,6 +4834,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             cuda::expand_streams_batch(emb_dev, m, streams + (size_t)sub * H_ * D_, H_, D_, 0);
             psync(); tp_embed += pnow() - te0;
         }
+        tp_emball += pnow() - temb0;
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {
             const LayerWeights& lw = W_.layers[i];
             if (i == 1 && W_.has_ple && S > 0 && ple_pf) {
@@ -4680,15 +4849,15 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 wait_prefetch_for(i);
                 double pw1 = pnow();
                 tp_prefwait += pw1 - pw0;
-                if (i > 0) {
+                {
                     // Stage this layer's expert records into VRAM before batch-0 attention so the
                     // async H2D overlaps HC/attention compute; stream 0 must be idle before any
                     // previous-layer slots can be overwritten.
                     cuda_ok(cudaStreamSynchronize(0), "layer prefetch preload sync");
+                    const size_t rec = (size_t)exp_record_size_;
                     if (prefill_defer_fill_ && exp_slots_ == cfg.num_experts &&
-                        exp_prefetch_pinned_) {
+                        exp_prefetch_pinned_ && exp_prefetch_ready_buf_) {
                         init_expert_cache_meta();
-                        const size_t rec = (size_t)exp_record_size_;
                         for (int e = 0; e < cfg.num_experts; ++e) {
                             const int key = i * cfg.num_experts + e;
                             exp_map_[(size_t)key] = e;
@@ -4697,16 +4866,28 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                             exp_loaded_++;
                         }
                         exp_free_.clear();
-                        cuda_ok(cudaMemcpyAsync(exp_cache_dev_, exp_prefetch_buf_,
-                                                (size_t)cfg.num_experts * rec,
-                                                cudaMemcpyHostToDevice, aux_stream_),
-                                "bulk expert layer H2D");
+                        const int E = cfg.num_experts;
+                        for (int e = 0; e < E; ++e) {
+                            const int key = i * E + e;
+                            const int rslot = (key >= 0 && key < (int)ram_map_.size())
+                                ? ram_map_[(size_t)key] : -1;
+                            const uint8_t* src = (rslot >= 0 && ram_pinned_)
+                                ? (ram_cache_ + (size_t)rslot * rec)
+                                : (exp_prefetch_ready_buf_ + (size_t)e * rec);
+                            cuda_ok(cudaMemcpyAsync(exp_cache_dev_ + (size_t)e * rec, src, rec,
+                                                    cudaMemcpyHostToDevice, aux_stream_),
+                                    "bulk expert layer H2D");
+                        }
                         expert_copies_pending_ = true;
                     } else {
                         for (int e = 0; e < cfg.num_experts; ++e)
                             (void)expert_slot_base(i, e);
                     }
                 }
+                // With two prefetch buffers the next layer's disk read can start immediately and
+                // overlap the entire current layer; otherwise it starts after batch-0 MoE.
+                if (layer_prefetch && prefetch_double && i + 1 < cfg.num_hidden_layers)
+                    launch_prefetch(i + 1);
                 tp_preload += pnow() - pw1;
             }
             // Batch several 256-token subchunks into one MoE call so each expert's weights
@@ -4804,7 +4985,8 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 psync(); double tm0p = pnow();
                 moe_layer_prefill(lw, i, mixed2_all, batch_tokens, mlp_out_all);
                 psync(); tp_moe += pnow() - tm0p;
-                if (layer_prefetch && bsub == 0 && i + 1 < cfg.num_hidden_layers)
+                if (layer_prefetch && !prefetch_double && bsub == 0 &&
+                    i + 1 < cfg.num_hidden_layers)
                     launch_prefetch(i + 1);
                 arena_used_ = keep_end;
                 double tap1 = pnow();
@@ -4943,9 +5125,10 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         throw;
     }
     if (pprof) {
-        std::fprintf(stderr, "prefill_prof: embed=%.3f ple=%.3f hc=%.3f gdn=%.3f qsa=%.3f moe=%.3f apply=%.3f prefwait=%.3f preload=%.3f kvwb=%.3f kv_d2h=%.3f kv_app=%.3f\n",
-                     tp_embed, tp_ple, tp_hc, tp_gdn, tp_qsa, tp_moe, tp_apply, tp_prefwait, tp_preload, tp_kvwb, tp_kvd2h, tp_kvapp);
+        std::fprintf(stderr, "prefill_prof: embed=%.3f emball=%.3f ple=%.3f hc=%.3f gdn=%.3f qsa=%.3f moe=%.3f apply=%.3f prefwait=%.3f preload=%.3f kvwb=%.3f kv_d2h=%.3f kv_app=%.3f\n",
+                     tp_embed, tp_emball, tp_ple, tp_hc, tp_gdn, tp_qsa, tp_moe, tp_apply, tp_prefwait, tp_preload, tp_kvwb, tp_kvd2h, tp_kvapp);
     }
+    double trs0 = pnow();
     if (temp_arena) {
         cudaFree(arena_);
         vram_bytes_ -= arena_floats_ * sizeof(float);
@@ -4977,6 +5160,9 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     prefill_ram_fill_ = false;
     prefill_track_counts_ = false;
     prefill_defer_fill_ = false;
+    if (pprof) {
+        std::fprintf(stderr, "prefill_tail: restore_cleanup=%.3f\n", pnow() - trs0);
+    }
 }
 
 bool GpuModel::has_vision_model() const { return W_.source.has_section("vision"); }
@@ -5000,50 +5186,91 @@ bool GpuModel::encode_image_file(const std::string& path, vision::EncodedImage& 
         err = e.what();
         return false;
     }
-    const size_t need = layout.total + (64ull << 20);
-    const int saved_slots = exp_slots_;
-    bool shrunk = false;
-    auto try_fit = [&]() -> bool {
+    const vision::VisionWeightLayout wlay = vision::make_vision_weight_layout();
+    const bool vision_cache_off = std::getenv("XXQ_NO_VISION") ||
+        (std::getenv("XXQ_VISION_CACHE") && std::atoi(std::getenv("XXQ_VISION_CACHE")) == 0);
+    if (!vision_weight_cache_ && !vision_weight_cache_failed_ && !vision_cache_off) {
+        const int old_slots = exp_slots_;
+        bool cache_shrunk = false;
         size_t free_b = 0, total_b = 0;
-        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo vision");
-        if (free_b >= need) return true;
-        if (exp_slots_ <= 256) return false;
-        const size_t rec = (size_t)exp_record_size_;
-        const size_t short_by = need - free_b;
-        int release = (int)((short_by + rec - 1) / rec) + 8;
-        int target = std::max(256, exp_slots_ - release);
-        if (target >= exp_slots_) target = 256;
-        try {
-            resize_expert_cache(target);
-            shrunk = true;
-        } catch (...) {
+        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo vision cache");
+        if (free_b < wlay.total + (64ull << 20) && exp_slots_ > 256) {
+            const size_t rec = (size_t)exp_record_size_;
+            const size_t short_by = wlay.total + (64ull << 20) - free_b;
+            int release = (int)((short_by + rec - 1) / rec) + 8;
+            int target = std::max(256, exp_slots_ - release);
+            try {
+                resize_expert_cache(target);
+                cache_shrunk = true;
+            } catch (...) {
+                cache_shrunk = false;
+            }
+        }
+        void* vc = nullptr;
+        cudaError_t ce2 = cudaMalloc(&vc, wlay.total);
+        bool ok_cache = false;
+        if (ce2 == cudaSuccess) {
+            std::string berr;
+            ok_cache = vision::vision_upload_device_cache(W_, wlay, vc, berr);
+            if (!ok_cache) {
+                cudaFree(vc);
+                log_warn("vision weight cache upload failed: %s", berr.c_str());
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+        if (ok_cache) {
+            vision_weight_cache_ = vc;
+            vision_weight_cache_bytes_ = wlay.total;
+            vram_bytes_ += wlay.total;
+        } else {
+            if (cache_shrunk) { try { resize_expert_cache(old_slots); } catch (...) {} }
+            vision_weight_cache_failed_ = true;
+            log_warn("vision weight cache unavailable; using streaming uploads");
+        }
+    }
+    const vision::VisionLayout wl_use = vision_weight_cache_
+        ? vision::make_vision_activation_layout(gx, gy) : layout;
+    void* ws = vision_ws_;
+    if (vision_ws_bytes_ < wl_use.total) {
+        if (vision_ws_) {
+            cudaFree(vision_ws_);
+            vision_ws_ = nullptr;
+            vision_ws_bytes_ = 0;
+        }
+        ws = nullptr;
+        cudaError_t ce = cudaMalloc(&ws, wl_use.total);
+        if (ce != cudaSuccess) {
+            (void)cudaGetLastError();
+            const size_t rec = (size_t)exp_record_size_;
+            const size_t want = wl_use.total + (64ull << 20);
+            while (!ws && exp_slots_ > 256) {
+                size_t free_b = 0, total_b = 0;
+                cudaError_t qe = cudaMemGetInfo(&free_b, &total_b);
+                if (qe != cudaSuccess) break;
+                const size_t short_by = want > free_b ? want - free_b : 0;
+                int release = (int)((short_by + rec - 1) / rec) + 8;
+                int target = std::max(256, exp_slots_ - release);
+                if (target >= exp_slots_) break;
+                try {
+                    resize_expert_cache(target);
+                } catch (...) {
+                    break;
+                }
+                ce = cudaMalloc(&ws, wl_use.total);
+                if (ce != cudaSuccess) (void)cudaGetLastError();
+            }
+        }
+        if (!ws) {
+            err = std::string("vision workspace allocation failed: ") + cudaGetErrorString(ce);
             return false;
         }
-        cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo vision 2");
-        return free_b >= need;
-    };
-    if (!try_fit()) {
-        err = "not enough free VRAM for the vision encoder";
-        return false;
+        vision_ws_ = ws;
+        vision_ws_bytes_ = wl_use.total;
     }
-    void* ws = nullptr;
-    cudaError_t ce = cudaMalloc(&ws, layout.total);
-    if (ce != cudaSuccess) {
-        (void)cudaGetLastError();
-        if (shrunk) { try { resize_expert_cache(saved_slots); } catch (...) {} }
-        err = std::string("vision workspace allocation failed: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    bool ok = vision::vision_encode_gpu(W_, patches, canvas.w, canvas.h, layout, ws, layout.total,
-                                        out, err);
-    cudaFree(ws);
-    if (shrunk) {
-        try {
-            resize_expert_cache(saved_slots);
-        } catch (const std::exception& e) {
-            log_warn("could not restore expert cache after vision: %s", e.what());
-        }
-    }
+    bool ok = vision::vision_encode_gpu(
+        W_, patches, canvas.w, canvas.h, wl_use, ws, wl_use.total, out, err,
+        vision_weight_cache_, vision_weight_cache_ ? &wlay : nullptr, true);
     return ok;
 }
 

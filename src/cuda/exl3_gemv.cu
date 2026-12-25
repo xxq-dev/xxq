@@ -2272,7 +2272,10 @@ void exl3_precompute_h128_moe_kernel(const float* __restrict__ X_src_f, int ldx,
     *reinterpret_cast<uint2*>(A_h128 + (size_t)row * K + k0 + lane * 4) = o;
 }
 
-__global__ __launch_bounds__(128)
+// Row-block dual precompute: each warp owns one 128-dim K chunk and loops over a 32-row
+// assignment block, reusing the expert's suh transform for consecutive rows of the same expert
+// (rows are grouped by expert within a wave).  Cuts suh traffic from per-row to per-block.
+__global__ __launch_bounds__(256, 4)
 void exl3_precompute_h128_moe_dual_kernel(const float* __restrict__ X_src, int ldx,
                                           const int32_t* __restrict__ wave_tok,
                                           const uint8_t* __restrict__ exp_base,
@@ -2281,31 +2284,53 @@ void exl3_precompute_h128_moe_dual_kernel(const float* __restrict__ X_src, int l
                                           const int16_t* __restrict__ row_slot,
                                           __half* __restrict__ A_gate,
                                           __half* __restrict__ A_up, int n_wave, int K) {
-    const int kb_per_row = K >> 7;
-    const int wid = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
-    if (wid >= n_wave * kb_per_row) return;
-    const int row = wid / kb_per_row;
-    const int k0 = (wid - row * kb_per_row) << 7;
+    constexpr int kRowBlock = 32;
+    const int chunk = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5);
+    const int n_chunks = K >> 7;
+    if (chunk >= n_chunks) return;
+    const int k0 = chunk << 7;
+    const int r0 = (int)blockIdx.y * kRowBlock;
+    const int r1 = min(r0 + kRowBlock, n_wave);
     const int lane = (int)threadIdx.x & 31;
-    const uint8_t* ep = exp_base + (size_t)(uint16_t)row_slot[row] * exp_stride;
-    const float4 xv = *reinterpret_cast<const float4*>(
-        X_src + (size_t)wave_tok[row] * ldx + k0 + lane * 4);
-#pragma unroll
-    for (int proj = 0; proj < 2; ++proj) {
-        const __half* suh = reinterpret_cast<const __half*>(ep + (proj == 0 ? gate_suh_off : up_suh_off));
-        float s0x, s0y, s1x, s1y;
-        load_half4(suh + k0 + lane * 4, s0x, s0y, s1x, s1y);
-        float v0 = xv.x * s0x, v1 = xv.y * s0y, v2 = xv.z * s1x, v3 = xv.w * s1y;
-        hadamard128_warp(v0, v1, v2, v3, lane);
-        const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
-        const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
-        const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
-        const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
-        uint2 o;
-        o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
-        o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
-        __half* A = proj == 0 ? A_gate : A_up;
-        *reinterpret_cast<uint2*>(A + (size_t)row * K + k0 + lane * 4) = o;
+    int cached_slot = -1;
+    float g0x = 0.f, g0y = 0.f, g1x = 0.f, g1y = 0.f;
+    float u0x = 0.f, u0y = 0.f, u1x = 0.f, u1y = 0.f;
+    for (int row = r0; row < r1; ++row) {
+        const int slot = (int)(uint16_t)row_slot[row];
+        if (slot != cached_slot) {
+            const uint8_t* ep = exp_base + (size_t)slot * exp_stride;
+            load_half4(reinterpret_cast<const __half*>(ep + gate_suh_off) + k0 + lane * 4,
+                       g0x, g0y, g1x, g1y);
+            load_half4(reinterpret_cast<const __half*>(ep + up_suh_off) + k0 + lane * 4,
+                       u0x, u0y, u1x, u1y);
+            cached_slot = slot;
+        }
+        const float4 xv = *reinterpret_cast<const float4*>(
+            X_src + (size_t)wave_tok[row] * ldx + k0 + lane * 4);
+        {
+            float v0 = xv.x * g0x, v1 = xv.y * g0y, v2 = xv.z * g1x, v3 = xv.w * g1y;
+            hadamard128_warp(v0, v1, v2, v3, lane);
+            const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+            const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+            const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+            const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+            uint2 o;
+            o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+            *reinterpret_cast<uint2*>(A_gate + (size_t)row * K + k0 + lane * 4) = o;
+        }
+        {
+            float v0 = xv.x * u0x, v1 = xv.y * u0y, v2 = xv.z * u1x, v3 = xv.w * u1y;
+            hadamard128_warp(v0, v1, v2, v3, lane);
+            const uint16_t h0 = __half_as_ushort(__float2half_rn(v0));
+            const uint16_t h1 = __half_as_ushort(__float2half_rn(v1));
+            const uint16_t h2 = __half_as_ushort(__float2half_rn(v2));
+            const uint16_t h3 = __half_as_ushort(__float2half_rn(v3));
+            uint2 o;
+            o.x = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            o.y = (uint32_t)h2 | ((uint32_t)h3 << 16);
+            *reinterpret_cast<uint2*>(A_up + (size_t)row * K + k0 + lane * 4) = o;
+        }
     }
 }
 
@@ -2474,10 +2499,11 @@ void moe_preh_precompute_dual(const float* x, int ldx, const int32_t* wave_tok,
                               size_t gate_suh_off, size_t up_suh_off,
                               const int16_t* row_slot, void* A_gate, void* A_up,
                               int n_wave, int K, cudaStream_t stream) {
-    const int chunks = n_wave * (K >> 7);
-    const int blocks = (chunks + 3) / 4;
-    if (blocks <= 0) return;
-    exl3_precompute_h128_moe_dual_kernel<<<blocks, 128, 0, stream>>>(
+    if (n_wave <= 0) return;
+    const int chunk_groups = ((K >> 7) + 7) / 8;
+    const int row_blocks = (n_wave + 31) / 32;
+    dim3 grid((unsigned)chunk_groups, (unsigned)row_blocks, 1);
+    exl3_precompute_h128_moe_dual_kernel<<<grid, 256, 0, stream>>>(
         x, ldx, wave_tok, exp_base, exp_stride, gate_suh_off, up_suh_off,
         row_slot, reinterpret_cast<__half*>(A_gate), reinterpret_cast<__half*>(A_up),
         n_wave, K);

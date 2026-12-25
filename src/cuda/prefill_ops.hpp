@@ -140,7 +140,7 @@ void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16
 void qsa_batch_attention_q8(const float* qrope, const int8_t* kq_buf, const uint16_t* k_scale,
                             const int8_t* vq_buf, const uint16_t* v_scale, const int32_t* indices,
                             const int32_t* ntok, int m, int nmax, float* o_pre, float* tmp_probs,
-                            int kv_dim, int kv_heads, cudaStream_t s = 0);
+                            void* tmp_probs_half, int kv_dim, int kv_heads, cudaStream_t s = 0);
 // Tensor-core q8 QK^T score kernel (transposed m16n8k16: 16 keys x 8 q heads per warp tile).
 void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const float* k_scale,
                             const int32_t* indices, const int32_t* ntok, int m, int nmax,

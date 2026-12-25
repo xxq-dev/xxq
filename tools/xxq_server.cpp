@@ -299,6 +299,7 @@ int main(int argc, char** argv) {
     if (!log_level.empty()) log_set_level(log_level.c_str());
     if (!log_file.empty()) log_set_file(log_file.c_str());
     try {
+        if (!vision_enabled) setenv("XXQ_NO_VISION", "1", 1);
         ModelWeights W;
         W.open(model_dir);
         if (gpu_kv_tokens >= 0) {

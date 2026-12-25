@@ -9,7 +9,7 @@ A native C++/CUDA inference engine for **Qwen4-35B-A3B-EXL3** (Mia-AiLab `Qwen4-
 - **Low-VRAM operation**: experts are tiered across VRAM, pinned host RAM and the checkpoint files, so a ~29 GiB model runs on a 6 GiB GPU (tested on RTX 4050 Laptop 6 GB).
 - **Long context**: QSA sparse attention with RAM or disk KV, up to 1M context capacity (200K is the practical default); default Q8 KV needs ~2.0 GiB at 200K.
 - **Exact greedy MTP speculative decoding**: opt-in with `--mtp 1`; byte-identical output to normal greedy decoding, with adaptive pause when acceptance is low.
-- **Built-in Qwen4 vision**: reads images directly into the original BF16 vision tower from the checkpoint (no mmproj or external encoder), with image/dimension caching and cached prompt reuse. Enable/disable with `--vision` / `--no-vision`; `--vision-max-pixels` caps input size.
+- **Built-in Qwen4 vision**: reads images directly into the original BF16 vision tower from the checkpoint (no mmproj or external encoder), with tensor-core BF16 GEMMs, a persistent VRAM weight cache, pipelined fusions and cached prompt/image reuse. Enable/disable with `--vision` / `--no-vision`; `--vision-max-pixels` caps input size.
 - **OpenAI / Anthropic compatible HTTP server**: `/v1/chat/completions`, `/v1/messages`, `/v1/responses`, streaming, tools, prefix reuse, and a small built-in chat page at `/`.
 
 ## Requirements

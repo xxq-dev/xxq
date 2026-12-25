@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 namespace xxq::vision {
@@ -95,7 +97,8 @@ VisionLayout make_vision_layout(int cols, int rows) {
     l.off_mm2_b = take((size_t)VPROJ * 4);
     l.off_layer = c;
     l.layer_bytes = layer_offsets().bytes;
-    l.total = c + l.layer_bytes;
+    l.off_layer2 = c + l.layer_bytes;
+    l.total = c + 2 * l.layer_bytes;
     return l;
 }
 
@@ -407,10 +410,20 @@ void read_bf16_f32(const ModelWeights& W, const std::string& name, size_t elems,
 
 void fill_layer_stage(const ModelWeights& W, int layer, uint8_t* stage, const LayerOff& o) {
     const std::string p = "model.visual.blocks." + std::to_string(layer) + ".";
-    read_raw(W, p + "attn.qkv.weight", (size_t)3 * VH * VH * 2, stage + o.qkv_w);
-    read_raw(W, p + "attn.proj.weight", (size_t)VH * VH * 2, stage + o.proj_w);
-    read_raw(W, p + "mlp.linear_fc1.weight", (size_t)VF * VH * 2, stage + o.fc1_w);
-    read_raw(W, p + "mlp.linear_fc2.weight", (size_t)VH * VF * 2, stage + o.fc2_w);
+    std::exception_ptr exc[3];
+    auto rd = [&](int slot, const std::string& name, size_t bytes, size_t off) {
+        try {
+            read_raw(W, name, bytes, stage + off);
+        } catch (...) {
+            exc[slot] = std::current_exception();
+        }
+    };
+    std::string n_qkv = p + "attn.qkv.weight", n_proj = p + "attn.proj.weight";
+    std::string n_fc1 = p + "mlp.linear_fc1.weight", n_fc2 = p + "mlp.linear_fc2.weight";
+    std::thread t0(rd, 0, n_qkv, (size_t)3 * VH * VH * 2, o.qkv_w);
+    std::thread t1(rd, 1, n_proj, (size_t)VH * VH * 2, o.proj_w);
+    std::thread t2(rd, 2, n_fc1, (size_t)VF * VH * 2, o.fc1_w);
+    read_raw(W, n_fc2, (size_t)VH * VF * 2, stage + o.fc2_w);
     read_bf16_f32(W, p + "norm1.weight", VH, reinterpret_cast<float*>(stage + o.ln1w));
     read_bf16_f32(W, p + "norm1.bias", VH, reinterpret_cast<float*>(stage + o.ln1b));
     read_bf16_f32(W, p + "norm2.weight", VH, reinterpret_cast<float*>(stage + o.ln2w));
@@ -419,9 +432,122 @@ void fill_layer_stage(const ModelWeights& W, int layer, uint8_t* stage, const La
     read_bf16_f32(W, p + "attn.proj.bias", VH, reinterpret_cast<float*>(stage + o.bo));
     read_bf16_f32(W, p + "mlp.linear_fc1.bias", VF, reinterpret_cast<float*>(stage + o.bup));
     read_bf16_f32(W, p + "mlp.linear_fc2.bias", VH, reinterpret_cast<float*>(stage + o.bdown));
+    t0.join();
+    t1.join();
+    t2.join();
+    for (int i = 0; i < 3; ++i)
+        if (exc[i]) std::rethrow_exception(exc[i]);
 }
 
 }  // namespace
+
+VisionLayout make_vision_activation_layout(int cols, int rows) {
+    VisionLayout l{};
+    if (cols <= 0 || rows <= 0 || (cols * rows) % 4 != 0)
+        throw std::runtime_error("bad vision patch grid");
+    const size_t n = (size_t)cols * (size_t)rows;
+    const size_t m = n / 4;
+    l.n_patches = n;
+    l.n_merged = (int)m;
+    l.gx_patches = cols;
+    l.gy_patches = rows;
+    size_t c = 0;
+    auto take = [&](size_t bytes) { size_t v = c; c += up256(bytes); return v; };
+    l.off_patches = take(n * 1536 * 2);
+    l.off_x = take(n * VH * 4);
+    l.off_g = take(n * VF * 4);
+    l.off_act = take(n * VF * 2);
+    l.off_rope = take(n * VROPE_PAIRS * 2 * 4);
+    l.off_q = take(n * VHEAD * VDP * 2);
+    l.off_k = take(n * VHEAD * VDP * 2);
+    l.off_v = take(n * VHEAD * VDP * 2);
+    l.off_out = take(m * VPROJ * 4);
+    l.total = c;
+    return l;
+}
+
+VisionWeightLayout make_vision_weight_layout() {
+    VisionWeightLayout w{};
+    size_t c = 0;
+    auto take = [&](size_t n) { size_t v = c; c += up256(n); return v; };
+    w.off_pos = take((size_t)2304 * VH * 4);
+    w.off_patch_w = take((size_t)VH * 1536 * 2);
+    w.off_patch_b = take((size_t)VH * 4);
+    w.off_mnorm_w = take((size_t)VH * 4);
+    w.off_mnorm_b = take((size_t)VH * 4);
+    w.off_mm1_w = take((size_t)4 * VH * 4 * VH * 2);
+    w.off_mm1_b = take((size_t)4 * VH * 4);
+    w.off_mm2_w = take((size_t)VPROJ * 4 * VH * 2);
+    w.off_mm2_b = take((size_t)VPROJ * 4);
+    w.off_layers = c;
+    w.layer_bytes = layer_offsets().bytes;
+    c += (size_t)VDEPTH * w.layer_bytes;
+    w.total = c;
+    return w;
+}
+
+size_t vision_weight_cache_bytes() { return make_vision_weight_layout().total; }
+
+bool vision_upload_device_cache(const ModelWeights& W, const VisionWeightLayout& wl, void* dev_cache,
+                                std::string& err) {
+    if (!dev_cache) { err = "vision device cache missing"; return false; }
+    const LayerOff lo = layer_offsets();
+    const size_t stage_bytes = std::max({lo.bytes,
+        (size_t)4 * VH * 4 * VH * 2 + up256((size_t)VPROJ * 4 * VH * 2),
+        (size_t)2304 * VH * 4, (size_t)VH * 1536 * 2});
+    void* sp = nullptr;
+    bool pinned = false;
+    if (cudaHostAlloc(&sp, stage_bytes, cudaHostAllocDefault) == cudaSuccess) pinned = true;
+    else {
+        (void)cudaGetLastError();
+        sp = std::malloc(stage_bytes);
+    }
+    if (!sp) { err = "vision device cache staging allocation failed"; return false; }
+    uint8_t* stage = reinterpret_cast<uint8_t*>(sp);
+    uint8_t* dc = reinterpret_cast<uint8_t*>(dev_cache);
+    auto up = [&](const void* src, size_t bytes, uint8_t* dst) {
+        ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, 0), "vision cache upload");
+        ck(cudaStreamSynchronize(0), "vision cache sync");
+    };
+    try {
+        read_bf16_f32(W, "model.visual.pos_embed.weight", (size_t)2304 * VH,
+                      reinterpret_cast<float*>(stage));
+        up(stage, (size_t)2304 * VH * 4, dc + wl.off_pos);
+        read_raw(W, "model.visual.patch_embed.proj.weight", (size_t)VH * 1536 * 2, stage);
+        up(stage, (size_t)VH * 1536 * 2, dc + wl.off_patch_w);
+        read_bf16_f32(W, "model.visual.patch_embed.proj.bias", VH,
+                      reinterpret_cast<float*>(stage));
+        up(stage, (size_t)VH * 4, dc + wl.off_patch_b);
+        read_bf16_f32(W, "model.visual.merger.norm.weight", VH,
+                      reinterpret_cast<float*>(stage));
+        up(stage, (size_t)VH * 4, dc + wl.off_mnorm_w);
+        read_bf16_f32(W, "model.visual.merger.norm.bias", VH,
+                      reinterpret_cast<float*>(stage));
+        up(stage, (size_t)VH * 4, dc + wl.off_mnorm_b);
+        read_raw(W, "model.visual.merger.linear_fc1.weight", (size_t)4 * VH * 4 * VH * 2, stage);
+        up(stage, (size_t)4 * VH * 4 * VH * 2, dc + wl.off_mm1_w);
+        read_bf16_f32(W, "model.visual.merger.linear_fc1.bias", 4 * VH,
+                      reinterpret_cast<float*>(stage));
+        up(stage, (size_t)4 * VH * 4, dc + wl.off_mm1_b);
+        read_raw(W, "model.visual.merger.linear_fc2.weight", (size_t)VPROJ * 4 * VH * 2, stage);
+        up(stage, (size_t)VPROJ * 4 * VH * 2, dc + wl.off_mm2_w);
+        read_bf16_f32(W, "model.visual.merger.linear_fc2.bias", VPROJ,
+                      reinterpret_cast<float*>(stage));
+        up(stage, (size_t)VPROJ * 4, dc + wl.off_mm2_b);
+        for (int lyr = 0; lyr < VDEPTH; ++lyr) {
+            fill_layer_stage(W, lyr, stage, lo);
+            up(stage, lo.bytes, dc + wl.off_layers + (size_t)lyr * wl.layer_bytes);
+        }
+        if (pinned) cudaFreeHost(stage);
+        else free(stage);
+        return true;
+    } catch (const std::exception& e) {
+        if (pinned) cudaFreeHost(stage);
+        else free(stage);
+        err = e.what();
+        return false;
+    }
+}
 
 namespace {
 
@@ -433,46 +559,72 @@ __device__ __forceinline__ void mma_bf16_m16n8k16(float* c, uint32_t a0, uint32_
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-__global__ __launch_bounds__(128)
+__device__ __forceinline__ uint32_t vis_smem_u32(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+__device__ __forceinline__ void vis_cp_async_16(uint32_t dst, const void* src, int src_bytes) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src),
+                 "r"(src_bytes));
+}
+__device__ __forceinline__ void vis_cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+template <int N>
+__device__ __forceinline__ void vis_cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+
+// 64x128x32 BF16 GEMM tile, 256 threads (8 warps: 4 row blocks x 2 column blocks of 64),
+// cp.async double-buffered shared tiles.  Shared = 2*(64+128)*40*2 = 30 KiB, allowing 3 blocks/SM.
+__global__ __launch_bounds__(256, 3)
 void bf16_gemm_tc_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                          float* __restrict__ y, int M, int N, int K) {
-    constexpr int BM = 64, BN = 64, BK = 64, ST = BK + 8;
+    constexpr int BM = 64, BN = 128, BK = 32, ST = BK + 8;
     __shared__ __align__(16) uint16_t shA[2][BM][ST];
     __shared__ __align__(16) uint16_t shB[2][BN][ST];
     const int tid = (int)threadIdx.x;
     const int row_base = (int)blockIdx.y * BM;
     const int col_base = (int)blockIdx.x * BN;
     auto load_tile = [&](int buf, int k0) {
-        for (int u = tid; u < BM * (BK / 8); u += 128) {
-            const int r = u >> 3;
-            const int c8 = (u & 7) * 8;
-            uint4 va = make_uint4(0, 0, 0, 0);
+        // A: 64 rows x 4 chunks of 8 halfs = 256 copies, one per thread.
+        {
+            const int r = tid >> 2;
+            const int c8 = (tid & 3) * 8;
             const int xr = row_base + r;
-            if (xr < M && k0 + c8 + 8 <= K)
-                va = *reinterpret_cast<const uint4*>(x + (size_t)xr * K + k0 + c8);
-            *reinterpret_cast<uint4*>(&shA[buf][r][c8]) = va;
-            uint4 vb = make_uint4(0, 0, 0, 0);
-            const int wr = col_base + r;
-            if (wr < N && k0 + c8 + 8 <= K)
-                vb = *reinterpret_cast<const uint4*>(w + (size_t)wr * K + k0 + c8);
-            *reinterpret_cast<uint4*>(&shB[buf][r][c8]) = vb;
+            const bool ok = (xr < M) && (k0 + c8 + 8 <= K);
+            const void* src = ok ? (const void*)(x + (size_t)xr * K + k0 + c8) : (const void*)x;
+            vis_cp_async_16(vis_smem_u32(&shA[buf][r][c8]), src, ok ? 16 : 0);
         }
+        // B: 128 rows x 4 chunks = 512 copies, two per thread.
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int u = tid + it * 256;
+            const int r = u >> 2;
+            const int c8 = (u & 3) * 8;
+            const int wr = col_base + r;
+            const bool ok = (wr < N) && (k0 + c8 + 8 <= K);
+            const void* src = ok ? (const void*)(w + (size_t)wr * K + k0 + c8) : (const void*)w;
+            vis_cp_async_16(vis_smem_u32(&shB[buf][r][c8]), src, ok ? 16 : 0);
+        }
+        vis_cp_commit();
     };
     const int warp = tid >> 5, lane = tid & 31;
+    const int warp_m = warp >> 1, warp_n = warp & 1;
     const int gq = lane >> 2, tg = lane & 3;
     float acc[8][4];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
     load_tile(0, 0);
+    vis_cp_wait<0>();
     __syncthreads();
     int cur = 0;
     for (int k0 = 0; k0 < K; k0 += BK) {
-        const int nxt = cur ^ 1;
-        if (k0 + BK < K) load_tile(nxt, k0 + BK);
-        const int row0 = warp * 16 + gq;
+        const bool has_next = (k0 + BK < K);
+        if (has_next) load_tile(cur ^ 1, k0 + BK);
+        const int row0 = warp_m * 16 + gq;
         const int row1 = row0 + 8;
 #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
+        for (int kk = 0; kk < 2; ++kk) {
             const int kc = kk * 16 + tg * 2;
             const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&shA[cur][row0][kc]);
             const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&shA[cur][row1][kc]);
@@ -480,20 +632,23 @@ void bf16_gemm_tc_kernel(const uint16_t* __restrict__ x, const uint16_t* __restr
             const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&shA[cur][row1][kc + 8]);
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
-                const int nr = nt * 8 + gq;
+                const int nr = warp_n * 64 + nt * 8 + gq;
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&shB[cur][nr][kc]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&shB[cur][nr][kc + 8]);
                 mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, b0, b1);
             }
         }
-        __syncthreads();
-        cur = nxt;
+        if (has_next) {
+            vis_cp_wait<0>();
+            __syncthreads();
+            cur ^= 1;
+        }
     }
-    const int r0 = row_base + warp * 16 + gq;
+    const int r0 = row_base + warp_m * 16 + gq;
     const int r1 = r0 + 8;
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
-        const int col = col_base + nt * 8 + tg * 2;
+        const int col = col_base + warp_n * 64 + nt * 8 + tg * 2;
         if (col + 1 < N) {
             if (r0 < M) {
                 y[(size_t)r0 * N + col] = acc[nt][0];
@@ -513,15 +668,17 @@ void bf16_gemm_tc(const uint16_t* x, const uint16_t* w, float* y, int M, int N, 
                   cudaStream_t s) {
     if (M <= 0 || N <= 0 || K <= 0) return;
     if (K % 16 != 0) throw std::runtime_error("bf16_gemm_tc: K must be multiple of 16");
-    dim3 grid((N + 63) / 64, (M + 63) / 64, 1);
-    bf16_gemm_tc_kernel<<<grid, 128, 0, s>>>(x, w, y, M, N, K);
+    dim3 grid((N + 127) / 128, (M + 63) / 64, 1);
+    bf16_gemm_tc_kernel<<<grid, 256, 0, s>>>(x, w, y, M, N, K);
     ck(cudaGetLastError(), "bf16_gemm_tc");
 }
 
 bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
                        int canvas_w, int canvas_h, const VisionLayout& l,
                        void* workspace_dev, size_t workspace_bytes,
-                       EncodedImage& out, std::string& err) {
+                       EncodedImage& out, std::string& err,
+                       const void* host_weight_cache, const VisionWeightLayout* weight_layout,
+                       bool cache_on_device) {
     if (!workspace_dev || workspace_bytes < l.total) {
         err = "vision workspace too small";
         return false;
@@ -543,50 +700,116 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
                                          (size_t)2304 * VH * 4, (size_t)VH * 1536 * 2});
     uint8_t* stage = nullptr;
     bool pinned = false;
-    cudaEvent_t ev = nullptr;
+    cudaEvent_t ev_copy[2] = {nullptr, nullptr};
+    cudaEvent_t ev_gpu[2] = {nullptr, nullptr};
+    cudaEvent_t ev_merge = nullptr;
+    cudaStream_t copy_stream = nullptr;
+    const bool use_cache = (host_weight_cache != nullptr && weight_layout != nullptr);
+    const bool use_dev_cache = use_cache && cache_on_device;
+    const uint8_t* hc = reinterpret_cast<const uint8_t*>(host_weight_cache);
+    const VisionWeightLayout wl = weight_layout ? *weight_layout : VisionWeightLayout{};
     try {
         void* sp = nullptr;
-        if (cudaHostAlloc(&sp, stage_bytes, cudaHostAllocDefault) == cudaSuccess) {
-            stage = reinterpret_cast<uint8_t*>(sp);
-            pinned = true;
-        } else {
-            (void)cudaGetLastError();
-            stage = static_cast<uint8_t*>(std::malloc(stage_bytes));
-            if (!stage) throw std::runtime_error("vision staging allocation failed");
+        if (!use_cache) {
+            if (cudaHostAlloc(&sp, stage_bytes, cudaHostAllocDefault) == cudaSuccess) {
+                stage = reinterpret_cast<uint8_t*>(sp);
+                pinned = true;
+            } else {
+                (void)cudaGetLastError();
+                stage = static_cast<uint8_t*>(std::malloc(stage_bytes));
+                if (!stage) throw std::runtime_error("vision staging allocation failed");
+            }
         }
-        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "vision event create");
+        ck(cudaEventCreateWithFlags(&ev_copy[0], cudaEventDisableTiming), "vision event create");
+        ck(cudaEventCreateWithFlags(&ev_copy[1], cudaEventDisableTiming), "vision event create");
+        ck(cudaEventCreateWithFlags(&ev_gpu[0], cudaEventDisableTiming), "vision gpu event create");
+        ck(cudaEventCreateWithFlags(&ev_gpu[1], cudaEventDisableTiming), "vision gpu event create");
+        ck(cudaEventCreateWithFlags(&ev_merge, cudaEventDisableTiming), "vision merge event");
+        ck(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "vision copy stream");
+        uint8_t* bufs[2] = {stage, stage + lo.bytes};
+        uint8_t* layer_devs[2] = {ws + l.off_layer, ws + l.off_layer2};
+        static const bool vprof = std::getenv("XXQ_VISION_PROFILE") != nullptr;
+        std::vector<cudaEvent_t> ev_pairs;
+        double host_wait_s = 0.0;
+        double fill_host_s = 0.0;
+        double bufwait_s = 0.0;
+        auto vnow = []() {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        auto vmark = [&]() -> size_t {
+            if (!vprof) return 0;
+            cudaEvent_t e;
+            cudaEventCreate(&e);
+            ev_pairs.push_back(e);
+            cudaEventRecord(e, 0);
+            return ev_pairs.size();
+        };
 
         // ---- static small tensors and merger weights ----
-        float* pos_host = reinterpret_cast<float*>(stage);
-        read_bf16_f32(W, "model.visual.pos_embed.weight", (size_t)2304 * VH, pos_host);
-        ck(cudaMemcpyAsync(ws + l.off_pos, pos_host, (size_t)2304 * VH * 4, cudaMemcpyHostToDevice, 0),
-           "vision pos upload");
-        ck(cudaStreamSynchronize(0), "vision pos sync");
-        read_raw(W, "model.visual.patch_embed.proj.weight", (size_t)VH * 1536 * 2, stage);
-        ck(cudaMemcpyAsync(ws + l.off_patch_w, stage, (size_t)VH * 1536 * 2, cudaMemcpyHostToDevice, 0),
-           "vision patch weight upload");
-        ck(cudaStreamSynchronize(0), "vision patch weight sync");
-        float* sb = reinterpret_cast<float*>(stage);
-        read_bf16_f32(W, "model.visual.patch_embed.proj.bias", VH, sb);
-        ck(cudaMemcpyAsync(ws + l.off_patch_b, sb, (size_t)VH * 4, cudaMemcpyHostToDevice, 0),
-           "vision patch bias upload");
-        ck(cudaStreamSynchronize(0), "vision patch bias sync");
-        read_bf16_f32(W, "model.visual.merger.norm.weight", VH, sb);
-        ck(cudaMemcpyAsync(ws + l.off_mnorm_w, sb, (size_t)VH * 4, cudaMemcpyHostToDevice, 0),
-           "vision merger norm w upload");
-        ck(cudaStreamSynchronize(0), "vision merger norm w sync");
-        read_bf16_f32(W, "model.visual.merger.norm.bias", VH, sb);
-        ck(cudaMemcpyAsync(ws + l.off_mnorm_b, sb, (size_t)VH * 4, cudaMemcpyHostToDevice, 0),
-           "vision merger norm b upload");
-        ck(cudaStreamSynchronize(0), "vision merger norm b sync");
-        read_bf16_f32(W, "model.visual.merger.linear_fc1.bias", 4 * VH, sb);
-        ck(cudaMemcpyAsync(ws + l.off_mm1_b, sb, (size_t)4 * VH * 4, cudaMemcpyHostToDevice, 0),
-           "vision merger bias1 upload");
-        ck(cudaStreamSynchronize(0), "vision merger bias1 sync");
-        read_bf16_f32(W, "model.visual.merger.linear_fc2.bias", VPROJ, sb);
-        ck(cudaMemcpyAsync(ws + l.off_mm2_b, sb, (size_t)VPROJ * 4, cudaMemcpyHostToDevice, 0),
-           "vision merger bias2 upload");
-        ck(cudaStreamSynchronize(0), "vision merger bias2 sync");
+        std::vector<float> static_host;
+        if (use_dev_cache) {
+            // Weights are already resident in VRAM; no uploads needed for this call.
+        } else if (use_cache) {
+            ck(cudaMemcpyAsync(ws + l.off_pos, hc + wl.off_pos, (size_t)2304 * VH * 4,
+                               cudaMemcpyHostToDevice, copy_stream), "vision pos upload");
+            ck(cudaMemcpyAsync(ws + l.off_patch_w, hc + wl.off_patch_w, (size_t)VH * 1536 * 2,
+                               cudaMemcpyHostToDevice, copy_stream), "vision patch w upload");
+            ck(cudaMemcpyAsync(ws + l.off_patch_b, hc + wl.off_patch_b, (size_t)VH * 4,
+                               cudaMemcpyHostToDevice, copy_stream), "vision patch b upload");
+            ck(cudaMemcpyAsync(ws + l.off_mnorm_w, hc + wl.off_mnorm_w, (size_t)VH * 4,
+                               cudaMemcpyHostToDevice, copy_stream), "vision mnorm w upload");
+            ck(cudaMemcpyAsync(ws + l.off_mnorm_b, hc + wl.off_mnorm_b, (size_t)VH * 4,
+                               cudaMemcpyHostToDevice, copy_stream), "vision mnorm b upload");
+            ck(cudaMemcpyAsync(ws + l.off_mm1_b, hc + wl.off_mm1_b, (size_t)4 * VH * 4,
+                               cudaMemcpyHostToDevice, copy_stream), "vision mm1 b upload");
+            ck(cudaMemcpyAsync(ws + l.off_mm2_b, hc + wl.off_mm2_b, (size_t)VPROJ * 4,
+                               cudaMemcpyHostToDevice, copy_stream), "vision mm2 b upload");
+            ck(cudaEventRecord(ev_merge, copy_stream), "vision static record");
+            ck(cudaStreamWaitEvent(0, ev_merge, 0), "vision static wait");
+        } else {
+            {
+                float* pos_host = reinterpret_cast<float*>(stage);
+                read_bf16_f32(W, "model.visual.pos_embed.weight", (size_t)2304 * VH, pos_host);
+                ck(cudaMemcpyAsync(ws + l.off_pos, pos_host, (size_t)2304 * VH * 4,
+                                   cudaMemcpyHostToDevice, copy_stream), "vision pos upload");
+                ck(cudaStreamSynchronize(copy_stream), "vision pos sync");
+                read_raw(W, "model.visual.patch_embed.proj.weight", (size_t)VH * 1536 * 2, stage);
+                ck(cudaMemcpyAsync(ws + l.off_patch_w, stage, (size_t)VH * 1536 * 2,
+                                   cudaMemcpyHostToDevice, copy_stream),
+                   "vision patch weight upload");
+                ck(cudaStreamSynchronize(copy_stream), "vision patch weight sync");
+            }
+            const size_t n_tiny = std::max<size_t>({(size_t)4 * VH, (size_t)VPROJ, (size_t)VH});
+            static_host.assign(n_tiny, 0.f);
+            ck(cudaStreamSynchronize(0), "vision stream sync pre");
+            auto upload_small = [&](const char* name, size_t elems, size_t dst_off) {
+                read_bf16_f32(W, name, elems, static_host.data());
+                ck(cudaMemcpyAsync(ws + dst_off, static_host.data(), elems * 4,
+                                   cudaMemcpyHostToDevice, 0), "vision small upload");
+                ck(cudaStreamSynchronize(0), "vision small upload sync");
+            };
+            upload_small("model.visual.patch_embed.proj.bias", VH, l.off_patch_b);
+            upload_small("model.visual.merger.norm.weight", VH, l.off_mnorm_w);
+            upload_small("model.visual.merger.norm.bias", VH, l.off_mnorm_b);
+            upload_small("model.visual.merger.linear_fc1.bias", 4 * VH, l.off_mm1_b);
+            upload_small("model.visual.merger.linear_fc2.bias", VPROJ, l.off_mm2_b);
+            ck(cudaEventRecord(ev_merge, copy_stream), "vision static record");
+            ck(cudaStreamWaitEvent(0, ev_merge, 0), "vision static wait");
+        }
+
+        // Preload the first transformer layer while patch embedding runs.
+        if (!use_dev_cache) {
+            if (use_cache) {
+                ck(cudaMemcpyAsync(layer_devs[0], hc + wl.off_layers, lo.bytes,
+                                   cudaMemcpyHostToDevice, copy_stream),
+                   "vision layer 0 upload");
+            } else {
+                fill_layer_stage(W, 0, bufs[0], lo);
+                ck(cudaMemcpyAsync(layer_devs[0], bufs[0], lo.bytes, cudaMemcpyHostToDevice,
+                                   copy_stream), "vision layer 0 upload");
+            }
+            ck(cudaEventRecord(ev_copy[0], copy_stream), "vision layer 0 event");
+        }
 
         // Patch rows to device (already bf16-rounded floats; pack to bf16 bits).
         std::vector<uint16_t> patches16(patches.size());
@@ -608,26 +831,91 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
         __half* vh = reinterpret_cast<__half*>(ws + l.off_v);
         float* d_out = reinterpret_cast<float*>(ws + l.off_out);
         const int gx = l.gx_patches, gy = l.gy_patches;
+        const uint8_t* wbase = use_dev_cache ? hc : ws;
+        const uint16_t* w_patch = reinterpret_cast<const uint16_t*>(use_dev_cache ? (hc + wl.off_patch_w) : (ws + l.off_patch_w));
+        const float* p_patch_b = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_patch_b) : (ws + l.off_patch_b));
+        const float* p_pos = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_pos) : (ws + l.off_pos));
+        const float* p_mnorm_w = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_mnorm_w) : (ws + l.off_mnorm_w));
+        const float* p_mnorm_b = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_mnorm_b) : (ws + l.off_mnorm_b));
+        const uint16_t* p_mm1_w = reinterpret_cast<const uint16_t*>(use_dev_cache ? (hc + wl.off_mm1_w) : (ws + l.off_mm1_w));
+        const float* p_mm1_b = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_mm1_b) : (ws + l.off_mm1_b));
+        const uint16_t* p_mm2_w = reinterpret_cast<const uint16_t*>(use_dev_cache ? (hc + wl.off_mm2_w) : (ws + l.off_mm2_w));
+        const float* p_mm2_b = reinterpret_cast<const float*>(use_dev_cache ? (hc + wl.off_mm2_b) : (ws + l.off_mm2_b));
+        (void)wbase;
 
+        size_t mark_patch0 = vmark();
         bf16_gemm_tc(reinterpret_cast<const uint16_t*>(ws + l.off_patches),
-                     reinterpret_cast<const uint16_t*>(ws + l.off_patch_w), x, n, VH, 1536, 0);
-        embed_finish_k<<<n, 128, 0, 0>>>(x, reinterpret_cast<const float*>(ws + l.off_patch_b),
-                                         reinterpret_cast<const float*>(ws + l.off_pos), gx, gy);
+                     w_patch, x, n, VH, 1536, 0);
+        embed_finish_k<<<n, 128, 0, 0>>>(x, p_patch_b, p_pos, gx, gy);
         ck(cudaGetLastError(), "vision embed_finish");
         const int rthreads = 256;
         rope_table_k<<<(n + rthreads - 1) / rthreads, rthreads, 0, 0>>>(rope, n, gx);
         ck(cudaGetLastError(), "vision rope table");
+        size_t mark_patch1 = vmark();
 
         // ---- 27 transformer blocks ----
-        uint8_t* layer_dev = ws + l.off_layer;
-        fill_layer_stage(W, 0, stage, lo);
-        ck(cudaMemcpyAsync(layer_dev, stage, lo.bytes, cudaMemcpyHostToDevice, 0), "vision layer 0 upload");
-        ck(cudaEventRecord(ev, 0), "vision layer 0 event");
-        ck(cudaEventSynchronize(ev), "vision layer 0 wait");
         const float eps = 1e-6f;
         const float scale_log2 = (1.0f / sqrtf((float)VD)) * 1.4426950408889634f;
+        bool copy_busy[2] = {true, false};
+        bool gpu_used[2] = {false, false};
+        bool merger_preloaded = false;
+        size_t mark_last_l1 = 0;
         for (int lyr = 0; lyr < VDEPTH; ++lyr) {
-            const uint8_t* lw = layer_dev;
+            const int cur = lyr & 1;
+            if (!use_dev_cache)
+                ck(cudaStreamWaitEvent(0, ev_copy[cur], 0), "vision layer wait");
+            size_t mark_l0 = vmark();
+            double host_t0 = vprof ? vnow() : 0.0;
+            std::thread pre;
+            std::exception_ptr pre_exc;
+            if (!use_cache) {
+                if (lyr + 1 < VDEPTH) {
+                    const int nxt = cur ^ 1;
+                    if (copy_busy[nxt]) {
+                        double bw0 = vprof ? vnow() : 0.0;
+                        ck(cudaEventSynchronize(ev_copy[nxt]), "vision buffer wait");
+                        if (vprof) bufwait_s += vnow() - bw0;
+                        copy_busy[nxt] = false;
+                    }
+                    pre = std::thread([&, lyr, nxt]() {
+                        try {
+                            double f0 = vprof ? vnow() : 0.0;
+                            fill_layer_stage(W, lyr + 1, bufs[nxt], lo);
+                            if (vprof) fill_host_s += vnow() - f0;
+                        } catch (...) {
+                            pre_exc = std::current_exception();
+                        }
+                    });
+                } else {
+                    // Overlap the merger weight upload with the final block.
+                    ck(cudaEventSynchronize(ev_copy[0]), "vision merger buffer0 wait");
+                    ck(cudaEventSynchronize(ev_copy[1]), "vision merger buffer1 wait");
+                    copy_busy[0] = copy_busy[1] = false;
+                    pre = std::thread([&]() {
+                        try {
+                            const size_t mm1_b = (size_t)4 * VH * 4 * VH * 2;
+                            const size_t mm2_b = (size_t)VPROJ * 4 * VH * 2;
+                            std::exception_ptr mexc;
+                            std::thread mt([&]() {
+                                try {
+                                    read_raw(W, "model.visual.merger.linear_fc2.weight", mm2_b,
+                                             stage + up256(mm1_b));
+                                } catch (...) {
+                                    mexc = std::current_exception();
+                                }
+                            });
+                            read_raw(W, "model.visual.merger.linear_fc1.weight", mm1_b, stage);
+                            mt.join();
+                            if (mexc) std::rethrow_exception(mexc);
+                        } catch (...) {
+                            pre_exc = std::current_exception();
+                        }
+                    });
+                    merger_preloaded = true;
+                }
+            }
+            const uint8_t* lw = use_dev_cache
+                ? (hc + wl.off_layers + (size_t)lyr * wl.layer_bytes) : layer_devs[cur];
             auto lf = [&](size_t off) { return reinterpret_cast<const float*>(lw + off); };
             const uint16_t* wqkv = reinterpret_cast<const uint16_t*>(lw + lo.qkv_w);
             const uint16_t* wproj = reinterpret_cast<const uint16_t*>(lw + lo.proj_w);
@@ -635,66 +923,150 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
             const uint16_t* wfc2 = reinterpret_cast<const uint16_t*>(lw + lo.fc2_w);
             layernorm_k<<<(n + 3) / 4, 128, 0, 0>>>(x, lf(lo.ln1w), lf(lo.ln1b), act, n, VH, eps);
             ck(cudaGetLastError(), "vision ln1");
+            if (vprof) vmark();
             bf16_gemm_tc(act, wqkv, g, n, 3 * VH, VH, 0);
+            if (vprof) vmark();
             qkv_epilogue_k<<<n, 128, 0, 0>>>(g, lf(lo.bqkv), rope, qh, kh, vh, n);
             ck(cudaGetLastError(), "vision qkv epi");
+            if (vprof) vmark();
             attention_k<VD, VDP><<<dim3((n + 63) / 64, VHEAD, 1), 128, 0, 0>>>(qh, kh, vh, act, n, 0, n, scale_log2);
             ck(cudaGetLastError(), "vision attention");
+            if (vprof) vmark();
             bf16_gemm_tc(act, wproj, g, n, VH, VH, 0);
+            if (vprof) vmark();
             bias_residual_k<<<(int)(((size_t)n * VH + 255) / 256), 256, 0, 0>>>(x, g, lf(lo.bo), (size_t)n * VH, VH);
+            if (vprof) vmark();
             layernorm_k<<<(n + 3) / 4, 128, 0, 0>>>(x, lf(lo.ln2w), lf(lo.ln2b), act, n, VH, eps);
+            if (vprof) vmark();
             bf16_gemm_tc(act, wfc1, g, n, VF, VH, 0);
+            if (vprof) vmark();
             bias_gelu_k<<<(int)(((size_t)n * VF + 255) / 256), 256, 0, 0>>>(g, lf(lo.bup), act, (size_t)n * VF, VF);
+            if (vprof) vmark();
             bf16_gemm_tc(act, wfc2, g, n, VH, VF, 0);
+            if (vprof) vmark();
             bias_residual_k<<<(int)(((size_t)n * VH + 255) / 256), 256, 0, 0>>>(x, g, lf(lo.bdown), (size_t)n * VH, VH);
             ck(cudaGetLastError(), "vision layer");
-            if (lyr + 1 < VDEPTH) {
-                fill_layer_stage(W, lyr + 1, stage, lo);
-                ck(cudaMemcpyAsync(layer_dev, stage, lo.bytes, cudaMemcpyHostToDevice, 0),
-                   "vision layer upload");
-                ck(cudaEventRecord(ev, 0), "vision layer event");
-                ck(cudaEventSynchronize(ev), "vision layer wait");
+            size_t mark_l1 = vmark();
+            mark_last_l1 = mark_l1;
+            if (!use_dev_cache) {
+                ck(cudaEventRecord(ev_gpu[cur], 0), "vision gpu layer record");
+                gpu_used[cur] = true;
+            }
+            if (pre.joinable()) pre.join();
+            if (vprof) host_wait_s += vnow() - host_t0;
+            if (pre_exc) std::rethrow_exception(pre_exc);
+            if (use_dev_cache) {
+                // weights resident; nothing to transfer
+            } else if (lyr + 1 < VDEPTH) {
+                const int nxt = cur ^ 1;
+                if (gpu_used[nxt])
+                    ck(cudaStreamWaitEvent(copy_stream, ev_gpu[nxt], 0),
+                       "vision layer dev wait");
+                if (use_cache)
+                    ck(cudaMemcpyAsync(layer_devs[nxt],
+                                       hc + wl.off_layers + (size_t)(lyr + 1) * wl.layer_bytes,
+                                       lo.bytes, cudaMemcpyHostToDevice, copy_stream),
+                       "vision layer upload");
+                else
+                    ck(cudaMemcpyAsync(layer_devs[nxt], bufs[nxt], lo.bytes,
+                                       cudaMemcpyHostToDevice, copy_stream),
+                       "vision layer upload");
+                ck(cudaEventRecord(ev_copy[nxt], copy_stream), "vision layer event");
+                copy_busy[nxt] = true;
+            } else {
+                const size_t mm1_b = up256((size_t)4 * VH * 4 * VH * 2);
+                const size_t mm2_b = up256((size_t)VPROJ * 4 * VH * 2);
+                if (use_cache) {
+                    ck(cudaMemcpyAsync(ws + l.off_mm1_w, hc + wl.off_mm1_w,
+                                       (size_t)4 * VH * 4 * VH * 2, cudaMemcpyHostToDevice,
+                                       copy_stream), "vision mm1 upload");
+                    ck(cudaMemcpyAsync(ws + l.off_mm2_w, hc + wl.off_mm2_w,
+                                       (size_t)VPROJ * 4 * VH * 2, cudaMemcpyHostToDevice,
+                                       copy_stream), "vision mm2 upload");
+                } else {
+                    ck(cudaMemcpyAsync(ws + l.off_mm1_w, stage, (size_t)4 * VH * 4 * VH * 2,
+                                       cudaMemcpyHostToDevice, copy_stream), "vision mm1 upload");
+                    ck(cudaMemcpyAsync(ws + l.off_mm2_w, stage + mm1_b,
+                                       (size_t)VPROJ * 4 * VH * 2, cudaMemcpyHostToDevice,
+                                       copy_stream), "vision mm2 upload");
+                }
+                ck(cudaEventRecord(ev_merge, copy_stream), "vision merge upload event");
             }
         }
-        ck(cudaStreamSynchronize(0), "vision layers sync");
+        if (!use_dev_cache) ck(cudaStreamWaitEvent(0, ev_merge, 0), "vision merge wait");
+        size_t mark_merge0 = vmark();
 
-        // ---- merger ----
-        const size_t mm1_bytes = (size_t)4 * VH * 4 * VH * 2;
-        const size_t mm2_bytes = (size_t)VPROJ * 4 * VH * 2;
-        read_raw(W, "model.visual.merger.linear_fc1.weight", mm1_bytes, stage);
-        ck(cudaMemcpyAsync(ws + l.off_mm1_w, stage, mm1_bytes, cudaMemcpyHostToDevice, 0),
-           "vision mm1 upload");
-        ck(cudaStreamSynchronize(0), "vision mm1 sync");
-        read_raw(W, "model.visual.merger.linear_fc2.weight", mm2_bytes, stage);
-        ck(cudaMemcpyAsync(ws + l.off_mm2_w, stage, mm2_bytes, cudaMemcpyHostToDevice, 0),
-           "vision mm2 upload");
-        ck(cudaStreamSynchronize(0), "vision mm2 sync");
-        layernorm_k<<<(n + 3) / 4, 128, 0, 0>>>(x, reinterpret_cast<const float*>(ws + l.off_mnorm_w),
-                                               reinterpret_cast<const float*>(ws + l.off_mnorm_b), act, n, VH, eps);
-        bf16_gemm_tc(act, reinterpret_cast<const uint16_t*>(ws + l.off_mm1_w), g, m, 4 * VH,
-                     4 * VH, 0);
+        // ---- merger (weights preloaded during the final block) ----
+        (void)merger_preloaded;
+        layernorm_k<<<(n + 3) / 4, 128, 0, 0>>>(x, p_mnorm_w, p_mnorm_b, act, n, VH, eps);
+        bf16_gemm_tc(act, p_mm1_w, g, m, 4 * VH, 4 * VH, 0);
         bias_gelu_k<<<(int)(((size_t)m * 4 * VH + 255) / 256), 256, 0, 0>>>(
-            g, reinterpret_cast<const float*>(ws + l.off_mm1_b), act, (size_t)m * 4 * VH, 4 * VH);
-        bf16_gemm_tc(act, reinterpret_cast<const uint16_t*>(ws + l.off_mm2_w), g, m, VPROJ,
-                     4 * VH, 0);
+            g, p_mm1_b, act, (size_t)m * 4 * VH, 4 * VH);
+        bf16_gemm_tc(act, p_mm2_w, g, m, VPROJ, 4 * VH, 0);
         bias_copy_k<<<(int)(((size_t)m * VPROJ + 255) / 256), 256, 0, 0>>>(
-            g, reinterpret_cast<const float*>(ws + l.off_mm2_b), d_out, (size_t)m * VPROJ, VPROJ);
+            g, p_mm2_b, d_out, (size_t)m * VPROJ, VPROJ);
         ck(cudaGetLastError(), "vision merger");
+        size_t mark_merge1 = vmark();
+        if (vprof) {
+            ck(cudaStreamSynchronize(0), "vision prof sync");
+            auto span = [&](size_t a, size_t b) {
+                if (!a || !b || b <= a) return 0.0;
+                float ms = 0.f;
+                cudaEventElapsedTime(&ms, ev_pairs[a - 1], ev_pairs[b - 1]);
+                return (double)ms / 1000.0;
+            };
+            double layers_gpu = 0.0;
+            // events order: patch0, patch1, then (layer0 start, layer0 end, ...)
+            for (int l = 0; l < VDEPTH; ++l) {
+                size_t i0 = 2 + (size_t)l * 2;
+                size_t i1 = i0 + 1;
+                size_t id0 = i0 + 1, id1 = i1 + 1;
+                layers_gpu += span(id0, id1);
+            }
+            const int kPer = 12;
+            const char* names[11] = {"ln1", "qkv_gemm", "qkv_epi", "attn", "proj_gemm",
+                                     "res1", "ln2", "fc1_gemm", "gelu", "fc2_gemm", "res2"};
+            double sums[11] = {};
+            for (int l = 0; l < VDEPTH; ++l) {
+                for (int j = 0; j < 11; ++j) {
+                    size_t base = 2 + (size_t)l * kPer;
+                    sums[j] += span(base + 1 + (size_t)j, base + 2 + (size_t)j);
+                }
+            }
+            std::fprintf(stderr,
+                         "vision_prof: patch=%.4f layers_gpu=%.4f merger=%.4f host_loop=%.4f\n",
+                         span(mark_patch0, mark_patch1), layers_gpu,
+                         span(mark_merge0, mark_merge1), host_wait_s);
+            std::fprintf(stderr, "vision_prof_host: fill=%.4f bufwait=%.4f\n", fill_host_s, bufwait_s);
+            for (int j = 0; j < 11; ++j)
+                std::fprintf(stderr, "vision_prof_%s=%.4f", names[j], sums[j]);
+            std::fprintf(stderr, "\n");
+            (void)mark_last_l1;
+            for (auto e : ev_pairs) cudaEventDestroy(e);
+        }
         const size_t out_elems = (size_t)m * VPROJ;
         out.embeddings.resize(out_elems);
         ck(cudaMemcpyAsync(out.embeddings.data(), d_out, out_elems * 4, cudaMemcpyDeviceToHost, 0),
            "vision result copy");
         ck(cudaStreamSynchronize(0), "vision result sync");
 
+        for (int i = 0; i < 2; ++i) { cudaEventDestroy(ev_copy[i]); cudaEventDestroy(ev_gpu[i]); }
+        cudaEventDestroy(ev_merge);
+        cudaStreamDestroy(copy_stream);
         if (pinned) cudaFreeHost(stage);
         else free(stage);
-        if (ev) cudaEventDestroy(ev);
         out.rows = m;
         out.gx = l.gx_patches / 2;
         out.gy = l.gy_patches / 2;
         return true;
     } catch (const std::exception& e) {
-        if (ev) { (void)cudaStreamSynchronize(0); cudaEventDestroy(ev); }
+        (void)cudaStreamSynchronize(0);
+        for (int i = 0; i < 2; ++i) {
+            if (ev_copy[i]) cudaEventDestroy(ev_copy[i]);
+            if (ev_gpu[i]) cudaEventDestroy(ev_gpu[i]);
+        }
+        if (ev_merge) cudaEventDestroy(ev_merge);
+        if (copy_stream) cudaStreamDestroy(copy_stream);
         if (stage) { if (pinned) cudaFreeHost(stage); else free(stage); }
         err = e.what();
         return false;

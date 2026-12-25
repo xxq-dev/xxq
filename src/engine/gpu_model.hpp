@@ -290,8 +290,16 @@ private:
     size_t exp_bounce_size_ = 0;
     void* moe_preh_pin_ = nullptr;
     size_t moe_preh_pin_bytes_ = 0;
+    void* vision_ws_ = nullptr;
+    size_t vision_ws_bytes_ = 0;
+    void* vision_weight_cache_ = nullptr;
+    size_t vision_weight_cache_bytes_ = 0;
+    bool vision_weight_cache_failed_ = false;
     // Long-prefill background host prefetch: final-layout records for one layer.
     uint8_t* exp_prefetch_buf_ = nullptr;
+    uint8_t* exp_prefetch_buf2_ = nullptr;
+    uint8_t* exp_prefetch_ready_buf_ = nullptr;
+    uint8_t* exp_prefetch_dst_buf_ = nullptr;
     bool exp_prefetch_pinned_ = false;
     uint8_t* exp_prefetch_bounce_ = nullptr;
     int exp_prefetch_ready_layer_ = -1;
@@ -372,7 +380,7 @@ private:
     void open_odirect_fds();
     void close_odirect_fds();
     bool using_odirect() const;
-    void prefetch_expert_layer_host(int layer);
+    void prefetch_expert_layer_host(int layer, uint8_t* dst);
     void prefetch_experts_host_decode(int layer, const int32_t* sel, int K);
     void prefetch_ple_pages(const int64_t* toks, int n, int64_t id0, int64_t id1);
     void load_expert_record(uint8_t* dst, int layer, int expert, bool use_direct);
