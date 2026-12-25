@@ -1645,7 +1645,7 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* red) {
 
 // Register-buffered softmax: reads each score once and writes normalized probs once.
 // nmax<=2060, 256 threads -> at most 9 elements per thread.
-template <bool HALF_OUT>
+template <bool HALF_OUT, bool HALF_IN = false>
 __global__ __launch_bounds__(256)
 void qsa_batch_softmax_kernel(float* __restrict__ probs, void* __restrict__ probs_half,
                               const int32_t* __restrict__ ntok, int m, int nmax) {
@@ -1654,6 +1654,7 @@ void qsa_batch_softmax_kernel(float* __restrict__ probs, void* __restrict__ prob
     if (qi >= m) return;
     const int n = ntok[qi];
     const size_t row_off = ((size_t)qi * 16 + h) * nmax;
+    const __half* row_h = reinterpret_cast<const __half*>(probs_half) + row_off;
     const float* row = probs + row_off;
     __shared__ float red[8];
     const int tid = threadIdx.x;
@@ -1662,7 +1663,8 @@ void qsa_batch_softmax_kernel(float* __restrict__ probs, void* __restrict__ prob
 #pragma unroll
     for (int j = 0; j < 9; ++j) {
         const int i = tid + j * 256;
-        const float x = (i < n) ? row[i] : -1e30f;
+        float x = -1e30f;
+        if (i < n) x = HALF_IN ? __half2float(row_h[i]) : row[i];
         v[j] = x;
         mx = fmaxf(mx, x);
     }
@@ -2002,7 +2004,7 @@ __device__ __forceinline__ void q8_tc_issue_tile_load(
     }
 }
 
-template <typename ScaleT, int NUM_STAGES = 3>
+template <typename ScaleT, int NUM_STAGES = 3, bool HALF_OUT = false>
 __global__ void __launch_bounds__(128, NUM_STAGES == 3 ? 6 : 8)
 qsa_batch_scores_q8_tc_kernel(const float* __restrict__ qrope,
                               const int8_t* __restrict__ kq_buf,
@@ -2104,7 +2106,12 @@ qsa_batch_scores_q8_tc_kernel(const float* __restrict__ qrope,
         if (ti < t1) {
             const float total = smem_S[0][out_j][out_k] + smem_S[1][out_j][out_k] +
                                 smem_S[2][out_j][out_k] + smem_S[3][out_j][out_k];
-            out_head_ptr[ti] = total * scale;
+            const float sc = total * scale;
+            if constexpr (HALF_OUT)
+                reinterpret_cast<uint16_t*>(scores)[((size_t)qi * 16 + kvh * 8 + out_j) * nmax + ti] =
+                    __half_as_ushort(__float2half_rn(sc));
+            else
+                out_head_ptr[ti] = sc;
         }
     }
 }
@@ -2907,6 +2914,16 @@ void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16
     }
 }
 
+static void qsa_batch_scores_q8_tc_halfout(const float* qrope, const int8_t* kq_buf,
+                                           const float* k_scale, const int32_t* indices,
+                                           const int32_t* ntok, int m, int nmax,
+                                           void* scores_half, int kv_dim, float scale, int split,
+                                           int kv_heads, cudaStream_t s);
+static void qsa_batch_scores_q8_tc_halfout(const float* qrope, const int8_t* kq_buf,
+                                           const uint16_t* k_scale_bits, const int32_t* indices,
+                                           const int32_t* ntok, int m, int nmax, void* scores_half,
+                                           int kv_dim, float scale, int split, int kv_heads,
+                                           cudaStream_t s);
 void qsa_batch_attention_q8(const float* qrope, const int8_t* kq_buf, const uint16_t* k_scale,
                             const int8_t* vq_buf, const uint16_t* v_scale, const int32_t* indices,
                             const int32_t* ntok, int m, int nmax, float* o_pre, float* tmp_probs,
@@ -2918,11 +2935,6 @@ void qsa_batch_attention_q8(const float* qrope, const int8_t* kq_buf, const uint
     const int split = (m <= 64) ? 8 : ((m <= 128) ? 4 : 2);
     auto apnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-    if (aprof) { cudaStreamSynchronize(s); a0 = apnow(); }
-    qsa_batch_scores_q8_tc(qrope, kq_buf, k_scale, indices, ntok, m, nmax, tmp_probs, kv_dim,
-                           scale, split, kv_heads, s);
-    ck(cudaGetLastError(), "qsa_batch_scores_q8_tc_call");
-    if (aprof) { cudaStreamSynchronize(s); a1 = apnow(); }
     static const bool pv_scalar = []() {
         const char* e = std::getenv("XXQ_QSA_PV_SCALAR");
         return e && std::atoi(e) != 0;
@@ -2933,7 +2945,26 @@ void qsa_batch_attention_q8(const float* qrope, const int8_t* kq_buf, const uint
     }();
     const bool use_tc = !pv_scalar && tmp_probs_half != nullptr &&
                         (indices != nullptr || pv_dense_tc);
-    if (use_tc) {
+    const bool half_scores = use_tc && indices != nullptr;
+    if (aprof) { cudaStreamSynchronize(s); a0 = apnow(); }
+    if (half_scores) {
+        qsa_batch_scores_q8_tc_halfout(qrope, kq_buf, k_scale, indices, ntok, m, nmax,
+                                       tmp_probs_half, kv_dim, scale, split, kv_heads, s);
+    } else {
+        qsa_batch_scores_q8_tc(qrope, kq_buf, k_scale, indices, ntok, m, nmax, tmp_probs, kv_dim,
+                               scale, split, kv_heads, s);
+    }
+    ck(cudaGetLastError(), "qsa_batch_scores_q8_tc_call");
+    if (aprof) { cudaStreamSynchronize(s); a1 = apnow(); }
+    if (half_scores) {
+        qsa_batch_softmax_kernel<true, true><<<dim3(m, 16, 1), 256, 0, s>>>(
+            nullptr, tmp_probs_half, ntok, m, nmax);
+        ck(cudaGetLastError(), "qsa_batch_softmax");
+        if (aprof) { cudaStreamSynchronize(s); a2 = apnow(); }
+        qsa_batch_pv_q8_tc_kernel<<<dim3(m, 2, 1), 256, 0, s>>>(
+            reinterpret_cast<const __half*>(tmp_probs_half), vq_buf, v_scale, indices, ntok, m,
+            nmax, o_pre, kv_dim, kv_heads);
+    } else if (use_tc) {
         qsa_batch_softmax_kernel<true><<<dim3(m, 16, 1), 256, 0, s>>>(
             tmp_probs, tmp_probs_half, ntok, m, nmax);
         ck(cudaGetLastError(), "qsa_batch_softmax");
@@ -2966,7 +2997,10 @@ void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const floa
         throw std::runtime_error("qsa_batch_scores_q8_tc: expected kv_dim 512, kv_heads 2");
     static bool carveout_set = false;
     if (!carveout_set) {
-        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<float, 3>,
+        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<float, 3, false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<float, 3, true>,
                              cudaFuncAttributePreferredSharedMemoryCarveout,
                              cudaSharedmemCarveoutMaxShared);
         ck(cudaGetLastError(), "qsa_batch_scores_q8_tc carveout");
@@ -2974,9 +3008,37 @@ void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const floa
     }
     dim3 grid((unsigned)m, (unsigned)split, (unsigned)kv_heads);
     dim3 block(128, 1, 1);
-    qsa_batch_scores_q8_tc_kernel<float, 3><<<grid, block, 0, s>>>(
+    if (scores && false) {}
+    qsa_batch_scores_q8_tc_kernel<float, 3, false><<<grid, block, 0, s>>>(
         qrope, kq_buf, k_scale, indices, ntok, m, nmax, scores, kv_dim, scale, split, kv_heads);
     ck(cudaGetLastError(), "qsa_batch_scores_q8_tc");
+}
+
+static void qsa_batch_scores_q8_tc_halfout(const float* qrope, const int8_t* kq_buf,
+                                           const float* k_scale, const int32_t* indices,
+                                           const int32_t* ntok, int m, int nmax,
+                                           void* scores_half, int kv_dim, float scale, int split,
+                                           int kv_heads, cudaStream_t s) {
+    if (m <= 0) return;
+    if (kv_dim != 512 || kv_heads != 2)
+        throw std::runtime_error("qsa_batch_scores_q8_tc_halfout: expected kv_dim 512, kv_heads 2");
+    static bool carveout_set = false;
+    if (!carveout_set) {
+        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<float, 3, true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<float, 3, false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        ck(cudaGetLastError(), "qsa_batch_scores_q8_tc_halfout carveout");
+        carveout_set = true;
+    }
+    dim3 grid((unsigned)m, (unsigned)split, (unsigned)kv_heads);
+    dim3 block(128, 1, 1);
+    qsa_batch_scores_q8_tc_kernel<float, 3, true><<<grid, block, 0, s>>>(
+        qrope, kq_buf, k_scale, indices, ntok, m, nmax,
+        reinterpret_cast<float*>(scores_half), kv_dim, scale, split, kv_heads);
+    ck(cudaGetLastError(), "qsa_batch_scores_q8_tc_halfout");
 }
 
 void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const uint16_t* k_scale_bits,
@@ -2988,7 +3050,10 @@ void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const uint
         throw std::runtime_error("qsa_batch_scores_q8_tc: expected kv_dim 512, kv_heads 2");
     static bool carveout_set = false;
     if (!carveout_set) {
-        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<__half, 3>,
+        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<__half, 3, false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<__half, 3, true>,
                              cudaFuncAttributePreferredSharedMemoryCarveout,
                              cudaSharedmemCarveoutMaxShared);
         ck(cudaGetLastError(), "qsa_batch_scores_q8_tc half carveout");
@@ -2996,10 +3061,37 @@ void qsa_batch_scores_q8_tc(const float* qrope, const int8_t* kq_buf, const uint
     }
     dim3 grid((unsigned)m, (unsigned)split, (unsigned)kv_heads);
     dim3 block(128, 1, 1);
-    qsa_batch_scores_q8_tc_kernel<__half, 3><<<grid, block, 0, s>>>(
+    qsa_batch_scores_q8_tc_kernel<__half, 3, false><<<grid, block, 0, s>>>(
         qrope, kq_buf, reinterpret_cast<const __half*>(k_scale_bits), indices, ntok, m, nmax,
         scores, kv_dim, scale, split, kv_heads);
     ck(cudaGetLastError(), "qsa_batch_scores_q8_tc half");
+}
+
+static void qsa_batch_scores_q8_tc_halfout(const float* qrope, const int8_t* kq_buf,
+                                           const uint16_t* k_scale_bits, const int32_t* indices,
+                                           const int32_t* ntok, int m, int nmax, void* scores_half,
+                                           int kv_dim, float scale, int split, int kv_heads,
+                                           cudaStream_t s) {
+    if (m <= 0) return;
+    if (kv_dim != 512 || kv_heads != 2)
+        throw std::runtime_error("qsa_batch_scores_q8_tc_halfout: expected kv_dim 512, kv_heads 2");
+    static bool carveout_set = false;
+    if (!carveout_set) {
+        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<__half, 3, true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        cudaFuncSetAttribute(qsa_batch_scores_q8_tc_kernel<__half, 3, false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        ck(cudaGetLastError(), "qsa_batch_scores_q8_tc_halfout half carveout");
+        carveout_set = true;
+    }
+    dim3 grid((unsigned)m, (unsigned)split, (unsigned)kv_heads);
+    dim3 block(128, 1, 1);
+    qsa_batch_scores_q8_tc_kernel<__half, 3, true><<<grid, block, 0, s>>>(
+        qrope, kq_buf, reinterpret_cast<const __half*>(k_scale_bits), indices, ntok, m, nmax,
+        reinterpret_cast<float*>(scores_half), kv_dim, scale, split, kv_heads);
+    ck(cudaGetLastError(), "qsa_batch_scores_q8_tc_halfout half");
 }
 
 __global__ void set_int_kernel(int32_t* p, int v) { if (blockIdx.x == 0 && threadIdx.x == 0) *p = v; }
