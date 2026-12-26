@@ -15,10 +15,18 @@ PKG="xxq-${VERSION}-linux-x64-cuda"
 if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
   echo "package-release: bad version '$VERSION'" >&2; exit 2
 fi
-for f in "$ROOT/build/xxq-engine" "$ROOT/build/xxq-info" "$ROOT/xxq" "$ROOT/server/serve/server.py" "$ROOT/scripts/install.sh"; do
-  [ -f "$f" ] || { echo "package-release: missing $f (run 'make' first)" >&2; exit 1; }
+for f in "$ROOT/xxq" "$ROOT/server/serve/server.py" "$ROOT/scripts/install.sh"; do
+  [ -f "$f" ] || { echo "package-release: missing $f" >&2; exit 1; }
 done
+if [ ! -x "$ROOT/build/xxq-engine" ] || [ ! -x "$ROOT/build/xxq-info" ]; then
+  arch="${CUDA_ARCH:-86 89 120}"
+  ptx="${CUDA_PTX:-1}"
+  jobs="$(command -v nproc >/dev/null 2>&1 && nproc || echo 4)"
+  echo "package-release: build binaries missing; building with CUDA_ARCH=\"$arch\" CUDA_PTX=$ptx ..."
+  make -C "$ROOT" -j"$jobs" CUDA_ARCH="$arch" CUDA_PTX="$ptx"
+fi
 [ -x "$ROOT/build/xxq-engine" ] || { echo "package-release: build/xxq-engine is not executable" >&2; exit 1; }
+[ -x "$ROOT/build/xxq-info" ] || { echo "package-release: build/xxq-info is not executable" >&2; exit 1; }
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/xxq-package.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
