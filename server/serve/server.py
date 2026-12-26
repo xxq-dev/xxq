@@ -1044,6 +1044,17 @@ class StrataEngine:
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
         if log:                                          # #779: when an engine started (a crash report has the time)
             try:
+                if getattr(self, "xxq_engine", False):
+                    self.log.write(
+                        "\n"
+                        "     ▄▄▄▄  ▄▄▄▄   ▄▄▄▄  ▄▄▄▄    ▄▄███▄▄▄███\n"
+                        "      ▀█████▀▀     ▀█████▀▀   ▄████▀▀▀█████\n"
+                        "      ▄████▄       ▄████▄     ████   ▄████\n"
+                        "   ▄▄██▀▀▀███▄  ▄▄██▀▀▀███▄   ▀██████▀███▀\n"
+                        " ▄███▀                               ████\n"
+                        "                                    ▄███▀\n"
+                        "                                    ████\n"
+                    )
                 self.log.write(f"[xxq] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
                                f"{' '.join(args)}\n")
                 self.log.flush()
@@ -1057,8 +1068,7 @@ class StrataEngine:
         if nice:
             say_nice = pin.get("preexec_fn")
             pin["preexec_fn"] = lambda: (say_nice() if say_nice else None, os.nice(nice))[0]
-            print(f"[xxq] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
-                  "XXQ_ENGINE_NICE=0 turns it off)", flush=True)
+            print(f"[xxq] engine priority: nice +{nice} (XXQ_ENGINE_NICE=0 to disable)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
@@ -1352,30 +1362,29 @@ class StrataEngine:
         for line in reversed(wide.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                        "line: " + line.strip() + " - please report it at github.com/Niko1221/xxq/issues.")
+                        "line: " + line.strip() + " - please report it at github.com/xxq-dev/xxq/issues.")
         if (self.last_err or "").startswith("fatal GPU error"):    # #4350: the engine ended itself; the next request starts it again
             return ("The graphics card reported a fatal error (" + self.last_err[len("fatal GPU error:"):].strip()[:160] + "), so the engine "
-                    "ended. The next request starts it again. If this repeats, please report it at github.com/Niko1221/xxq/issues "
+                    "ended. The next request starts it again. If this repeats, please report it at github.com/xxq-dev/xxq/issues "
                     "with the log.")
         rc = self.exit_code()
         if rc is not None and rc >= 0 and not engine_crashed(rc) and self.last_err:  # its own last words on stdout: they say why
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
-                    "github.com/Niko1221/xxq/issues with the log.")
-        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
+                    "github.com/xxq-dev/xxq/issues with the log.")
+        last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR", "[xxq] error", "fatal"))), "")
         if rc is not None and rc >= 0 and not engine_crashed(rc) and last:          # it ended by itself: its own last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
-                    "report it at github.com/Niko1221/xxq/issues with the log.")
+                    "report it at github.com/xxq-dev/xxq/issues with the log.")
         card = next((x.strip() for x in reversed(tail.splitlines())
                      if re.search(r"out of memory", x, re.I) and re.search(r"cuda|hip|vram|gpu|graphics", x, re.I)), "")
         if card and rc != -9:                             # #5078: the engine aborted on a card that was full: not a RAM story, and no dmesg to read
             return ("The engine stopped because the graphics card ran out of memory (its log says: " + card[:200] + "). Close other programs "
-                    "that use the graphics card and try again. If it keeps happening, keep more graphics memory free: "
-                    "strata launch --set vram-reserve-mib=2048.")
+                    "that use the graphics card and try again. If it keeps happening, lower --max-context or use --experts 0 --ram-experts 0.")
         rt_note = rttime_limit_note() if rc == -9 else ""
         if rt_note:                                       # #3238: the kernel killed it, but not for RAM
             return ("The engine was ended by signal 9. " + rt_note + " If dmesg (sudo dmesg | grep -i -E 'killed "
-                    "process|out of memory') shows an out-of-memory kill instead, close other programs or use a smaller "
-                    "model (Q2_0 / IQ2_XS).")
+                    "process|out of memory') shows an out-of-memory kill instead, close other programs, lower "
+                    "--max-context, or set XXQ_RAM_EXPERTS=0.")
         # #7245: RAM is named only where something points at it: the engine's own log (bad_alloc ...), the kernel's kill (signal 9) or, on Linux and
         # macOS, an exit nobody can read. A crash the system itself reports (an access violation, a stack overrun, an illegal instruction, a SIGSEGV) is
         # a fault in the engine, and on Windows memory never ends a process by itself (it slows down): the 0.1.69 host-copy overrun died with
@@ -1384,21 +1393,21 @@ class StrataEngine:
         windows = sys.platform == "win32"
         if rc != -9 and not ram_in_log and engine_crashed(rc):
             return ("The engine crashed (" + engine_exit_words(rc) + "). That is a fault in the engine itself, not a lack of memory: closing other "
-                    "programs or choosing a smaller model will not help. Please report it at github.com/Niko1221/xxq/issues with the engine log"
+                    "programs or choosing a smaller model will not help. Please report it at github.com/xxq-dev/xxq/issues with the engine log"
                     + (" and the Application error entry of Windows Event Viewer (Windows Logs, Application: the faulting module and offset)."
                        if windows else "."))
         if not windows and rc == -int(signal.SIGABRT) and not ram_in_log:  # an abort without memory evidence does not explain the cause
             return ("The engine aborted (" + engine_exit_words(rc) + "). Check the engine log "
                     "for the cause. If it repeats, please report it at "
-                    "github.com/Niko1221/xxq/issues with the engine log.")
+                    "github.com/xxq-dev/xxq/issues with the engine log.")
         if windows and not ram_in_log:
             return ("The engine ended and Windows gave no exit status, so the cause is not known. It is not known to be a memory problem: "
                     "Windows slows down when it runs short of memory, it does not end programs. If it repeats, please report it at "
-                    "github.com/Niko1221/xxq/issues with the engine log and the Application error entry of Windows Event Viewer "
+                    "github.com/xxq-dev/xxq/issues with the engine log and the Application error entry of Windows Event Viewer "
                     "(Windows Logs, Application: the faulting module and offset).")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
-                "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
-                "smaller model (Q2_0 / IQ2_XS).")
+                "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs, lower "
+                "--max-context, or disable the RAM cache with XXQ_RAM_EXPERTS=0.")
 
     def alive(self) -> bool:
         proc = self.proc                                 # read once: restart() / close() may set it to None meanwhile
@@ -3396,9 +3405,9 @@ class StrataEngine:
     def _silent(self, what: str) -> EngineSilent:
         """#481: end an engine that lost step with the server (its main thread waits for a command the server never
         sends), so the next request starts it again: killed now, its GPU and RAM go back with the process."""
-        self.silent_note = ("The engine and the server lost step (issue #481; a very slow PC can raise "
-                            "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please add "
-                            "the end of the engine log to github.com/Niko1221/xxq/issues/481.")
+        self.silent_note = ("The engine and the server lost step (a very slow PC can raise "
+                            "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please report "
+                            "it with the end of the engine log at github.com/xxq-dev/xxq/issues.")
         self.ended = True                               # not alive from now: the next request restarts it
         proc = self.proc
         try:
@@ -7193,12 +7202,38 @@ class Service:
 
     def _progress(self, last_print, every=1.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""
+        if getattr(self, "xxq", False):
+            try:
+                every = float(os.environ.get("XXQ_PROGRESS_S", "10") or 10.0)
+            except ValueError:
+                every = 10.0
         now = time.time()
         if now - last_print < every:
             return last_print
         with self.status_lock:
             s = dict(self.status if st is None else st)
         el = now - s.get("started", now)
+        if getattr(self, "xxq", False):
+            if s.get("first_token") is None:
+                pr = getattr(self.engine, "progress", None)
+                reused = int(getattr(self.engine, "reused", 0) or 0)
+                pm = getattr(self.engine, "prefill_tok_s_mean", None)
+                if pr and pr[1]:
+                    cur, tot = int(pr[0]), int(pr[1])
+                    if reused > 0:
+                        new_done = max(0, cur - reused)
+                        new_tot = max(0, tot - reused)
+                        speed = f", {pm:,.0f} tok/s" if new_done >= 256 and isinstance(pm, (int, float)) and pm > 0 else ""
+                        print(f"[xxq] prefill: {new_done:,}/{new_tot:,} new ({reused:,} cached){speed}, {el:.0f}s", flush=True)
+                    else:
+                        speed = f", {pm:,.0f} tok/s" if cur >= 256 and isinstance(pm, (int, float)) and pm > 0 else ""
+                        print(f"[xxq] prefill: {cur:,}/{tot:,} tok{speed}, {el:.0f}s", flush=True)
+                else:
+                    print(f"[xxq] prefill: {s.get('prompt_tokens', 0):,} tok, {el:.0f}s", flush=True)
+            else:
+                rate = s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
+                print(f"[xxq] {s['phase']}: {s['generated']:,} tok, {rate:.1f} tok/s, {el:.0f}s", flush=True)
+            return now
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
@@ -7241,7 +7276,7 @@ class Service:
     def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
         """A finished reply's thinking, kept by its answer for _restore_reasoning, with the decoded end of its prompt."""
         key = self._answer_key(content, calls)
-        if key and not reasoning and thinking:
+        if key and not reasoning and thinking and (not getattr(self, "xxq", False) or os.environ.get("XXQ_LOG_LEVEL") == "debug" or os.environ.get("STRATA_DEBUG")):
             print(f"[xxq] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
         if not key or not reasoning:
             return
@@ -7388,8 +7423,10 @@ class Service:
             # A request with a budget of its own, or max_tokens below ANSWER_ROOM_MIN_CAP, is left as it was.
             budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
             if max_new <= 32768 and thinking:
-                print(f"[xxq] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
-                      "(\"answer_room\": false in the config turns this off)", flush=True)
+                if not getattr(self, "xxq", False) or not getattr(self, "_xxq_answer_room_noted", False):
+                    self._xxq_answer_room_noted = True
+                    print(f"[xxq] thinking limited to {budget} of max_tokens {max_new} so the answer has room "
+                          "(\"answer_room\": false in the config turns this off)", flush=True)
         if budget and max_new and max_new > 0:
             # #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking, so
             # it has no answer.  Close the thinking early enough to leave room for one.
@@ -8159,19 +8196,43 @@ class Service:
                             # way to tell a client that hung up from a request the server ended
                             why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
                             why_msg = f": {why}" if why else ""
-                            prefill_msg = ""
-                            if getattr(self, "xxq", False) and last.get("prompt_ms") is not None:
-                                pt = int(seen or last.get("prompt_tokens") or 0)
-                                cached = int(last.get("reused") or 0)
-                                pp_n = max(0, pt - cached)
-                                pp_ms = float(last.get("prompt_ms") or 0.0)
-                                pp_txt = f", {pp_n * 1000.0 / pp_ms:.1f} tok/s" if pp_n and pp_ms > 0 else ""
-                                prefill_msg = (f"; prefill {pp_n} tokens"
-                                               + (f" ({cached:,} cached)" if cached else "")
-                                               + f" in {pp_ms / 1000.0:.2f} s{pp_txt}")
-                            print(f"[xxq] done: {n} tokens in {el:.0f} s ({rate_txt}{prefill_msg}) "
-                                  f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
-                                  f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
+                            if getattr(self, "xxq", False):
+                                if finish == "error":
+                                    print(f"[xxq] error | {n} tok in {el:.1f}s | req {request_id}", flush=True)
+                                else:
+                                    parts = []
+                                    if last.get("prompt_ms") is not None:
+                                        cached = int(last.get("reused") or 0)
+                                        pp_n = last.get("prompt_read")
+                                        if pp_n is None:
+                                            pt = int(seen or last.get("prompt_tokens") or 0)
+                                            pp_n = max(0, pt - cached)
+                                        else:
+                                            pp_n = int(pp_n)
+                                        pp_s = float(last.get("prompt_ms") or 0.0) / 1000.0
+                                        if cached > 0:
+                                            pp_rate = f" ({pp_n / pp_s:,.1f} tok/s)" if pp_n >= 256 and pp_s > 0 else ""
+                                            parts.append(f"prefill: {pp_n:,} new / {cached:,} cached in {pp_s:.2f}s{pp_rate}")
+                                        else:
+                                            pp_rate = f" ({pp_n / pp_s:,.1f} tok/s)" if pp_n >= 256 and pp_s > 0 else ""
+                                            parts.append(f"prefill: {pp_n:,} tok in {pp_s:.2f}s{pp_rate}")
+                                    dec_ms = last.get("decode_ms")
+                                    if dec_ms is not None and float(dec_ms) > 0:
+                                        dec_s = float(dec_ms) / 1000.0
+                                        parts.append(f"decode: {n:,} tok in {dec_s:.1f}s ({rate_txt})")
+                                    else:
+                                        parts.append(f"decode: {n:,} tok ({rate_txt})")
+                                    parts.append(f"total: {el:.1f}s")
+                                    if hit_rate is not None:
+                                        parts.append(f"cache: {hit_rate*100:.1f}%")
+                                    state = f"cancelled{why_msg}" if cancel.is_set() else finish
+                                    parts.append(f"{state} [{request_id}]")
+                                    print("[xxq] done  " + " | ".join(parts), flush=True)
+                            else:
+                                prefill_msg = ""
+                                print(f"[xxq] done: {n} tokens in {el:.0f} s ({rate_txt}{prefill_msg}) "
+                                      f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
+                                      f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall") and not (looped or repeated):  # #530
                                 print("[xxq] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
@@ -11779,8 +11840,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 roles[card] = role
         if len(base) > len(svc.gpu_indices or []):
             svc.gpu_indices = base
-            print("[xxq] Monitor: watching " + ", ".join(
-                f"GPU {c} ({roles.get(c, 'main')})" for c in base) + " (as nvidia-smi numbers them)", flush=True)
+            if len(base) > 1 or not getattr(svc, "xxq", False):
+                print("[xxq] Monitor: watching " + ", ".join(
+                    f"GPU {c} ({roles.get(c, 'main')})" for c in base) + " (as nvidia-smi numbers them)", flush=True)
     svc.terminal_visibility_order = visible_device_order(monitor_env, telemetry_backend)
     svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
                                   else "split serve (configured)" if a.engine == "strata" and split
@@ -11813,9 +11875,54 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.start_idle_unload()
     svc.start_vision_idle()
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
-    print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
-          f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
-          f"{', API key required' if svc.api_key else ''})", flush=True)
+    if getattr(svc, "xxq", False):
+        einfo = getattr(engine, "info", None) or {}
+        eng_ver = einfo.get("engine") or "xxq"
+        kv_prec = str(einfo.get("kv") or "int8").upper()
+        kv_mode = os.environ.get("XXQ_KV_MODE", "auto")
+        vram_exp = einfo.get("expert_slots")
+        ram_exp = einfo.get("ram_expert_slots")
+        exp_txt = (f"{int(vram_exp):,} VRAM / {int(ram_exp):,} RAM slots"
+                   if isinstance(vram_exp, int) and isinstance(ram_exp, int) else "auto")
+        mtp_on = bool(einfo.get("mtp"))
+        mtp_w = int(cfg.get("xxq_mtp_width") or (1 if mtp_on else 0))
+        mtp_txt = (f"on, width {mtp_w} (disable with --mtp 0)"
+                   if mtp_on else "off (enable with --mtp 1)")
+        vis_on = svc.has_vision()
+        vis_px = int(cfg.get("xxq_vision_max_pixels") or 4194304)
+        vis_txt = (f"on, max {vis_px:,} px (disable with --no-vision)"
+                   if vis_on else "off (enable with --vision)")
+        warmup_txt = "on" if cfg.get("xxq_warmup", True) else "off"
+        log_lvl = str(cfg.get("xxq_log_level") or os.environ.get("XXQ_LOG_LEVEL", "info"))
+        auth_txt = "API key required" if svc.api_key else "none"
+        model_lbl = str(cfg.get("xxq_model_label") or svc.model)
+        ctx_val = int(engine.max_context or cfg.get("xxq_max_context") or 0)
+        print(
+            "\n"
+            "     ▄▄▄▄  ▄▄▄▄   ▄▄▄▄  ▄▄▄▄    ▄▄███▄▄▄███\n"
+            "      ▀█████▀▀     ▀█████▀▀   ▄████▀▀▀█████\n"
+            "      ▄████▄       ▄████▄     ████   ▄████\n"
+            "   ▄▄██▀▀▀███▄  ▄▄██▀▀▀███▄   ▀██████▀███▀\n"
+            " ▄███▀                               ████\n"
+            "                                    ▄███▀\n"
+            "                                    ████\n"
+            f"\n{eng_ver} ready\n"
+            f"  API:       http://{here}:{bound_port}/v1  (OpenAI /v1/chat/completions, /v1/responses; Anthropic /v1/messages)\n"
+            f"  Chat UI:   http://{here}:{bound_port}/\n"
+            f"  Model:     {model_lbl}\n"
+            f"  Context:   {ctx_val:,} tokens\n"
+            f"  KV cache:  {kv_prec} ({kv_mode})\n"
+            f"  Experts:   {exp_txt}\n"
+            f"  MTP:       {mtp_txt}\n"
+            f"  Vision:    {vis_txt}\n"
+            f"  Options:   warmup={warmup_txt}  log_level={log_lvl}  auth={auth_txt}\n"
+            f"  Log file:  {cfg.get('log') or '(stderr)'}\n",
+            flush=True,
+        )
+    else:
+        print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
+              f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
+              f"{', API key required' if svc.api_key else ''})", flush=True)
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         # issue #26: reachable from other devices - say at which address, and what can still block it
         ips = [f"[{a.host}]"] if ":" in a.host and a.host != "::" else [] if a.host == "::" else lan_addresses()

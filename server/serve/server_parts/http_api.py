@@ -85,7 +85,7 @@ def warn_tight_ram(arena_mib) -> None:
               f"{total / 2**30:.0f} GB, leaving {left:.1f} GB for everything else. "
               + ("Linux may stop the engine in the middle of an answer. " if os.name != "nt" else
                  "Windows will slow down (paging to disk). ")
-              + "Close other programs, or run START-HERE --setup and pick a smaller size (Q2_0 / IQ2_XS).", flush=True)
+              + "Close other programs, lower --max-context, or disable the RAM cache with XXQ_RAM_EXPERTS=0.", flush=True)
 
 
 def warn_budget_over_ram(args) -> str | None:

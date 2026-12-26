@@ -236,7 +236,7 @@ static void print_usage(const char* argv0) {
         "  --ram-experts N      pinned RAM expert cache slots, 0 = auto (default 0)\n"
         "  --kv-file PATH       KV file used when the KV backend is disk/mmap (default: cache dir)\n"
         "  --gpu-kv-tokens N    GPU KV mirror tokens (default auto, max 8192)\n"
-        "  --mtp W              greedy speculative decoding draft width (default 0 = off)\n"
+        "  --mtp W              greedy speculative decoding draft width (default 1; 0 = off)\n"
         "  --vision             enable the built-in Qwen4 vision tower (default: on)\n"
         "  --no-vision          disable image input\n"
         "  --vision-max-pixels N  cap image pixels fed to vision (default 4194304)\n"
@@ -254,7 +254,8 @@ int main(int argc, char** argv) {
     int64_t max_context = 200000;
     int experts = 0;
     int ram_experts = 0;
-    int mtp_width = 0;
+    int mtp_width = 1;
+    bool mtp_explicit = false;
     std::string kv_file;
     int gpu_kv_tokens = -1;
     bool vision_enabled = true;
@@ -277,7 +278,7 @@ int main(int argc, char** argv) {
         else if (a == "--ram-experts" && i + 1 < argc) ram_experts = std::atoi(argv[++i]);
         else if (a == "--kv-file" && i + 1 < argc) kv_file = argv[++i];
         else if (a == "--gpu-kv-tokens" && i + 1 < argc) gpu_kv_tokens = std::atoi(argv[++i]);
-        else if (a == "--mtp" && i + 1 < argc) mtp_width = std::atoi(argv[++i]);
+        else if (a == "--mtp" && i + 1 < argc) { mtp_width = std::atoi(argv[++i]); mtp_explicit = true; }
         else if (a == "--vision") vision_enabled = true;
         else if (a == "--no-vision") vision_enabled = false;
         else if (a == "--vision-max-pixels" && i + 1 < argc) vision_max_pixels = std::atoll(argv[++i]);
@@ -312,11 +313,19 @@ int main(int argc, char** argv) {
             std::snprintf(buf, sizeof(buf), "%lld", (long long)vision_max_pixels);
             setenv("XXQ_VISION_MAX_PIXELS", buf, 1);
         }
-        const bool env_mtp = std::getenv("XXQ_MTP_SPEC") || std::getenv("XXQ_MTP");
+        if (!mtp_explicit) {
+            const char* em = std::getenv("XXQ_MTP_SPEC");
+            if (!em) em = std::getenv("XXQ_MTP");
+            if (em) {
+                const int v = std::atoi(em);
+                mtp_width = v > 0 ? v : 0;
+            }
+        }
         if (mtp_width > 0) {
             setenv("XXQ_MTP_SPEC", "1", 1);
-        } else if (env_mtp) {
-            mtp_width = 1;
+        } else {
+            mtp_width = 0;
+            unsetenv("XXQ_MTP_SPEC");
         }
         GpuModel model(W, experts, max_context, ram_experts, kv_file);
         model.reset();

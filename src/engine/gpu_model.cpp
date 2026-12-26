@@ -1524,6 +1524,15 @@ void GpuModel::release_lmhead_vram() {
 
 void GpuModel::reload_lmhead_vram() {
     if (lmhead_dev_ || lmhead_size_ == 0) return;
+    size_t free_b = 0, total_b = 0;
+    cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo lmhead reload");
+    const size_t need = lmhead_size_ + (64ull << 20);
+    if (free_b < need && exp_slots_ > 256 && exp_record_size_ > 0) {
+        const size_t short_b = need - free_b;
+        const int drop = (int)((short_b + (size_t)exp_record_size_ - 1) / (size_t)exp_record_size_) + 8;
+        const int target = std::max(256, exp_slots_ - drop);
+        if (target < exp_slots_) resize_expert_cache(target);
+    }
     cuda_ok(cudaMalloc(&lmhead_dev_, lmhead_size_), "cudaMalloc lmhead reload");
     vram_bytes_ += lmhead_size_;
     upload_section_to_vram("lm_head", lmhead_dev_, lmhead_size_);
@@ -5563,10 +5572,10 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             arena_floats_ = saved_arena_floats;
             arena_used_ = saved_arena_used;
         }
+        if (!lmhead_dev_) { try { reload_lmhead_vram(); } catch (...) {} }
         if (shrunk_experts) {
             try { resize_expert_cache(saved_exp_slots); } catch (...) {}
         }
-        if (!lmhead_dev_) { try { reload_lmhead_vram(); } catch (...) {} }
         if (mirror_released_ && cache_len_ + (int64_t)total_new <= gpu_kv_cap_) {
             try { ensure_gpu_kv_mirror(); } catch (...) {}
         }
@@ -5588,6 +5597,8 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         arena_floats_ = saved_arena_floats;
         arena_used_ = saved_arena_used;
     }
+    if (layer_prefetch) cleanup_prefetch();
+    if (!lmhead_dev_ && cache_len_ >= 0) reload_lmhead_vram();
     if (shrunk_experts) {
         int target_slots = saved_exp_slots;
         if (mirror_released_ && mirror_freed_bytes_ > (32ull << 20)) {
@@ -5596,11 +5607,21 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             const int max_keys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
             target_slots = std::min(max_keys, saved_exp_slots + extra);
         }
-        resize_expert_cache(target_slots);
-        warm_vram_from_ram();
+        // Clamp target_slots to what actually fits after lm_head and prefetch cleanup.
+        size_t free_b = 0, total_b = 0;
+        if (exp_record_size_ > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const size_t old_bytes = (size_t)exp_slots_ * (size_t)exp_record_size_;
+            const size_t avail = free_b + old_bytes;
+            const size_t reserve = 64ull << 20;
+            const int fit_slots = avail > reserve
+                ? (int)((avail - reserve) / (size_t)exp_record_size_) : 256;
+            target_slots = std::max(exp_slots_, std::min(target_slots, fit_slots));
+        }
+        if (target_slots > exp_slots_) {
+            resize_expert_cache(target_slots);
+            warm_vram_from_ram();
+        }
     }
-    if (layer_prefetch) cleanup_prefetch();
-    if (!lmhead_dev_ && cache_len_ >= 0) reload_lmhead_vram();
     if (!std::getenv("XXQ_EXPERT_ODIRECT_ALWAYS")) {
         // After prefill, decode expert misses use buffered reads so the OS page cache becomes a
         // third (clean, reclaimable) expert tier: repeated misses become memory reads with no SSD I/O.

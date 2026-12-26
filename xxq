@@ -28,6 +28,16 @@ def _read_version() -> str:
 
 VERSION = _read_version()
 
+XXQ_LOGO = (
+    "     ▄▄▄▄  ▄▄▄▄   ▄▄▄▄  ▄▄▄▄    ▄▄███▄▄▄███\n"
+    "      ▀█████▀▀     ▀█████▀▀   ▄████▀▀▀█████\n"
+    "      ▄████▄       ▄████▄     ████   ▄████\n"
+    "   ▄▄██▀▀▀███▄  ▄▄██▀▀▀███▄   ▀██████▀███▀\n"
+    " ▄███▀                               ████\n"
+    "                                    ▄███▀\n"
+    "                                    ████\n"
+)
+
 
 def die(msg: str) -> "None":
     sys.stderr.write(f"xxq: {msg}\n")
@@ -162,7 +172,8 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--ram-experts", type=int, default=0, help="pinned RAM expert cache slots (0 = auto)")
     ap.add_argument("--kv-file", default="", help="KV file path used by disk/mmap KV backends")
     ap.add_argument("--gpu-kv-tokens", type=int, default=-1)
-    ap.add_argument("--mtp", nargs="?", const=1, type=int, default=0, help="greedy MTP draft width (1 = recommended)")
+    ap.add_argument("--mtp", nargs="?", const=1, type=int, default=1,
+                    help="greedy MTP draft width (default 1; pass --mtp 0 to disable)")
     ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
                     help="enable the built-in Qwen4 vision tower (--no-vision for text only)")
     try:
@@ -213,8 +224,7 @@ def cmd_serve(argv: list[str]) -> int:
     ]
     if a.gpu_kv_tokens >= 0:
         args += ["--gpu-kv-tokens", str(a.gpu_kv_tokens)]
-    if a.mtp > 0:
-        args += ["--mtp", str(a.mtp)]
+    args += ["--mtp", str(max(0, int(a.mtp)))]
     args += ["--vision" if a.vision else "--no-vision"]
     vision_max_pixels = max(65536, min(16 * 1024 * 1024, int(a.vision_max_pixels)))
     args += ["--vision-max-pixels", str(vision_max_pixels)]
@@ -230,11 +240,16 @@ def cmd_serve(argv: list[str]) -> int:
         "cwd": str(ROOT),
         "tokenizer": str(tokenizer_dir),
         "model_name": "qwen4-35b-a3b-xxq",
+        "xxq_model_label": model_dir.name,
         "arch": "qwen4",
         "xxq_engine": True,
         "host": a.host,
         "port": a.port,
         "mtp": a.mtp > 0,
+        "xxq_mtp_width": int(a.mtp),
+        "xxq_max_context": int(a.max_context),
+        "xxq_warmup": bool(a.warmup),
+        "xxq_log_level": a.log_level,
         "xxq_vision": bool(a.vision),
         "xxq_vision_max_pixels": vision_max_pixels,
     }
@@ -259,9 +274,7 @@ def cmd_serve(argv: list[str]) -> int:
     env["XXQ_VISION_MAX_PIXELS"] = str(vision_max_pixels)
     env["XXQ_LOG_LEVEL"] = a.log_level
     cmd = [py, "-m", "serve.server", "--engine", "xxq", "--config", str(cfg_path), "--port", str(a.port)]
-    sys.stderr.write(f"xxq {VERSION}: serving {model_dir.name} on http://{a.host}:{a.port}/v1"
-                     f" (context {a.max_context}, MTP {'on' if a.mtp else 'off'}, "
-                     f"warmup {'on' if a.warmup else 'off'}, engine log {log_file})\n")
+    sys.stderr.write(f"xxq {VERSION}: starting {model_dir.name} ...\n")
     if a.host not in ("127.0.0.1", "localhost", "::1"):
         sys.stderr.write("xxq: warning: non-loopback host without TLS exposes the API on the network\n")
     os.chdir(server_dir)
@@ -295,8 +308,10 @@ def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "info":
         return cmd_info(sys.argv[2:])
     if len(sys.argv) == 2 and sys.argv[1] in ("--version", "version"):
-        print(f"xxq {VERSION}")
+        print(f"{XXQ_LOGO}xxq {VERSION}")
         return 0
+    if len(sys.argv) == 1:
+        print(XXQ_LOGO, end="")
     print(
         "usage: xxq serve --model DIR [options]\n"
         "       xxq engine [engine options]\n"

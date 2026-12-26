@@ -14,16 +14,17 @@ Native C++/CUDA inference engine for Poor people.
 
 ## Performance
 
-| Workload | Result |
-|---|---|
-| 200K prefill | 119.4 s (~1,675 tok/s) |
-| 200K decode (30 tokens) | 0.050 s/token steady (~20 tok/s); first 3 tokens 0.063–0.112 s/token |
-| 512K prefill | 321.3 s (~1,630 tok/s) |
-| 512K decode (30 tokens) | 0.059 s/token steady (~17 tok/s); first 3 tokens 0.095–0.131 s/token |
-| Vision, 512×512 image | ~0.02–0.04 s (warm cache) |
-| Vision, 4 MP image | 2.74–2.78 s (warm cache) |
+| Workload | MTP off (`--mtp 0`) | MTP on (`--mtp 1`, default) |
+|---|---|---|
+| 200K prefill | ~116 s (~1,700 tok/s) | ~116 s (~1,700 tok/s) |
+| 200K decode | ~31 tok/s synthetic (~0.032 s/tok) | ~25 tok/s (real chat, 100K ctx) |
+| 512K prefill | ~316 s (~1,700 tok/s) | ~316 s (~1,700 tok/s) |
+| 512K decode | ~18 tok/s (~0.056 s/tok) | ~19 tok/s (real chat, 512K ctx) |
+| Short chat / code (160 tok, greedy) | ~25–28 tok/s | ~25–29 tok/s (~82% draft accept) |
+| Vision, 512×512 image | ~0.07 s (warm cache) | ~0.07 s (warm cache) |
+| Vision, 4 MP image | ~2.6–2.7 s (warm cache) | ~2.6–2.7 s (warm cache) |
 
-<sub>Tested on Linux with an NVIDIA RTX 4050 Laptop GPU (6 GB VRAM) and 16 GB RAM, Qwen4-35B-A3B-EXL3-v3-24GB, default INT8 KV. Decode is 30 generated tokens after prefill; steady averages exclude the first 3 tokens that warm the expert cache (VRAM expert hit rate: 90% at 200K, 91% at 512K). Long-context runs use RAM KV; vision timings use the persistent weight cache.</sub>
+<sub>Tested on Linux with an NVIDIA RTX 4050 Laptop GPU (6 GB VRAM) and 16 GB RAM, Qwen4-35B-A3B-EXL3-v3-24GB, default INT8 KV. Long-context prefill/decode runs use RAM KV and 30 generated tokens after prefill (synthetic random prompt loops can hit higher VRAM cache rates: ~94% at 200K, ~95% at 512K; real chat at 10K–118K ctx with MTP off averaged ~17–22 tok/s). Vision timings use the persistent weight cache.</sub>
 
 ## Features
 
@@ -31,7 +32,7 @@ Native C++/CUDA inference engine for Poor people.
 - **Long context that fits your machine.** 200K context is the default and 512K runs in RAM KV on a 16 GB laptop. INT8 KV uses roughly half the memory of FP16; opt into FP16 when you need exact greedy parity.
 - **Use your existing clients.** OpenAI-compatible `/v1/chat/completions` and `/v1/responses`, Anthropic-compatible `/v1/messages`, streaming, tool calls and prompt-prefix reuse. A minimal chat page is served at `/`.
 - **Images without extra downloads.** Send URLs, local paths, base64 data URLs or Anthropic image blocks; xxq runs the checkpoint's built-in BF16 vision tower—no mmproj or separate encoder. Repeated images and prompt prefixes are cached.
-- **Faster greedy decoding, exact output.** `--mtp 1` enables speculative decoding with the checkpoint's MTP layer; accepted tokens are identical to normal greedy decoding and speculation pauses automatically when acceptance is low.
+- **Faster greedy decoding, exact output.** Enabled by default (`--mtp 1`; disable with `--mtp 0`): speculative decoding uses the checkpoint's MTP layer, so accepted tokens are identical to normal greedy decoding and speculation pauses automatically when acceptance is low.
 - **Original safetensors, untouched.** Loads EXL3 v3 shards in place with no repacking, conversion, or extra weight quantization.
 
 ## Requirements

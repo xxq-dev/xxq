@@ -22,7 +22,7 @@ The model directory must be a complete original checkpoint: `config.json`, `mode
 | `--ram-experts N` | `0` (auto) | Pinned RAM expert cache slots. |
 | `--kv-file PATH` | `~/.cache/xxq/kv.bin` | KV file for disk/mmap backends. |
 | `--gpu-kv-tokens N` | auto (max `8192`) | GPU KV mirror tokens; `0` disables. |
-| `--mtp [W]` | off (`0`) | Greedy MTP speculative draft width; `1` recommended. |
+| `--mtp [W]` | on (`1`) | Greedy MTP speculative draft width (`--mtp 0` disables). |
 | `--vision` / `--no-vision` | `--vision` (on) | Enable or disable the built-in Qwen4 vision tower. |
 | `--vision-max-pixels N` | `4194304` | Image pixel cap, max `16777216`. |
 | `--warmup` / `--no-warmup` | `--warmup` (on) | Warm expert caches with calibration tokens at startup. |
@@ -74,7 +74,7 @@ The checkpoint is about 29 GiB, so experts are tiered across VRAM, pinned host R
 
 - **KV backend:** `auto` (default) uses a RAM KV store when it fits and falls back to a disk/mmap KV file otherwise. Force it with `XXQ_KV_MODE=ram|disk|mmap` and `XXQ_KV_FILE=...`.
 - **KV precision:** default KV is INT8, symmetric per token, per KV head and per 32-dim block, with FP16 scales. It roughly halves KV memory and bandwidth and is near-lossless, but not bit-exact. Set `XXQ_KV_Q8=0` or `XXQ_KV_FP16=1` for FP16 KV with the exact greedy parity reference path.
-- **Long context:** On an RTX 4050 Laptop GPU (6 GB), 200K prefill takes 119.4 s (~1,675 tok/s) and 512K prefill takes 321.3 s (~1,630 tok/s); over 30 output tokens, steady decode averages 0.050 s/token (~20 tok/s) at 200K and 0.059 s/token (~17 tok/s) at 512K (see the [README performance table](../README.md#performance)).
+- **Long context:** On an RTX 4050 Laptop GPU (6 GB) with default INT8 RAM KV, 200K prefill takes ~116 s (~1,700 tok/s) and 512K prefill takes ~316 s (~1,700 tok/s). Decode depends on MTP and workload — see the [README performance table](../README.md#performance) for both MTP off and MTP on results.
 
 ## Vision
 
@@ -84,17 +84,19 @@ Images are accepted by chat endpoints as OpenAI `image_url` parts (base64 data U
 
 - `--vision-max-pixels N` (or `XXQ_VISION_MAX_PIXELS=N`) caps image pixels; default `4194304` (at most 4096 image tokens).
 - On the first image with vision enabled, the engine allocates roughly 900 MiB of persistent device cache for vision weights and workspace, reducing auto VRAM expert slots if needed. Later images reuse the cache.
-- Warm encoding on an RTX 4050 Laptop GPU: 512×512 about 0.02–0.04 s; 4 MP about 2.74–2.78 s.
+- Warm encoding on an RTX 4050 Laptop GPU: 512×512 about ~0.07 s; 4 MP about ~2.6–2.7 s.
 - `XXQ_VISION_CACHE=0` disables the persistent weight cache and streams weights per image; `XXQ_VISION_CACHE=1` pre-reserves the cache at startup.
 - Encoded image embeddings and repeated prompt/image prefixes are cached by the server.
 
 ## MTP speculative decoding
 
+Enabled by default (`--mtp 1`). To disable it:
+
 ```bash
-xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --mtp 1
+xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --mtp 0
 ```
 
-For greedy requests, the built-in MTP layer drafts tokens that are verified against the target model, so accepted output is identical to non-speculative greedy decoding. Non-greedy requests use normal decoding, and the server pauses speculation automatically when acceptance is low. Off by default.
+For greedy requests, the built-in MTP layer drafts tokens that are verified against the target model, so accepted output is identical to non-speculative greedy decoding. Non-greedy requests use normal decoding, and the server pauses speculation automatically when acceptance is low.
 
 ## Direct engine mode
 
