@@ -106,7 +106,7 @@ XXQ_REPO=xxq-dev/xxq scripts/package-release.sh
 - `install-manifest.txt` — `platform version archive sha256 size`
 - `SHA256SUMS.txt` — checksums for the three files above
 
-The installer downloads `install-manifest.txt`, verifies the archive SHA-256, unpacks to `${XDG_DATA_HOME:-~/.local/share}/xxq/<version>`, updates `current`, and links `~/.local/bin/xxq`. Test it against the local `dist/` folder:
+The installer downloads `install-manifest.txt`, verifies the archive SHA-256, unpacks to `${XDG_DATA_HOME:-~/.local/share}/xxq/<version>`, updates `current`, links `~/.local/bin/xxq`, adds `~/.local/bin` to detected shell configs (`~/.bashrc`, `~/.zshrc`, `~/.config/fish/config.fish`) when missing from `PATH`, and verifies Python 3.10+. Test it against the local `dist/` folder:
 
 ```bash
 (cd dist && python3 -m http.server 8098) &
@@ -120,4 +120,4 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The release workflow builds the portable engine, runs `package-release.sh`, verifies `SHA256SUMS.txt`, and creates or updates the GitHub release with the archive, installer, manifest and checksums.
+The release workflow builds the portable engine (`sm_86`, `sm_89`, `sm_120` + `compute_120` PTX), runs `--version` and `import serve.server` smoke checks, runs `package-release.sh` with `uv`, verifies `SHA256SUMS.txt`, and creates or updates the GitHub release with the archive, installer, manifest and checksums.

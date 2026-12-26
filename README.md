@@ -40,17 +40,19 @@ Native C++/CUDA inference engine for Poor people.
 - Linux x86_64 with AVX2.
 - NVIDIA GPU, Ampere or newer (compute capability 8.0+; RTX 30/40/50 series laptop and desktop GPUs). Release builds target `sm_86`, `sm_89`, `sm_120` with a `compute_120` PTX fallback; NVIDIA driver 575+.
 - 16 GB system RAM recommended.
-- Python 3.10+ for the `xxq` launcher and HTTP server (standard library only; Jinja2 and MarkupSafe are vendored).
+- Python 3.10+ for the `xxq` launcher and HTTP server (no pip packages required; Jinja2/MarkupSafe are vendored, and release archives also bundle optional `Pillow`, `psutil`, `jsonschema`, and `referencing` for Python 3.10–3.14).
 - Building from source: CUDA toolkit 12.9+ or 13.x, `g++` with C++20, GNU make, `liburing` development files.
 
 ## Quick start
 
-Install the latest release binary (Linux x86_64):
+Install the latest release binary (Linux x86_64; verifies Python 3.10+ and adds `~/.local/bin` to your shell `PATH`):
 
 ```bash
 curl -fsSL --connect-timeout 15 --max-time 120 \
   https://github.com/xxq-dev/xxq/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
+
+To check for or install updates later, run `xxq upgrade --check` or `xxq upgrade` (`--yes` skips the prompt).
 
 Download the supported checkpoint:
 

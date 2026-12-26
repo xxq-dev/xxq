@@ -98,6 +98,16 @@ xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --mtp 0
 
 For greedy requests, the built-in MTP layer drafts tokens that are verified against the target model, so accepted output is identical to non-speculative greedy decoding. Non-greedy requests use normal decoding, and the server pauses speculation automatically when acceptance is low.
 
+## Upgrade
+
+```bash
+xxq upgrade --check   # check only
+xxq upgrade           # check and prompt to install
+xxq upgrade --yes     # install without prompting
+```
+
+Downloads `install-manifest.txt` and the release archive, verifies SHA-256, unpacks under `${XDG_DATA_HOME:-~/.local/share}/xxq/<version>`, and atomically updates `current` and `~/.local/bin/xxq` (override with `XXQ_FEED`, `XXQ_REPO`, `XXQ_DATA_DIR`, `XXQ_BIN_DIR`).
+
 ## Direct engine mode
 
 The engine binary accepts a small line protocol for scripts and tests:
@@ -131,6 +141,7 @@ Prints the source size, sections, expert layout, PLE table, embedding shape and 
 | `XXQ_WARMUP`, `XXQ_WARMUP_TOKENS` | on, `512` | Set `XXQ_WARMUP=0` to skip startup warmup; calibration token count. |
 | `XXQ_API_KEY`, `XXQ_ALLOWED_HOSTS` | unset | Server API key and non-loopback host allowlist. |
 | `XXQ_LOG_LEVEL`, `XXQ_LOG_FILE`, `XXQ_METRICS_FILE` | `info`, empty, unset | Log level, log file and per-request JSONL metrics. The `xxq serve` launcher defaults the log file to `~/.cache/xxq/engine.log`. |
+| `XXQ_PROGRESS_S` | `10` | Minimum seconds between progress log lines during long prefills/generations. |
 | `XXQ_VISION_MAX_PIXELS`, `XXQ_VISION_CACHE` | `4194304`, unset | Vision pixel cap; `XXQ_VISION_CACHE=0` disables the persistent weight cache, `1` pre-reserves it at startup. |
 | `XXQ_DECODE_ZEROCOPY`, `XXQ_DECODE_DEMOTE` | both on (`1`) | Set to `0` to disable zero-copy admission or demotion. |
 | `XXQ_ZC_ADMIT_K`, `XXQ_FREQ_DECAY_SHIFT` | `0`, `24` | TinyLFU admission threshold (`0` = always admit); frequency decay interval. |
