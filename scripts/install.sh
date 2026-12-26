@@ -114,6 +114,35 @@ main() {
   fi
   ln -sfn "$DATA_DIR/current/bin/xxq" "$link"
 
+  # Add BIN_DIR to shell PATH configs automatically if not already on PATH.
+  path_updated=""
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *)
+      add_line() {
+        rc="$1"; line="$2"
+        if [ -f "$rc" ] && grep -qF "$BIN_DIR" "$rc" 2>/dev/null; then
+          return 0
+        fi
+        mkdir -p "$(dirname "$rc")" 2>/dev/null || return 0
+        printf '\n# Added by xxq installer\n%s\n' "$line" >> "$rc" 2>/dev/null || return 0
+        path_updated="${path_updated:+$path_updated, }$rc"
+      }
+      if [ -f "$HOME/.bashrc" ] || [ "${SHELL##*/}" = "bash" ]; then
+        add_line "$HOME/.bashrc" "export PATH=\"$BIN_DIR:\$PATH\""
+      fi
+      if [ -f "$HOME/.zshrc" ] || [ "${SHELL##*/}" = "zsh" ]; then
+        add_line "$HOME/.zshrc" "export PATH=\"$BIN_DIR:\$PATH\""
+      fi
+      if [ -d "$HOME/.config/fish" ] || [ "${SHELL##*/}" = "fish" ]; then
+        add_line "$HOME/.config/fish/config.fish" "fish_add_path \"$BIN_DIR\""
+      fi
+      if [ -z "$path_updated" ] && [ -f "$HOME/.profile" ]; then
+        add_line "$HOME/.profile" "export PATH=\"$BIN_DIR:\$PATH\""
+      fi
+      ;;
+  esac
+
   say "Installed xxq $version."
   py_ok=0
   py_ver=""
@@ -127,9 +156,11 @@ main() {
     say "  Python $py_ver detected (no pip packages needed)."
     if command -v xxq >/dev/null 2>&1 && [ "$(command -v xxq)" = "$link" ]; then
       say "  Run: xxq serve --model /path/to/Qwen4-35B-A3B-EXL3-v3-24GB"
+    elif [ -n "$path_updated" ]; then
+      say "  Added $BIN_DIR to PATH in: $path_updated"
+      say "  Restart your shell, then run: xxq serve --model /path/to/Qwen4-35B-A3B-EXL3-v3-24GB"
     else
       say "  Run: $link serve --model /path/to/Qwen4-35B-A3B-EXL3-v3-24GB"
-      say "  (Add $BIN_DIR to PATH to type 'xxq'.)"
     fi
   else
     if [ -n "$py_ver" ]; then

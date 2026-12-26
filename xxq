@@ -8,9 +8,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 
@@ -300,6 +305,180 @@ def cmd_info(argv: list[str]) -> int:
     die("xxq-info binary not found; build the engine first (see docs/BUILD.md)")
 
 
+def _parse_version(v: str) -> tuple[tuple[int, int, int], bool, str]:
+    s = v.strip().lstrip("vV")
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:[-.]?(.+))?$", s)
+    if not m:
+        return (0, 0, 0), True, s
+    nums = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre = m.group(4) or ""
+    return nums, bool(pre), pre
+
+
+def _is_newer_version(latest: str, current: str) -> bool:
+    if current in ("dev", ""):
+        return True
+    l_nums, l_pre, l_rest = _parse_version(latest)
+    c_nums, c_pre, c_rest = _parse_version(current)
+    if l_nums != c_nums:
+        return l_nums > c_nums
+    if l_pre != c_pre:
+        return (not l_pre) and c_pre
+    if l_pre and c_pre:
+        return l_rest > c_rest
+    return False
+
+
+def cmd_upgrade(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="xxq upgrade", description="Check for and install xxq updates.")
+    ap.add_argument("--check", action="store_true", help="only check whether an update is available")
+    ap.add_argument("--yes", "-y", action="store_true", help="install available update without prompting")
+    a = ap.parse_args(argv)
+
+    repo = os.environ.get("XXQ_REPO", "xxq-dev/xxq")
+    feed = os.environ.get("XXQ_FEED", f"https://github.com/{repo}/releases/latest/download").rstrip("/")
+    data_dir = Path(os.environ.get("XXQ_DATA_DIR") or (
+        Path(os.environ["XDG_DATA_HOME"]) / "xxq" if os.environ.get("XDG_DATA_HOME")
+        else Path.home() / ".local" / "share" / "xxq"
+    ))
+    bin_dir = Path(os.environ.get("XXQ_BIN_DIR") or (Path.home() / ".local" / "bin"))
+    platform = "linux-x86_64"
+
+    manifest_url = f"{feed}/install-manifest.txt"
+    try:
+        with urllib.request.urlopen(manifest_url, timeout=15) as resp:
+            manifest = resp.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        die(f"could not check for updates at {manifest_url}: {exc}")
+
+    entry = None
+    for line in manifest.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 4 and parts[0] == platform:
+            entry = parts
+            break
+    if entry is None:
+        die(f"no release archive for {platform} found in {manifest_url}")
+
+    latest, archive, want_sha = entry[1], entry[2], entry[3].lower()
+    size_bytes = int(entry[4]) if len(entry) >= 5 and entry[4].isdigit() else 0
+
+    if not _is_newer_version(latest, VERSION):
+        print(f"xxq {VERSION} is up to date (latest: {latest}).")
+        return 0
+
+    size_mb = (size_bytes + 1048575) // 1048576 if size_bytes > 0 else 0
+    size_txt = f" ({size_mb} MB)" if size_mb else ""
+    print(f"Update available: xxq {VERSION} -> {latest}{size_txt}")
+    if a.check:
+        print("Run 'xxq upgrade' to install it.")
+        return 0
+
+    is_checkout = (ROOT / ".git").exists() or (ROOT.parent / ".git").exists()
+    if is_checkout:
+        print("Note: this 'xxq' appears to be running from a git checkout; upgrading will install "
+              f"the release binary under {data_dir} (use 'git pull' to update the checkout).")
+
+    if not a.yes:
+        if not sys.stdin.isatty():
+            print("Re-run with 'xxq upgrade --yes' to install non-interactively.")
+            return 1
+        try:
+            ans = input(f"Install xxq {latest}? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nUpgrade cancelled.")
+            return 1
+        if ans not in ("y", "yes"):
+            print("Upgrade cancelled.")
+            return 0
+
+    archive_url = f"{feed}/{archive}"
+    print(f"Downloading {archive_url} ...")
+    with tempfile.TemporaryDirectory(prefix="xxq-upgrade-") as tmp:
+        tmp_path = Path(tmp)
+        tar_path = tmp_path / archive
+        try:
+            with urllib.request.urlopen(archive_url, timeout=60) as resp, open(tar_path, "wb") as out:
+                h = hashlib.sha256()
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    h.update(chunk)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            die(f"download failed: {exc}")
+
+        got_sha = h.hexdigest().lower()
+        if got_sha != want_sha:
+            die(f"checksum mismatch (got {got_sha}, expected {want_sha}); nothing was changed")
+        print("Checksum ok.")
+
+        dest = data_dir / latest
+        incoming = data_dir / f"{latest}.incoming"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        if incoming.exists():
+            shutil.rmtree(incoming)
+        incoming.mkdir(parents=True, exist_ok=True)
+        try:
+            with tarfile.open(tar_path, "r:gz") as tf:
+                # Guard against path traversal in archive members.
+                for member in tf.getmembers():
+                    member_path = (incoming / member.name).resolve()
+                    if not member_path.is_relative_to(incoming.resolve()):
+                        raise RuntimeError(f"unsafe path in archive: {member.name}")
+                tf.extractall(incoming)
+        except Exception as exc:
+            shutil.rmtree(incoming, ignore_errors=True)
+            die(f"failed to unpack archive: {exc}")
+
+        src_root = incoming
+        if not (src_root / "bin" / "xxq").is_file():
+            subdirs = [p for p in src_root.iterdir() if p.is_dir()]
+            if len(subdirs) == 1 and (subdirs[0] / "bin" / "xxq").is_file():
+                src_root = subdirs[0]
+        if not (src_root / "bin" / "xxq").is_file() or not (src_root / "bin" / "xxq-engine").is_file():
+            shutil.rmtree(incoming, ignore_errors=True)
+            die("downloaded archive does not look like an xxq release; nothing was changed")
+
+        for bname in ("xxq", "xxq-engine", "xxq-info"):
+            bp = src_root / "bin" / bname
+            if bp.is_file():
+                bp.chmod(0o755)
+
+        if src_root != incoming:
+            inner_tmp = data_dir / f"{latest}.inner"
+            if inner_tmp.exists():
+                shutil.rmtree(inner_tmp)
+            src_root.rename(inner_tmp)
+            shutil.rmtree(incoming)
+            incoming = inner_tmp
+
+        if dest.exists():
+            shutil.rmtree(dest)
+        incoming.rename(dest)
+
+        current_link = data_dir / "current"
+        tmp_link = data_dir / ".current.tmp"
+        if tmp_link.exists() or tmp_link.is_symlink():
+            tmp_link.unlink()
+        tmp_link.symlink_to(dest)
+        tmp_link.replace(current_link)
+
+        bin_link = bin_dir / "xxq"
+        tmp_bin = bin_dir / ".xxq.tmp"
+        if tmp_bin.exists() or tmp_bin.is_symlink():
+            tmp_bin.unlink()
+        tmp_bin.symlink_to(current_link / "bin" / "xxq")
+        tmp_bin.replace(bin_link)
+
+    print(f"Upgraded xxq {VERSION} -> {latest} ({dest}).")
+    if shutil.which("xxq") != str(bin_dir / "xxq"):
+        print(f"Note: add {bin_dir} to your PATH to run 'xxq' from anywhere.")
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "serve":
         return cmd_serve(sys.argv[2:])
@@ -307,6 +486,8 @@ def main() -> int:
         return cmd_engine(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "info":
         return cmd_info(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "upgrade":
+        return cmd_upgrade(sys.argv[2:])
     if len(sys.argv) == 2 and sys.argv[1] in ("--version", "version"):
         print(f"{XXQ_LOGO}xxq {VERSION}")
         return 0
@@ -316,6 +497,7 @@ def main() -> int:
         "usage: xxq serve --model DIR [options]\n"
         "       xxq engine [engine options]\n"
         "       xxq info --model DIR\n"
+        "       xxq upgrade [--check | --yes]\n"
         "       xxq version\n"
         "\n"
         "Run 'xxq serve --help' for server options.",
