@@ -99,7 +99,7 @@ XXQ_REPO=xxq-dev/xxq scripts/package-release.sh
 
 `XXQ_REPO` sets the default release feed baked into `install.sh` (default `xxq-dev/xxq`).
 
-`scripts/package-release.sh` writes to `dist/`:
+`scripts/package-release.sh` uses `uv` to bundle optional Python packages (`pillow`, `psutil`, `jsonschema`, `referencing`, and their dependencies) into `server/vendor/` (pure Python) and `server/vendor-py3XX/` (native wheels for Python 3.10–3.14; override with `XXQ_BUNDLE_PY_VERSIONS`, skip with `XXQ_BUNDLE_OPTIONAL=0`). It writes to `dist/`:
 
 - `xxq-<version>-linux-x64-cuda.tar.gz` — `bin/xxq`, `bin/xxq-engine`, `bin/xxq-info`, `lib/liburing.so.2`, `server/`, `assets/`, `docs/`, README, license files and `VERSION`
 - `install.sh` — installer with the release feed baked in

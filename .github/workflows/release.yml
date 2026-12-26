@@ -47,6 +47,7 @@ jobs:
           ./xxq version
           cd server
           python3 -c "import serve.server; print('xxq server import ok')"
+      - uses: astral-sh/setup-uv@v6
       - name: Assemble release files
         run: |
           VERSION="$(tr -d '[:space:]' < VERSION)"

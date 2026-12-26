@@ -37,6 +37,28 @@ install -m 755 "$ROOT/build/xxq-engine" "$stage/bin/xxq-engine"
 install -m 755 "$ROOT/build/xxq-info" "$stage/bin/xxq-info"
 install -m 755 "$ROOT/xxq" "$stage/bin/xxq"
 cp -a "$ROOT/server/." "$stage/server/"
+if [ "${XXQ_BUNDLE_OPTIONAL:-1}" != "0" ]; then
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "package-release: uv is required to bundle optional Python packages (install uv or set XXQ_BUNDLE_OPTIONAL=0)" >&2
+    exit 1
+  fi
+  py_versions="${XXQ_BUNDLE_PY_VERSIONS:-3.10 3.11 3.12 3.13 3.14}"
+  echo "package-release: bundling optional pure-Python deps (jsonschema, referencing, attrs, jsonschema-specifications, typing-extensions) ..."
+  uv pip install --link-mode=copy --no-deps --only-binary :all: \
+    --target "$stage/server/vendor" \
+    --python-version 3.10 \
+    --python-platform x86_64-manylinux_2_28 \
+    attrs jsonschema-specifications referencing jsonschema typing-extensions
+  for pyv in $py_versions; do
+    tag="${pyv/./}"
+    echo "package-release: bundling native wheels (pillow, psutil, rpds-py) for Python $pyv ..."
+    uv pip install --link-mode=copy --no-deps --only-binary :all: \
+      --target "$stage/server/vendor-py${tag}" \
+      --python-version "$pyv" \
+      --python-platform x86_64-manylinux_2_28 \
+      pillow psutil rpds-py
+  done
+fi
 find "$stage/server" -type d -name __pycache__ -prune -exec rm -rf {} +
 find "$stage/server" -type f -name '*.pyc' -delete
 install -m 644 "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/VERSION" "$stage/"

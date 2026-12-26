@@ -115,7 +115,16 @@ main() {
   ln -sfn "$DATA_DIR/current/bin/xxq" "$link"
 
   say "Installed xxq $version."
+  py_ok=0
+  py_ver=""
   if command -v python3 >/dev/null 2>&1; then
+    py_ver=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "")
+    if python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+      py_ok=1
+    fi
+  fi
+  if [ "$py_ok" = "1" ]; then
+    say "  Python $py_ver detected (no pip packages needed)."
     if command -v xxq >/dev/null 2>&1 && [ "$(command -v xxq)" = "$link" ]; then
       say "  Run: xxq serve --model /path/to/Qwen4-35B-A3B-EXL3-v3-24GB"
     else
@@ -123,7 +132,13 @@ main() {
       say "  (Add $BIN_DIR to PATH to type 'xxq'.)"
     fi
   else
-    say "  Note: Python 3.10+ was not found. The engine works through '$link engine ...', but 'xxq serve' needs python3."
+    if [ -n "$py_ver" ]; then
+      say "  IMPORTANT: Python $py_ver was found, but xxq serve requires Python 3.10 or newer."
+    else
+      say "  IMPORTANT: Python 3.10+ was not found. xxq serve requires Python 3.10 or newer (no pip packages needed)."
+    fi
+    say "  Install Python 3.10+ before running 'xxq serve' (e.g. sudo apt install python3 / sudo dnf install python3 / sudo pacman -S python)."
+    say "  (The native engine binary itself works without Python via '$link engine ...'.)"
   fi
   say "  Model (once, about 30 GiB):"
   say "    pip install -U 'huggingface_hub[cli]'"
