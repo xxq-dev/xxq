@@ -34,12 +34,19 @@ jobs:
             fi
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Packaging xxq $VERSION for CUDA 12.9 (sm_80, sm_86, sm_89, sm_90, sm_100, sm_120)"
+          echo "Packaging xxq $VERSION for CUDA 12.9 (sm_86, sm_89, sm_120 + PTX compute_120)"
       - name: Build portable binaries
         run: |
           export CUDA_HOME=/usr/local/cuda
-          make -j"$(nproc)" CUDA_ARCH="80 86 89 90 100 120"
-          make -j"$(nproc)" CUDA_ARCH="80 86 89 90 100 120" tests
+          make -j"$(nproc)" CUDA_ARCH="86 89 120" CUDA_PTX=1
+          make -j"$(nproc)" CUDA_ARCH="86 89 120" CUDA_PTX=1 tests
+          ./build/xxq-engine --version
+          ./build/xxq-info --version
+      - name: Check launcher and Python server (standard library only)
+        run: |
+          ./xxq version
+          cd server
+          python3 -c "import serve.server; print('xxq server import ok')"
       - name: Assemble release files
         run: |
           VERSION="$(tr -d '[:space:]' < VERSION)"

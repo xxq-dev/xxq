@@ -17,6 +17,9 @@ ifeq ($(strip $(CUDA_ARCH)),native)
   ARCH_FLAGS := -arch=native
 else
   ARCH_FLAGS := $(foreach a,$(CUDA_ARCH),-gencode arch=compute_$(a),code=sm_$(a))
+  ifeq ($(strip $(CUDA_PTX)),1)
+    ARCH_FLAGS += -gencode arch=compute_$(lastword $(CUDA_ARCH)),code=compute_$(lastword $(CUDA_ARCH))
+  endif
 endif
 INC  := -Isrc -I$(CUDA_HOME)/include -DXXQ_VERSION_STR=\"$(XXQ_VERSION)\"
 LD   := -L$(CUDA_HOME)/lib64 -lcudart_static -ldl -lrt -lpthread -luring \

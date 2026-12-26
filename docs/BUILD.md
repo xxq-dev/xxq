@@ -3,8 +3,8 @@
 ## Requirements
 
 - Linux x86_64 with AVX2.
-- NVIDIA GPU, Ampere or newer (compute capability 8.0+). Release builds target `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120`; NVIDIA driver 575+ for the CUDA 12.9 runtime.
-- CUDA toolkit 12.9+ or 13.x (`nvcc`). CUDA 12.9+ is required for `sm_100` and `sm_120`.
+- NVIDIA GPU, Ampere or newer (compute capability 8.0+; RTX 30/40/50 series laptop and desktop GPUs). Release builds target `sm_86`, `sm_89`, `sm_120` with a `compute_120` PTX fallback; NVIDIA driver 575+ for the CUDA 12.9 runtime.
+- CUDA toolkit 12.9+ or 13.x (`nvcc`). CUDA 12.9+ is required for `sm_120`.
 - `g++` with C++20, GNU make, and `liburing` development files.
 - Python 3.10+ for the `xxq` launcher and HTTP server (standard library only; Jinja2 and MarkupSafe are vendored). The engine binary itself does not need Python.
 
@@ -43,13 +43,13 @@ The engine links the CUDA runtime statically and has a `$ORIGIN/../lib` runpath 
 
 ### GPU architectures
 
-By default `CUDA_ARCH ?= native`, which builds for the GPU on the build machine (`-arch=native`). For a portable build:
+By default `CUDA_ARCH ?= native`, which builds for the GPU on the build machine (`-arch=native`). For a portable build covering RTX 30/40/50 series laptop and desktop GPUs:
 
 ```bash
-make CUDA_ARCH="80 86 89 90 100 120"
+make CUDA_ARCH="86 89 120" CUDA_PTX=1
 ```
 
-Each number expands to `-gencode arch=compute_N,code=sm_N` (Ampere `80`/`86`, Ada `89`, Hopper `90`, Blackwell `100`/`120`). Older toolkits can use `make CUDA_ARCH="80 86 89"`.
+Each number expands to `-gencode arch=compute_N,code=sm_N` (Ampere `86` for RTX 30xx, Ada `89` for RTX 40xx, Blackwell `120` for RTX 50xx); `CUDA_PTX=1` adds a `compute_120` PTX fallback for newer GPUs. Older toolkits can use `make CUDA_ARCH="86 89"`. For datacenter GPUs (A100/H100/B200), add `80 90 100`.
 
 ## Tests
 
@@ -92,7 +92,7 @@ Build and assemble a release locally:
 
 ```bash
 make clean
-make -j"$(nproc)" CUDA_ARCH="80 86 89 90 100 120"
+make -j"$(nproc)" CUDA_ARCH="86 89 120" CUDA_PTX=1
 make tests
 XXQ_REPO=xxq-dev/xxq scripts/package-release.sh
 ```

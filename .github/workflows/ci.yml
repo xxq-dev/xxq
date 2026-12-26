@@ -21,8 +21,8 @@ jobs:
       - name: Build engine and tests
         run: |
           export CUDA_HOME=/usr/local/cuda
-          make -j"$(nproc)" CUDA_ARCH="80 89"
-          make -j"$(nproc)" CUDA_ARCH="80 89" tests
+          make -j"$(nproc)" CUDA_ARCH="86 89"
+          make -j"$(nproc)" CUDA_ARCH="86 89" tests
           ./build/xxq-engine --version
           ./build/xxq-info --version
       - name: Check launcher and Python server (standard library only)

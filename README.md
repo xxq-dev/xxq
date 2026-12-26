@@ -38,7 +38,7 @@ Native C++/CUDA inference engine for Poor people.
 ## Requirements
 
 - Linux x86_64 with AVX2.
-- NVIDIA GPU, Ampere or newer (compute capability 8.0+). Release builds target `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120`; NVIDIA driver 575+.
+- NVIDIA GPU, Ampere or newer (compute capability 8.0+; RTX 30/40/50 series laptop and desktop GPUs). Release builds target `sm_86`, `sm_89`, `sm_120` with a `compute_120` PTX fallback; NVIDIA driver 575+.
 - 16 GB system RAM recommended.
 - Python 3.10+ for the `xxq` launcher and HTTP server (standard library only; Jinja2 and MarkupSafe are vendored).
 - Building from source: CUDA toolkit 12.9+ or 13.x, `g++` with C++20, GNU make, `liburing` development files.
@@ -87,7 +87,7 @@ export CUDA_HOME=/usr/local/cuda                # /opt/cuda on Arch/CachyOS; aut
 make -j"$(nproc)"
 ```
 
-`CUDA_ARCH` defaults to `native` (the build machine's GPU); for a portable build, pass `make CUDA_ARCH="80 86 89 90 100 120"`. See [docs/BUILD.md](docs/BUILD.md) for requirements, tests and packaging.
+`CUDA_ARCH` defaults to `native` (the build machine's GPU); for a portable build covering RTX 30/40/50 series laptop and desktop GPUs, pass `make CUDA_ARCH="86 89 120" CUDA_PTX=1`. See [docs/BUILD.md](docs/BUILD.md) for requirements, tests and packaging.
 
 ## Documentation
 
