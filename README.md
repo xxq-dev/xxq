@@ -79,9 +79,10 @@ make -j"$(nproc)"
 
 ## Documentation
 
-- [BENCHMARK.md](BENCHMARK.md) — official per-release benchmark results (isolated pinned OpenCode, 200K / 300K / 512K).
-- [docs/USAGE.md](docs/USAGE.md) — server options, API, memory and context sizing, vision, MTP, environment variables and troubleshooting.
-- [docs/BUILD.md](docs/BUILD.md) — build requirements, tests, packaging and release publishing.
+- [MODELS.md](MODELS.md) — supported models and download links.
+- [BENCHMARK.md](BENCHMARK.md) — release benchmarks.
+- [docs/USAGE.md](docs/USAGE.md) — options, API, memory, env vars.
+- [docs/BUILD.md](docs/BUILD.md) — build, tests, packaging.
 
 ## Acknowledgements
 
