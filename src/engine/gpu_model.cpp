@@ -65,9 +65,12 @@ inline bool ram_exclusive_mode() {
     return excl;
 }
 inline bool keep_decode_page_cache() {
+    // Keep clean read-only safetensors pages after buffered decode reads (paired with
+    // POSIX_FADV_RANDOM); Linux reclaims them without swapping. Set XXQ_DECODE_FADVISE=1 to
+    // revert to per-read POSIX_FADV_DONTNEED.
     static const bool keep = []() {
         const char* e = std::getenv("XXQ_DECODE_FADVISE");
-        return e && std::atoi(e) == 0;
+        return !(e && std::atoi(e) != 0);
     }();
     return keep;
 }
@@ -624,7 +627,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     } else if (ram_slots_ <= 0 && exp_record_size_ > 0) {
         const size_t avail = read_mem_available_bytes();
         const size_t total_ram = read_mem_total_bytes();
-        const size_t kv_ram = kv_.memory_bytes();
+        const size_t kv_ram = kv_.memory_bytes() + (mtp_spec_ ? mtp_kv_bytes_ : 0);
         size_t engine_budget = 0;
         if (const char* re = std::getenv("XXQ_RAM_RESERVE_MB")) {
             const long v = std::atol(re);
@@ -3332,24 +3335,23 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
     for (int s : zc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~2u;
     zc_pin_slots_.clear();
     const ExpertLayout& L = W_.source.layout;
-    const bool fast_m2 = grouped && m == 2 && K == 8;
-    if (!fast_m2) {
+    const bool fast_multi = grouped && m >= 2 && m <= 4 && K == 8;
+    if (!fast_multi) {
         if (!in_prefill_) prefetch_experts_host_decode(layer_idx, verify_sel_pin_, m * K);
     }
     std::vector<uint8_t*> bases((size_t)m * K);
-    if (!fast_m2) {
+    if (!fast_multi) {
         for (int t = 0; t < m; ++t)
             for (int k = 0; k < K; ++k)
                 bases[(size_t)t * K + k] =
                     expert_slot_base(layer_idx, verify_sel_pin_[(size_t)t * K + k]);
         finish_expert_copies(layer_idx);
     }
-    if (fast_m2) {
-        // Two verified rows: resolve experts with the zero-copy/admission policy, launch the hit +
-        // shared expert subset while disk misses are prefetched and promoted misses are copied,
-        // then run the remaining experts. Same per-expert kernels and split-K order as single-token
-        // decode, so results stay bit-identical.
-        const int NR = 2 * K;
+    if (fast_multi) {
+        // 2..4 verified rows: resolve experts with the zero-copy/admission policy, launch the hit
+        // subset while disk misses are prefetched and promoted misses are copied, then run the
+        // remaining experts. Same per-expert kernels and split-K order as single-token decode.
+        const int NR = m * K;
         static const uint64_t admit_k_v = []() {
             const char* e = std::getenv("XXQ_ZC_ADMIT_K");
             long v = e ? std::atol(e) : 0;
@@ -3371,7 +3373,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
         };
         std::vector<int> hit_e, miss_e, disk_pos;
         std::vector<uint8_t*> bases_v((size_t)NR, nullptr);
-        int pending_midx[16];
+        int pending_midx[32];
         int n_pending = 0;
         auto is_pending = [&](int mkey) {
             for (int i = 0; i < n_pending; ++i)
@@ -3386,15 +3388,15 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
                 miss_e.push_back(e);
             } else if (slot >= 0) {
                 bases_v[(size_t)e] = expert_slot_base(layer_idx, expert);
-                // If row 0 promoted this same expert earlier in this loop, its H2D copy on
-                // aux_stream_ is still in flight; keep row 1 in miss_e behind finish_expert_copies.
+                // If an earlier row promoted this same expert in this loop, its H2D copy on
+                // aux_stream_ is still in flight; keep it in miss_e behind finish_expert_copies.
                 if (is_pending(midx)) miss_e.push_back(e);
                 else hit_e.push_back(e);
             } else if (midx >= 0 && midx < (int)ram_map_.size() && ram_map_[(size_t)midx] >= 0) {
                 if (admitted_v(midx)) {
                     bases_v[(size_t)e] = demote_v ? promote_expert_demote(layer_idx, expert)
                                                   : expert_slot_base(layer_idx, expert);
-                    if (n_pending < 16) pending_midx[n_pending++] = midx;
+                    if (n_pending < 32) pending_midx[n_pending++] = midx;
                     miss_e.push_back(e);
                 } else {
                     bases_v[(size_t)e] = decode_expert_ptr(layer_idx, expert);
@@ -3423,9 +3425,13 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
                 gu[i].up_svh = u16(L.up_svh);
                 xptrs[i] = x_batch + (size_t)(e / K) * D_;
             }
+            const int ks_gu = ((size_t)2 * n * 8 * (nt_gu * 16) <= 262144) ? 8 :
+                              ((size_t)2 * n * 4 * (nt_gu * 16) <= 262144) ? 4 : 2;
+            const int ks_dn = ((size_t)n * 4 * (nt_d * 16) <= 262144) ? 4 :
+                              ((size_t)n * 2 * (nt_d * 16) <= 262144) ? 2 : 1;
             float* gu_gate = alloc_f32((size_t)n * I);
             float* gu_up = alloc_f32((size_t)n * I);
-            cuda::moe_gate_up_grouped_multi(gu, xptrs, n, kt_gu, nt_gu, 8, gu_gate, gu_up, I,
+            cuda::moe_gate_up_grouped_multi(gu, xptrs, n, kt_gu, nt_gu, ks_gu, gu_gate, gu_up, I,
                                             exl3_ws_, 0);
             cuda::silu_mul_half(gu_gate, gu_up, gu_gate, n * I);
             for (int i = 0; i < n; ++i) {
@@ -3438,7 +3444,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
                 dn[i].x = gu_gate + (size_t)i * I;
                 dn[i].y = dy_all + (size_t)e * H;
             }
-            cuda::moe_down_grouped(dn, n, kt_d, nt_d, 4, exl3_ws_, 0);
+            cuda::moe_down_grouped(dn, n, kt_d, nt_d, ks_dn, exl3_ws_, 0);
         };
         // Hit + zero-copy experts first (shared expert runs on the dense path while the route is
         // read back), overlapping prefetch/promotion of disk misses.
@@ -3472,7 +3478,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
             finish_expert_copies(layer_idx);
             run_set(miss_e);
         }
-        cuda::moe_weighted_finalize_grouped_multi(dy_all, rw_dev, sdown, sg, out_batch, 2, H, K, 0);
+        cuda::moe_weighted_finalize_grouped_multi(dy_all, rw_dev, sdown, sg, out_batch, m, H, K, 0);
         return;
     }
     for (int t = 0; t < m; ++t) {
@@ -6023,7 +6029,11 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         // After prefill, decode expert misses use buffered reads so the OS page cache becomes a
         // third (clean, reclaimable) expert tier: repeated misses become memory reads with no SSD I/O.
         close_odirect_fds();
-        log_info("expert reads: buffered decode (page-cache expert tier)");
+        for (int fi = 0; fi < W_.source.source_file_count(); ++fi) {
+            if (fi == W_.source.ple_file) continue;
+            (void)::posix_fadvise(W_.source.file_fd(fi), 0, 0, POSIX_FADV_RANDOM);
+        }
+        log_info("expert reads: buffered decode (page-cache expert tier, FADV_RANDOM)");
         drop_page_cache_for_ram_keys();
     }
     in_prefill_ = false;

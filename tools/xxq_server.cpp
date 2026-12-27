@@ -744,7 +744,18 @@ int main(int argc, char** argv) {
                 // again after a short window. High-acceptance workloads stay on the speculative path.
                 int acc_window_acc = 0, acc_window_draft = 0;
                 int pause_remaining = 0;
-                constexpr double kMinAccept = 0.75;
+                static const double kMinAccept = []() {
+                    const char* e = std::getenv("XXQ_MTP_MIN_ACCEPT");
+                    return e ? std::max(0.0, std::min(1.0, std::strtod(e, nullptr))) : 0.75;
+                }();
+                static const int kPauseSteps = []() {
+                    const char* e = std::getenv("XXQ_MTP_PAUSE");
+                    return e ? std::max(0, std::atoi(e)) : 32;
+                }();
+                static const int kAcceptWindow = []() {
+                    const char* e = std::getenv("XXQ_MTP_WINDOW");
+                    return e ? std::max(1, std::atoi(e)) : 8;
+                }();
                 while (!stop_now) {
                     if (stop_requested.load()) { finish = "stopped"; break; }
                     const int rem = left - generated;
@@ -771,9 +782,9 @@ int main(int argc, char** argv) {
                     drafts_offered += rd.drafted;
                     acc_window_acc += rd.accepted;
                     acc_window_draft += rd.drafted;
-                    if (acc_window_draft >= 8) {
+                    if (acc_window_draft >= kAcceptWindow) {
                         if ((double)acc_window_acc / (double)acc_window_draft < kMinAccept)
-                            pause_remaining = 32;
+                            pause_remaining = kPauseSteps;
                         acc_window_acc = 0;
                         acc_window_draft = 0;
                     }

@@ -37,6 +37,14 @@ constexpr int kTilesPerGroup = 8;   // 8 tiles * 16 cols = 128 columns (one Hada
 constexpr int kThreadsPerGroup = kLanesPerTile * kTilesPerGroup;  // 64
 constexpr int kStagingKt = 4;       // kt rows staged into shared for K >= 5
 
+// Load 4 contiguous uint32 trellis words: uses LDG.E.128 when 16B-aligned (all dense weights),
+// falling back to 4 coalesced uint32 loads when 4B-aligned (direct raw-shard expert records).
+__device__ __forceinline__ uint4 load_u4_tr(const uint32_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u)
+        return __ldg(reinterpret_cast<const uint4*>(p));
+    return make_uint4(__ldg(p + 0), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
+}
+
 __device__ __forceinline__ __half2 half2_bits(uint16_t lo, uint16_t hi) {
     uint32_t u = (uint32_t)lo | ((uint32_t)hi << 16);
     return *reinterpret_cast<__half2*>(&u);
@@ -210,11 +218,11 @@ void exl3_gemv_kernel(const uint32_t* __restrict__ trellis,
         const int prev_lane = (lane & ~7) | ((lane + 7) & 7);
         const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * TILE_WORDS + lane8 * K;
         const size_t kt_stride = (size_t)nt * TILE_WORDS;
-        uint4 v_next = (nk > 0) ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0, 0, 0, 0);
+        uint4 v_next = (nk > 0) ? load_u4_tr(p) : make_uint4(0, 0, 0, 0);
         for (int kl = 0; kl < nk; ++kl) {
             const uint4 v = v_next;
             if (kl + 1 < nk)
-                v_next = __ldg(reinterpret_cast<const uint4*>(p + (size_t)(kl + 1) * kt_stride));
+                v_next = load_u4_tr(p + (size_t)(kl + 1) * kt_stride);
             uint32_t w[K] = {v.x, v.y, v.z, v.w};
             uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
             accum_kt<K>(w, prevw, sact + kl * 16, a0, a1);
@@ -257,7 +265,7 @@ void exl3_gemv_kernel(const uint32_t* __restrict__ trellis,
                 const int within = idx - kl * vec_per_kt;
                 const uint32_t* src = trellis_row + (size_t)(kt0 + kb + kl) * kt_stride + within * 4;
                 *reinterpret_cast<uint4*>(sw + kl * words_per_kt + within * 4) =
-                    *reinterpret_cast<const uint4*>(src);
+                    load_u4_tr(src);
             }
             __syncthreads();
             for (int kl = 0; kl < nkt_b; ++kl) {
@@ -471,11 +479,11 @@ __device__ __forceinline__ void grouped_k4_body(const uint32_t* const* tr,
     float a0 = 0.0f, a1 = 0.0f;
     const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * 32 + lane8 * 4;
     const size_t kt_stride = (size_t)nt * 32;
-    uint4 v_next = (nk > 0) ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0, 0, 0, 0);
+    uint4 v_next = (nk > 0) ? load_u4_tr(p) : make_uint4(0, 0, 0, 0);
     for (int kl = 0; kl < nk; ++kl) {
         const uint4 v = v_next;
         if (kl + 1 < nk)
-            v_next = __ldg(reinterpret_cast<const uint4*>(p + (size_t)(kl + 1) * kt_stride));
+            v_next = load_u4_tr(p + (size_t)(kl + 1) * kt_stride);
         uint32_t w[4] = {v.x, v.y, v.z, v.w};
         uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
         accum_kt<4>(w, prevw, sact + kl * 16, a0, a1);
@@ -991,7 +999,7 @@ void exl3_gemm_batched_kernel(const uint32_t* __restrict__ trellis,
                 const uint32_t* src =
                     trellis_row + (size_t)(ch * 8 + kl) * kt_stride + within * 4;
                 *reinterpret_cast<uint4*>(sw + kl * words_per_kt + within * 4) =
-                    *reinterpret_cast<const uint4*>(src);
+                    load_u4_tr(src);
             }
         }
         __syncthreads();
@@ -1000,7 +1008,7 @@ void exl3_gemm_batched_kernel(const uint32_t* __restrict__ trellis,
             if constexpr (K == 4) {
                 const uint32_t* p = trellis +
                     ((size_t)(ch * 8 + kl) * nt + tile_global) * TILE_WORDS + lane8 * 4;
-                uint4 v = *reinterpret_cast<const uint4*>(p);
+                uint4 v = load_u4_tr(p);
                 uint32_t w[4] = {v.x, v.y, v.z, v.w};
                 uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
                 accum_kt_batched<4, kBatchRows>(w, prevw, xv, a0, a1);
@@ -1135,11 +1143,11 @@ void exl3_gemv_m2_kernel(const uint32_t* __restrict__ trellis,
     const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * TILE_WORDS + lane8 * K;
     const size_t kt_stride = (size_t)nt * TILE_WORDS;
     if constexpr (K == 4) {
-        uint4 v_next = (nk > 0) ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0, 0, 0, 0);
+        uint4 v_next = (nk > 0) ? load_u4_tr(p) : make_uint4(0, 0, 0, 0);
         for (int kl = 0; kl < nk; ++kl) {
             const uint4 v = v_next;
             if (kl + 1 < nk)
-                v_next = __ldg(reinterpret_cast<const uint4*>(p + (size_t)(kl + 1) * kt_stride));
+                v_next = load_u4_tr(p + (size_t)(kl + 1) * kt_stride);
             uint32_t w[4] = {v.x, v.y, v.z, v.w};
             uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
             accum_kt_m<K, 2>(w, prevw, sact, nact, kl, a0, a1);
@@ -1291,11 +1299,11 @@ void exl3_gemv_multi_kernel(const uint32_t* __restrict__ trellis,
         const int prev_lane = (lane & ~7) | ((lane + 7) & 7);
         const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * TILE_WORDS + lane8 * K;
         const size_t kt_stride = (size_t)nt * TILE_WORDS;
-        uint4 v_next = (nk > 0) ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0, 0, 0, 0);
+        uint4 v_next = (nk > 0) ? load_u4_tr(p) : make_uint4(0, 0, 0, 0);
         for (int kl = 0; kl < nk; ++kl) {
             const uint4 v = v_next;
             if (kl + 1 < nk)
-                v_next = __ldg(reinterpret_cast<const uint4*>(p + (size_t)(kl + 1) * kt_stride));
+                v_next = load_u4_tr(p + (size_t)(kl + 1) * kt_stride);
             uint32_t w[4] = {v.x, v.y, v.z, v.w};
             uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
             for (int r = 0; r < m; ++r)
@@ -1340,7 +1348,7 @@ void exl3_gemv_multi_kernel(const uint32_t* __restrict__ trellis,
                 const int within = idx - kl * vec_per_kt;
                 const uint32_t* src = trellis_row + (size_t)(kt0 + kb + kl) * kt_stride + within * 4;
                 *reinterpret_cast<uint4*>(sw + kl * words_per_kt + within * 4) =
-                    *reinterpret_cast<const uint4*>(src);
+                    load_u4_tr(src);
             }
             __syncthreads();
             for (int kl = 0; kl < nkt_b; ++kl) {
@@ -2009,7 +2017,7 @@ void moe_expert_gemm_task_kernel(const MoeGemmTaskDev* __restrict__ tasks,
             const float* xv = sact + kl * 16 * kBatchRows;
             const uint32_t* p = task.tr +
                 ((size_t)(ch * 8 + kl) * nt + tile_global) * TILE_WORDS + lane8 * 4;
-            uint4 v = *reinterpret_cast<const uint4*>(p);
+            uint4 v = load_u4_tr(p);
             uint32_t w[4] = {v.x, v.y, v.z, v.w};
             uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
             accum_kt_batched<4, kBatchRows>(w, prevw, xv, a0, a1);

@@ -207,7 +207,7 @@ public:
             parse_safetensors_header(ple_file, ngram_path, &ngram_tensors, nullptr);
             // PLE rows are random 66-byte gathers; disable readahead so they do not drag
             // 128 KiB chunks into page cache and evict expert/OS cache.
-            (void)::posix_fadvise(ple_file, 0, 0, POSIX_FADV_RANDOM);
+            (void)::posix_fadvise(file_fd(ple_file), 0, 0, POSIX_FADV_RANDOM);
         }
 
         // Build virtual sections. Offsets are 256-byte aligned inside one VRAM buffer per section.
@@ -386,14 +386,40 @@ public:
                     if (pf != file) throw std::runtime_error("expert source file mismatch");
                     expert_blocks[(size_t)l * (size_t)n_experts + (size_t)e] = ExpertBlock{pf, lo, sum};
                     if (expert_pieces.empty()) {
-                        int pi = 0;
-                        for (const auto& pn : names) {
+                        bool all_4b = true;
+                        for (int pi = 0; pi < 12; ++pi) {
+                            const auto& pn = names[pi];
                             const auto& st = model_tensors.at(pre + pn.proj + "." + pn.part);
                             pattern_rel[(size_t)pi] = (uint32_t)(st.src_offset - lo);
                             pattern_size[(size_t)pi] = (uint32_t)st.size;
-                            expert_pieces.push_back(ExpertPiece{pn.dst_off, pattern_rel[(size_t)pi],
-                                                                pattern_size[(size_t)pi]});
-                            ++pi;
+                            if ((pattern_rel[(size_t)pi] & 3u) != 0u) all_4b = false;
+                        }
+                        if (all_4b) {
+                            // Identity layout: keep each expert in its exact contiguous safetensors
+                            // order so io_uring reads 1 contiguous block directly into cache/staging
+                            // with zero remap copy. (CUDA kernels use 4B-safe trellis loads.)
+                            layout.gate_trellis = pattern_rel[0];
+                            layout.up_trellis = pattern_rel[1];
+                            layout.down_trellis = pattern_rel[2];
+                            layout.gate_suh = pattern_rel[3];
+                            layout.gate_svh = pattern_rel[4];
+                            layout.gate_mul1 = pattern_rel[5];
+                            layout.up_suh = pattern_rel[6];
+                            layout.up_svh = pattern_rel[7];
+                            layout.up_mul1 = pattern_rel[8];
+                            layout.down_suh = pattern_rel[9];
+                            layout.down_svh = pattern_rel[10];
+                            layout.down_mul1 = pattern_rel[11];
+                            expert_record_size = (sum + 255ull) & ~255ull;
+                            for (int pi = 0; pi < 12; ++pi)
+                                expert_pieces.push_back(ExpertPiece{pattern_rel[(size_t)pi],
+                                                                    pattern_rel[(size_t)pi],
+                                                                    pattern_size[(size_t)pi]});
+                        } else {
+                            for (int pi = 0; pi < 12; ++pi)
+                                expert_pieces.push_back(ExpertPiece{names[pi].dst_off,
+                                                                    pattern_rel[(size_t)pi],
+                                                                    pattern_size[(size_t)pi]});
                         }
                         expert_source_bytes = sum;
                     } else {
