@@ -14,6 +14,7 @@
 
 #include "../model/weights.hpp"
 #include "kv_disk.hpp"
+#include "expert_forecast.hpp"
 
 namespace xxq {
 namespace vision { struct EncodedImage; }
@@ -86,6 +87,9 @@ public:
     uint64_t expert_misses() const { return exp_misses_; }
     uint64_t ram_hits() const { return ram_hits_; }
     uint64_t ram_misses() const { return ram_misses_; }
+    bool forecaster_loaded() const { return forecaster_.loaded(); }
+    uint64_t forecaster_windows() const { return forecaster_.windows_processed(); }
+    double forecaster_last_ms() const { return forecaster_.last_ms(); }
     void reset_expert_stats() { exp_hits_ = exp_misses_ = ram_hits_ = ram_misses_ = 0; exp_load_s_ = 0.0; }
     double expert_load_seconds() const { return exp_load_s_; }
     size_t ram_cache_bytes() const { return ram_bytes_; }
@@ -405,6 +409,9 @@ private:
     uint8_t* promote_expert_demote(int layer, int expert);
     int ram_find_victim() const;
     uint32_t peek_vram_victim_freq(int protect_layer) const;
+    float peek_vram_victim_score(int protect_layer) const;
+    void forecast_swap_step();
+    void wait_pending_forecast_swaps();
     void init_expert_cache_meta();
     void init_ram_cache_meta();
     void select_prefill_admit(int layer);
@@ -486,6 +493,32 @@ private:
     void qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
                           int m, int64_t pos0, float* out_batch);
     void replay_target_state(int k, const int64_t* tokens, const int64_t saved_ple_ids[2]);
+
+    // Optional compact routing/hidden trace recorder (XXQ_DUMP_TRACE / XXQ_DUMP_PREFILL).
+    TraceWriter trace_writer_;
+    bool trace_new_req_ = true;
+    std::vector<uint8_t> trace_dec_sel_;
+    std::vector<uint16_t> trace_dec_rw_;
+    std::vector<uint8_t> trace_ver_sel_;
+    std::vector<uint16_t> trace_ver_rw_;
+    std::vector<uint16_t> trace_ver_hidden_;
+    int trace_ver_rows_ = 0;
+    std::vector<uint8_t> trace_pf_sel_;
+    std::vector<uint16_t> trace_pf_rw_;
+    int trace_pf_S_ = 0;
+    int trace_pf_bsub_ = 0;
+    std::vector<float> trace_hidden_f32_;
+    std::vector<uint16_t> trace_hidden_f16_;
+
+    // Optional async CPU/AVX2 MoE expert forecaster (--forecaster / XXQ_FORECASTER).
+    ExpertForecaster forecaster_;
+    bool fc_admit_on_ = true;
+    float fc_admit_margin_ = 0.0f;
+    int fc_swap_budget_ = 0;
+    float fc_swap_theta_ = 0.15f;
+    bool fc_swap_pending_ = false;
+    cudaEvent_t fc_swap_ev_ = nullptr;
+    std::vector<int> fc_pin_slots_;
 };
 
 }  // namespace xxq

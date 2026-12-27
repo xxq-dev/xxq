@@ -129,24 +129,40 @@ int GpuModel::lfu_evict_slot(std::vector<int>& prev, std::vector<int>& next, int
                              const std::vector<int>& slot_key, const std::vector<uint32_t>& freq,
                              int protect_layer, int num_experts) {
     // Never evict a slot belonging to the layer currently being computed: all experts used by the
-    // active MoE call must stay resident until the call finishes (and a layer has at most
-    // num_experts keys, which always fit in the expert cache). Prefer LFU among other layers.
-    static const bool evict_lru = std::getenv("XXQ_EVICT_LRU") != nullptr;
-    const int kSample = evict_lru ? 1 : 32;
+    // active MoE call must stay resident until the call finishes. When the learned forecaster is
+    // active, pick the global minimum predicted future-usage score across eligible VRAM slots
+    // (tie-breaking by oldest LRU tail order).
     int best = -1;
-    uint32_t bestf = UINT32_MAX;
-    int cur = tail;
-    int seen = 0;
-    while (cur >= 0 && seen < kSample) {
-        const int k = slot_key[(size_t)cur];
-        const bool eligible =
-            !(k >= 0 && num_experts > 0 && protect_layer >= 0 && k / num_experts == protect_layer);
-        if (eligible) {
-            const uint32_t f = (k >= 0) ? freq[(size_t)k] : UINT32_MAX;
-            if (best < 0 || f < bestf) { bestf = f; best = cur; }
-            ++seen;
+    if (forecaster_.ready()) {
+        float bests = 1e30f;
+        int cur = tail;
+        while (cur >= 0) {
+            const int k = slot_key[(size_t)cur];
+            const bool eligible =
+                !(k >= 0 && num_experts > 0 && protect_layer >= 0 && k / num_experts == protect_layer);
+            if (eligible) {
+                const float s = (k >= 0) ? forecaster_.score(k) : -1e30f;
+                if (best < 0 || s < bests) { bests = s; best = cur; }
+            }
+            cur = prev[(size_t)cur];
         }
-        cur = prev[(size_t)cur];
+    } else {
+        static const bool evict_lru = std::getenv("XXQ_EVICT_LRU") != nullptr;
+        const int kSample = evict_lru ? 1 : 32;
+        uint32_t bestf = UINT32_MAX;
+        int cur = tail;
+        int seen = 0;
+        while (cur >= 0 && seen < kSample) {
+            const int k = slot_key[(size_t)cur];
+            const bool eligible =
+                !(k >= 0 && num_experts > 0 && protect_layer >= 0 && k / num_experts == protect_layer);
+            if (eligible) {
+                const uint32_t f = (k >= 0) ? freq[(size_t)k] : UINT32_MAX;
+                if (best < 0 || f < bestf) { bestf = f; best = cur; }
+                ++seen;
+            }
+            cur = prev[(size_t)cur];
+        }
     }
     if (best < 0) best = tail;
     const int p = prev[(size_t)best], nx = next[(size_t)best];
@@ -713,10 +729,49 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     }
     qsa_idx_tracked_.assign((size_t)std::max(1, n_qsa_), 0);
 
+    if (const char* tp = std::getenv("XXQ_DUMP_TRACE"); tp && *tp) {
+        const bool dump_pf = env_flag("XXQ_DUMP_PREFILL", false);
+        trace_writer_.open(tp, W_.cfg.num_hidden_layers, W_.cfg.num_experts,
+                           W_.cfg.num_experts_per_tok, D_, dump_pf);
+    }
+    if (const char* fp = std::getenv("XXQ_FORECASTER"); fp && *fp) {
+        std::string fc_err;
+        if (forecaster_.load(fp, W_.cfg.num_hidden_layers, W_.cfg.num_experts, D_, fc_err)) {
+            fc_admit_on_ = env_flag("XXQ_FORECAST_ADMIT", true);
+            if (const char* e = std::getenv("XXQ_FORECAST_ADMIT_MARGIN"))
+                fc_admit_margin_ = std::strtof(e, nullptr);
+            if (const char* e = std::getenv("XXQ_FORECAST_SWAP_BUDGET"))
+                fc_swap_budget_ = std::max(0, std::atoi(e));
+            if (const char* e = std::getenv("XXQ_FORECAST_SWAP_THETA"))
+                fc_swap_theta_ = std::strtof(e, nullptr);
+            if (const char* e = std::getenv("XXQ_FORECAST_WEIGHTS")) {
+                float w1 = 1.0f, w2 = 0.25f, w3 = 0.05f, w4 = 0.0f;
+                if (std::sscanf(e, "%f,%f,%f,%f", &w1, &w2, &w3, &w4) == 4) {
+                    forecaster_.set_range_weights(w1, w2, w3, w4);
+                    log_info("forecaster weights override: R=[%.3f,%.3f,%.3f,%.3f]", w1, w2, w3, w4);
+                }
+            }
+            cuda_ok(cudaEventCreateWithFlags(&fc_swap_ev_, cudaEventDisableTiming), "cudaEventCreate fc swap");
+            log_info("forecaster policy: admit=%d margin=%.3f swap_budget=%d swap_theta=%.3f",
+                     fc_admit_on_ ? 1 : 0, fc_admit_margin_, fc_swap_budget_, fc_swap_theta_);
+        } else {
+            throw std::runtime_error("failed loading XXQ_FORECASTER: " + fc_err);
+        }
+    }
+    if (trace_writer_.enabled() || forecaster_.loaded()) {
+        const size_t LK = (size_t)W_.cfg.num_hidden_layers * (size_t)W_.cfg.num_experts_per_tok;
+        trace_dec_sel_.assign(LK, 0);
+        trace_dec_rw_.assign(LK, 0);
+        trace_hidden_f32_.assign((size_t)D_, 0.0f);
+        trace_hidden_f16_.assign((size_t)D_, 0);
+    }
+
     reset();
 }
 
 GpuModel::~GpuModel() {
+    forecaster_.shutdown();
+    if (fc_swap_ev_) { cudaEventDestroy(fc_swap_ev_); fc_swap_ev_ = nullptr; }
     if (ple_prefetch_thread_.joinable()) ple_prefetch_thread_.join();
     if (ple_pf_thread_.joinable()) ple_pf_thread_.join();
     if (ple_pf_buf_) { ::free(ple_pf_buf_); ple_pf_buf_ = nullptr; }
@@ -1407,6 +1462,11 @@ void GpuModel::reset() {
     if (cache_len_ > kv_hwm_tokens_) kv_hwm_tokens_ = cache_len_;
     kv_deferred_pos_ = -1;
     cache_len_ = 0;
+    trace_new_req_ = true;
+    fc_swap_pending_ = false;
+    for (int s : fc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~4u;
+    fc_pin_slots_.clear();
+    if (forecaster_.loaded()) forecaster_.mark_new_request();
 }
 
 void GpuModel::note_kv_hwm(int64_t tokens) {
@@ -1860,10 +1920,12 @@ uint8_t* GpuModel::promote_expert_demote(int layer, int expert) {
     uint8_t* pin_ptr = nullptr;
     bool release_k = false;
     if (k_rslot >= 0) {
+        ram_hits_++;
         src = ram_cache_ + (size_t)k_rslot * rec;
         // Exclusive mode drops the RAM copy after the H2D source is queued (unless pinned).
         if (ram_exclusive_mode() && !ram_protected_[(size_t)k_rslot]) release_k = true;
     } else {
+        ram_misses_++;
         for (int i = 0; i < exp_stage_count_; ++i) {
             if (exp_stage_meta_[i].layer == layer && exp_stage_meta_[i].expert == expert) {
                 src = exp_stage_buf_ + (size_t)i * rec;
@@ -2036,6 +2098,117 @@ uint32_t GpuModel::peek_vram_victim_freq(int protect_layer) const {
         cur = exp_prev_[(size_t)cur];
     }
     return best >= 0 ? bestf : 0;
+}
+
+float GpuModel::peek_vram_victim_score(int protect_layer) const {
+    if (!forecaster_.ready()) return -1.0f;
+    const int E = W_.cfg.num_experts;
+    float bests = 1e30f;
+    bool found = false;
+    int cur = exp_tail_;
+    while (cur >= 0) {
+        const int k = exp_slot_mapidx_[(size_t)cur];
+        const bool eligible =
+            !(k >= 0 && E > 0 && protect_layer >= 0 && k / E == protect_layer);
+        if (eligible) {
+            const float s = (k >= 0) ? forecaster_.score(k) : -1e30f;
+            if (!found || s < bests) { bests = s; found = true; }
+        }
+        cur = exp_prev_[(size_t)cur];
+    }
+    return found ? bests : 0.0f;
+}
+
+void GpuModel::wait_pending_forecast_swaps() {
+    if (!fc_swap_pending_) return;
+    if (aux_stream_ && fc_swap_ev_) {
+        cuda_ok(cudaStreamWaitEvent(0, fc_swap_ev_, 0), "wait fc swap event");
+        cuda_ok(cudaEventSynchronize(fc_swap_ev_), "sync fc swap host");
+    } else {
+        sync_expert_copies();
+    }
+    for (int s : fc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~4u;
+    fc_pin_slots_.clear();
+    fc_swap_pending_ = false;
+    expert_copies_pending_ = false;
+}
+
+void GpuModel::forecast_swap_step() {
+    if (fc_swap_budget_ <= 0 || !forecaster_.ready() || in_prefill_ ||
+        ram_slots_ <= 0 || !ram_pinned_ || !exp_free_.empty() || !aux_stream_) {
+        return;
+    }
+    const float* sc = forecaster_.scores_ptr();
+    if (!sc) return;
+    const int nkeys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
+    std::vector<std::pair<float, int>> cands, victs;
+    cands.reserve((size_t)ram_slots_);
+    victs.reserve((size_t)exp_slots_);
+    for (int s = 0; s < ram_slots_; ++s) {
+        if (ram_protected_[(size_t)s]) continue;
+        const int k = ram_slot_mapidx_[(size_t)s];
+        if (k >= 0 && k < nkeys && exp_map_[(size_t)k] < 0) cands.push_back({sc[k], k});
+    }
+    for (int s = 0; s < exp_slots_; ++s) {
+        const int k = exp_slot_mapidx_[(size_t)s];
+        if (k >= 0 && k < nkeys) victs.push_back({sc[k], k});
+    }
+    const int lim = std::min({fc_swap_budget_, (int)cands.size(), (int)victs.size()});
+    if (lim <= 0) return;
+    std::partial_sort(cands.begin(), cands.begin() + lim, cands.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::partial_sort(victs.begin(), victs.begin() + lim, victs.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+    const size_t rec = (size_t)exp_record_size_;
+    int swapped = 0;
+    for (int i = 0; i < lim; ++i) {
+        if (cands[(size_t)i].first - victs[(size_t)i].first <= fc_swap_theta_) break;
+        const int ck = cands[(size_t)i].second;
+        const int vk = victs[(size_t)i].second;
+        const int k_rslot = ram_map_[(size_t)ck];
+        const int v_slot = exp_map_[(size_t)vk];
+        if (k_rslot < 0 || v_slot < 0 || ram_protected_[(size_t)k_rslot]) continue;
+        int wslot = -1;
+        if (!ram_free_.empty()) {
+            wslot = ram_free_.back();
+            ram_free_.pop_back();
+        } else if (ram_map_[(size_t)vk] < 0) {
+            int cand = ram_find_victim();
+            if (cand >= 0 && cand != k_rslot && !ram_protected_[(size_t)cand]) {
+                wslot = cand;
+                const int oldk = ram_slot_mapidx_[(size_t)wslot];
+                if (oldk >= 0) ram_map_[(size_t)oldk] = -1;
+                ram_slot_mapidx_[(size_t)wslot] = -1;
+                lru_unlink(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+            } else {
+                continue;
+            }
+        }
+        uint8_t* vbase = exp_cache_dev_ + (size_t)v_slot * rec;
+        if (wslot >= 0) {
+            ram_slot_mapidx_[(size_t)wslot] = vk;
+            ram_map_[(size_t)vk] = wslot;
+            lru_push_front(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+            ram_protected_[(size_t)wslot] |= 4u;
+            fc_pin_slots_.push_back(wslot);
+            cuda_ok(cudaMemcpyAsync(ram_cache_ + (size_t)wslot * rec, vbase, rec,
+                                    cudaMemcpyDeviceToHost, aux_stream_), "fc swap d2h");
+        }
+        exp_map_[(size_t)vk] = -1;
+        exp_slot_mapidx_[(size_t)v_slot] = ck;
+        exp_map_[(size_t)ck] = v_slot;
+        lru_touch(v_slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
+        ram_protected_[(size_t)k_rslot] |= 4u;
+        fc_pin_slots_.push_back(k_rslot);
+        cuda_ok(cudaMemcpyAsync(vbase, ram_cache_ + (size_t)k_rslot * rec, rec,
+                                cudaMemcpyHostToDevice, aux_stream_), "fc swap h2d");
+        swapped++;
+    }
+    if (swapped > 0) {
+        cuda_ok(cudaEventRecord(fc_swap_ev_, aux_stream_), "record fc swap event");
+        fc_swap_pending_ = true;
+        expert_copies_pending_ = true;
+    }
 }
 
 // Decode-only expert resolution for zero-copy host access: returns a device-accessible pointer to
@@ -2807,6 +2980,7 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
 
 void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float* x_half, float* out,
                              std::vector<int32_t>* sel_out) {
+    if (fc_swap_pending_) wait_pending_forecast_swaps();
     const bool mprof = std::getenv("XXQ_PROFILE") != nullptr;
     auto pnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double mt_route=0, mt_sel=0, mt_load=0, mt_experts=0, mt_shared=0;
@@ -2884,6 +3058,15 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
     std::memcpy(sel, reinterpret_cast<const char*>(route_map_host_) + 0, K * sizeof(int32_t));
     std::memcpy(rw, reinterpret_cast<const char*>(route_map_host_) + 64, K * sizeof(float));
     if (sel_out) sel_out->assign(sel, sel + K);
+    if ((trace_writer_.enabled() || forecaster_.loaded()) && !in_prefill_ && layer_idx >= 0 &&
+        layer_idx < W_.cfg.num_hidden_layers) {
+        const size_t base = (size_t)layer_idx * (size_t)K;
+        for (int k = 0; k < K; ++k) {
+            trace_dec_sel_[base + (size_t)k] = (uint8_t)sel[k];
+            if (trace_writer_.enabled())
+                trace_dec_rw_[base + (size_t)k] = TraceWriter::float_to_f16(rw[k]);
+        }
+    }
 
     uint8_t* bases[64];
     float* dy_all = nullptr;
@@ -2903,9 +3086,15 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
             return v <= 0 ? 0ull : (uint64_t)v;
         }();
         static const bool demote_on = env_flag("XXQ_DECODE_DEMOTE", true);
-        const uint32_t victim_f = exp_free_.empty() ? peek_vram_victim_freq(layer_idx) : 0;
+        const bool use_fc_admit = forecaster_.ready() && fc_admit_on_;
+        const float victim_s = (use_fc_admit && exp_free_.empty())
+                               ? peek_vram_victim_score(layer_idx) : 0.0f;
+        const uint32_t victim_f = (!use_fc_admit && exp_free_.empty())
+                                  ? peek_vram_victim_freq(layer_idx) : 0;
         auto admitted = [&](int midx) {
-            return admit_k == 0 || !exp_free_.empty() ||
+            if (!exp_free_.empty()) return true;
+            if (use_fc_admit) return forecaster_.score(midx) >= victim_s + fc_admit_margin_;
+            return admit_k == 0 ||
                    (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k;
         };
         if (zero_copy) {
@@ -3075,6 +3264,7 @@ void GpuModel::gdn_layer_verify(const LayerWeights& lw, LayerStateDev& ls, const
 
 void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const float* x_batch,
                                 int m, float* out_batch) {
+    if (fc_swap_pending_) wait_pending_forecast_swaps();
     const ModelConfig& cfg = W_.cfg;
     const int H = cfg.hidden_size, I = cfg.moe_intermediate_size;
     const int E = cfg.num_experts, K = cfg.num_experts_per_tok;
@@ -3121,6 +3311,24 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
     gemv_split_rows(lw.moe.shared.down, sgy, m, sdown, false);
 
     cuda_ok(cudaEventSynchronize(route_copy_ev_), "verify route sync");
+    if ((trace_writer_.enabled() || forecaster_.loaded()) && !in_prefill_ && layer_idx >= 0 &&
+        layer_idx < W_.cfg.num_hidden_layers) {
+        const size_t L = (size_t)W_.cfg.num_hidden_layers;
+        const size_t need = (size_t)m * L * (size_t)K;
+        if (trace_ver_sel_.size() < need) {
+            trace_ver_sel_.assign(need, 0);
+            if (trace_writer_.enabled()) trace_ver_rw_.assign(need, 0);
+        }
+        for (int t = 0; t < m; ++t) {
+            const size_t dst = ((size_t)t * L + (size_t)layer_idx) * (size_t)K;
+            for (int k = 0; k < K; ++k) {
+                trace_ver_sel_[dst + (size_t)k] = (uint8_t)verify_sel_pin_[(size_t)t * K + k];
+                if (trace_writer_.enabled())
+                    trace_ver_rw_[dst + (size_t)k] =
+                        TraceWriter::float_to_f16(verify_rw_pin_[(size_t)t * K + k]);
+            }
+        }
+    }
     for (int s : zc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~2u;
     zc_pin_slots_.clear();
     const ExpertLayout& L = W_.source.layout;
@@ -3150,9 +3358,15 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
         static const bool demote_v = env_flag("XXQ_DECODE_DEMOTE", true);
         const bool use_zc = env_flag("XXQ_DECODE_ZEROCOPY", true) && ram_slots_ > 0 && ram_pinned_ &&
                             !in_prefill_;
-        const uint32_t victim_f = use_zc ? peek_vram_victim_freq(layer_idx) : 0;
+        const bool use_fc_admit_v = use_zc && forecaster_.ready() && fc_admit_on_;
+        const float victim_s_v = (use_fc_admit_v && exp_free_.empty())
+                                 ? peek_vram_victim_score(layer_idx) : 0.0f;
+        const uint32_t victim_f = (use_zc && !use_fc_admit_v && exp_free_.empty())
+                                  ? peek_vram_victim_freq(layer_idx) : 0;
         auto admitted_v = [&](int midx) {
-            return admit_k_v == 0 || !exp_free_.empty() ||
+            if (!exp_free_.empty()) return true;
+            if (use_fc_admit_v) return forecaster_.score(midx) >= victim_s_v + fc_admit_margin_;
+            return admit_k_v == 0 ||
                    (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k_v;
         };
         std::vector<int> hit_e, miss_e, disk_pos;
@@ -4571,6 +4785,19 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     }
     arena_used_ = (size_t)shared_aux_mark;
     cuda_ok(cudaEventSynchronize(route_copy_ev_), "moe chunk route sync");
+    if (trace_writer_.dump_prefill() && trace_pf_S_ > 0 && layer_idx >= 0 &&
+        layer_idx < W_.cfg.num_hidden_layers) {
+        const size_t L = (size_t)W_.cfg.num_hidden_layers;
+        for (int t = 0; t < m; ++t) {
+            const int tok = trace_pf_bsub_ + t;
+            if (tok < 0 || tok >= trace_pf_S_) continue;
+            const size_t dst = ((size_t)tok * L + (size_t)layer_idx) * (size_t)K;
+            for (int k = 0; k < K; ++k) {
+                trace_pf_sel_[dst + (size_t)k] = (uint8_t)hsel[(size_t)t * K + k];
+                trace_pf_rw_[dst + (size_t)k] = TraceWriter::float_to_f16(hrw[(size_t)t * K + k]);
+            }
+        }
+    }
     double p_t1 = pnow(); p_route = p_t1 - p_t0;
     double load0 = exp_load_s_;
     std::vector<int> cnt((size_t)E, 0), off((size_t)E + 1, 0), cur((size_t)E, 0);
@@ -5500,6 +5727,14 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             }
             for (int bsub = 0; bsub < S; bsub += kMoeBatchTokens) {
                 const int batch_tokens = std::min(kMoeBatchTokens, S - bsub);
+                trace_pf_bsub_ = bsub;
+                if (trace_writer_.dump_prefill() && i == 0 && bsub == 0) {
+                    const size_t need = (size_t)S * (size_t)cfg.num_hidden_layers *
+                                        (size_t)cfg.num_experts_per_tok;
+                    trace_pf_S_ = S;
+                    trace_pf_sel_.assign(need, 0);
+                    trace_pf_rw_.assign(need, 0);
+                }
                 arena_used_ = persist_end;
                 float* mixed2_all = alloc_f32((size_t)batch_tokens * D_);
                 float* mlp_out_all = alloc_f32((size_t)batch_tokens * D_);
@@ -5663,6 +5898,39 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 }
             }
             psync(); tp_kvwb += pnow() - kw0;
+        }
+        if (trace_writer_.dump_prefill() && trace_pf_S_ == S && S > 0) {
+            const size_t L = (size_t)cfg.num_hidden_layers;
+            const size_t K = (size_t)cfg.num_experts_per_tok;
+            const size_t LK = L * K;
+            const size_t avail_f = (arena_floats_ > (size_t)persist_end) ? (arena_floats_ - (size_t)persist_end) : 0;
+            const int max_bt = (int)std::min<size_t>(1024, avail_f / (size_t)D_);
+            if (max_bt > 0) {
+                trace_hidden_f32_.resize((size_t)max_bt * (size_t)D_);
+                for (int b = 0; b < S; b += max_bt) {
+                    const int bt = std::min(max_bt, S - b);
+                    arena_used_ = persist_end;
+                    float* pf_final = alloc_f32((size_t)bt * (size_t)D_);
+                    hc_mix_prefill(W_.mixer, streams + (size_t)b * H_ * D_, false, nullptr,
+                                   pf_final, bt);
+                    cuda_ok(cudaMemcpyAsync(trace_hidden_f32_.data(), pf_final,
+                                            (size_t)bt * (size_t)D_ * sizeof(float),
+                                            cudaMemcpyDeviceToHost, 0),
+                            "trace prefill hidden d2h");
+                    cuda_ok(cudaStreamSynchronize(0), "trace prefill hidden sync");
+                    for (int t = 0; t < bt; ++t) {
+                        const float* row = trace_hidden_f32_.data() + (size_t)t * (size_t)D_;
+                        for (int d = 0; d < D_; ++d)
+                            trace_hidden_f16_[(size_t)d] = TraceWriter::float_to_f16(row[d]);
+                        const size_t rbase = (size_t)(b + t) * LK;
+                        trace_writer_.write_record(1, 1, trace_new_req_, trace_hidden_f16_.data(),
+                                                   trace_pf_sel_.data() + rbase,
+                                                   trace_pf_rw_.data() + rbase);
+                        trace_new_req_ = false;
+                    }
+                }
+            }
+            trace_pf_S_ = 0;
         }
         if (mtp_spec_) {
             arena_used_ = persist_end;
@@ -6059,6 +6327,24 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
     float* mixer_post = alloc_f32(H_);
     float* final_mixed = alloc_f32(D_);
     hc_mix_gpu(W_.mixer, streams, false, mixer_post, final_mixed);
+    if ((trace_writer_.enabled() || forecaster_.loaded()) && !in_prefill_) {
+        cuda_ok(cudaMemcpyAsync(trace_hidden_f32_.data(), final_mixed,
+                                (size_t)D_ * sizeof(float), cudaMemcpyDeviceToHost, 0),
+                "trace decode hidden d2h");
+        cuda_ok(cudaStreamSynchronize(0), "trace decode hidden sync");
+        if (trace_writer_.enabled()) {
+            for (int d = 0; d < D_; ++d)
+                trace_hidden_f16_[(size_t)d] = TraceWriter::float_to_f16(trace_hidden_f32_[(size_t)d]);
+            trace_writer_.write_record(1, 1, trace_new_req_, trace_hidden_f16_.data(),
+                                       trace_dec_sel_.data(), trace_dec_rw_.data());
+            trace_new_req_ = false;
+        }
+        if (forecaster_.loaded()) {
+            forecaster_.submit_window(trace_dec_sel_.data(), nullptr, 1, cfg.num_experts_per_tok,
+                                      trace_hidden_f32_.data(), false);
+            forecast_swap_step();
+        }
+    }
     ev_mark("hc");
     ev_mark("head");
     if (opt.trace) res.trace.final_mixed = cvt(final_mixed, D_);
@@ -6715,6 +7001,20 @@ void GpuModel::forward_verify_greedy(const std::vector<int64_t>& tokens,
     arena_used_ = persist_end;
     float* final_mixed = alloc_f32((size_t)m * D_);
     hc_mix_verify(W_.mixer, streams, m, false, nullptr, final_mixed);
+    if ((trace_writer_.enabled() || forecaster_.loaded()) && !in_prefill_) {
+        const size_t hd = (size_t)m * (size_t)D_;
+        trace_hidden_f32_.resize(hd);
+        cuda_ok(cudaMemcpyAsync(trace_hidden_f32_.data(), final_mixed, hd * sizeof(float),
+                                cudaMemcpyDeviceToHost, 0),
+                "trace verify hidden d2h");
+        cuda_ok(cudaStreamSynchronize(0), "trace verify hidden sync");
+        if (trace_writer_.enabled()) {
+            trace_ver_hidden_.resize(hd);
+            for (size_t i = 0; i < hd; ++i)
+                trace_ver_hidden_[i] = TraceWriter::float_to_f16(trace_hidden_f32_[i]);
+        }
+        trace_ver_rows_ = m;
+    }
     float* logits = alloc_f32((size_t)m * cfg.vocab_size);
     gemv_exl3_dense_rows(W_.lm_head, "lm_head", final_mixed, m, logits, false);
     cuda::argmax_rows(logits, m, cfg.vocab_size, argmax_out_dev_, argmax_scratch_, 0);
@@ -7224,6 +7524,22 @@ SpecRoundOutput GpuModel::forward_spec_greedy_round(int64_t pending_token, int d
     int accepted = 0;
     while (accepted < draft_w && drafts[(size_t)accepted] == varg[(size_t)accepted]) ++accepted;
     const int k = accepted + 1;
+    if ((trace_writer_.enabled() || forecaster_.loaded()) &&
+        trace_ver_rows_ == (int)vtokens.size() && k >= 1 && k <= trace_ver_rows_) {
+        if (trace_writer_.enabled()) {
+            const uint16_t* h = trace_ver_hidden_.data() + (size_t)(k - 1) * (size_t)D_;
+            trace_writer_.write_record((int32_t)trace_ver_rows_, (int32_t)k, trace_new_req_, h,
+                                       trace_ver_sel_.data(), trace_ver_rw_.data());
+            trace_new_req_ = false;
+        }
+        if (forecaster_.loaded()) {
+            const float* h = trace_hidden_f32_.data() + (size_t)(k - 1) * (size_t)D_;
+            forecaster_.submit_window(trace_ver_sel_.data(), nullptr, trace_ver_rows_,
+                                      W_.cfg.num_experts_per_tok, h, false);
+            forecast_swap_step();
+        }
+        trace_ver_rows_ = 0;
+    }
     const int next_tok = varg[(size_t)accepted];
     out.tokens.reserve((size_t)k);
     for (int i = 0; i < accepted; ++i) out.tokens.push_back(drafts[(size_t)i]);

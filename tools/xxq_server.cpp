@@ -242,6 +242,7 @@ static void print_usage(const char* argv0) {
         "  --vision-max-pixels N  cap image pixels fed to vision (default 4194304)\n"
         "  --warmup / --no-warmup  warm expert caches with calibration tokens at startup (default on)\n"
         "  --warmup-tokens N    calibration token count (default 512, or XXQ_WARMUP_TOKENS)\n"
+        "  --forecaster PATH    optional XXQF1 expert forecaster model (or XXQ_FORECASTER)\n"
         "  --log-level LEVEL    error | warn | info | debug (default info, or XXQ_LOG_LEVEL)\n"
         "  --log-file PATH      also append timestamped log lines to PATH (or XXQ_LOG_FILE)\n"
         "  --version            print version and exit\n",
@@ -260,7 +261,7 @@ int main(int argc, char** argv) {
     int gpu_kv_tokens = -1;
     bool vision_enabled = true;
     int64_t vision_max_pixels = 0;
-    std::string log_level, log_file;
+    std::string log_level, log_file, forecaster_path;
     bool warmup_enabled = !(std::getenv("XXQ_WARMUP") && std::atoi(std::getenv("XXQ_WARMUP")) == 0);
     int warmup_tokens = kWarmupTokenCount;
     if (const char* wt = std::getenv("XXQ_WARMUP_TOKENS")) {
@@ -285,6 +286,7 @@ int main(int argc, char** argv) {
         else if (a == "--warmup") warmup_enabled = true;
         else if (a == "--no-warmup") warmup_enabled = false;
         else if (a == "--warmup-tokens" && i + 1 < argc) warmup_tokens = std::min(std::atoi(argv[++i]), kWarmupTokenCount);
+        else if (a == "--forecaster" && i + 1 < argc) forecaster_path = argv[++i];
         else if (a == "--log-level" && i + 1 < argc) log_level = argv[++i];
         else if (a == "--log-file" && i + 1 < argc) log_file = argv[++i];
         else {
@@ -301,6 +303,7 @@ int main(int argc, char** argv) {
     if (!log_file.empty()) log_set_file(log_file.c_str());
     try {
         if (!vision_enabled) setenv("XXQ_NO_VISION", "1", 1);
+        if (!forecaster_path.empty()) setenv("XXQ_FORECASTER", forecaster_path.c_str(), 1);
         ModelWeights W;
         W.open(model_dir);
         if (gpu_kv_tokens >= 0) {
