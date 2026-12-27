@@ -2317,6 +2317,336 @@ void matvec_raw_fast_epi(const uint16_t* w, bool bf16, const float* x, float* y,
     ck(cudaGetLastError(), "matvec_raw_fast_epi");
 }
 
+template <bool DOWN_BF16, bool INJ_BF16>
+__global__ __launch_bounds__(128)
+void hc_down_inject_decode_kernel(const uint16_t* __restrict__ w_down,
+                                  const uint16_t* __restrict__ w_inj,
+                                  const float* __restrict__ x,
+                                  float* __restrict__ dm, float* __restrict__ post,
+                                  int rank, int H, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int total = w_inj ? (rank + H) : rank;
+    if (warp >= total) return;
+    const bool is_inj = (warp >= rank);
+    const int row = is_inj ? (warp - rank) : warp;
+    const uint16_t* wr = (is_inj ? w_inj : w_down) + (size_t)row * n_in;
+    const int vecs = n_in >> 3;
+    const uint4* wv = reinterpret_cast<const uint4*>(wr);
+    float acc = 0.0f;
+    for (int v = lane; v < vecs; v += 32) {
+        const uint4 q = __ldg(wv + v);
+        const float4 xa = *reinterpret_cast<const float4*>(x + (size_t)v * 8);
+        const float4 xb = *reinterpret_cast<const float4*>(x + (size_t)v * 8 + 4);
+        const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        const bool use_bf16 = is_inj ? INJ_BF16 : DOWN_BF16;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (use_bf16) {
+                const float w0 = bf16v((uint16_t)(bits[i] & 0xffffu));
+                const float w1 = bf16v((uint16_t)(bits[i] >> 16));
+                acc = __fmaf_rn(w0, xs[2 * i], acc);
+                acc = __fmaf_rn(w1, xs[2 * i + 1], acc);
+            } else {
+                const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(&bits[i]));
+                acc = __fmaf_rn(wf.x, xs[2 * i], acc);
+                acc = __fmaf_rn(wf.y, xs[2 * i + 1], acc);
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) {
+        if (is_inj) post[row] = 2.0f * sigmoid_d(acc / (float)H);
+        else dm[row] = silu_d(acc / (float)H);
+    }
+}
+
+void hc_down_inject_decode(const uint16_t* w_down, bool down_bf16,
+                           const uint16_t* w_inj, bool inj_bf16,
+                           const float* normed, float* dm, float* post,
+                           int rank, int H, int n_in, cudaStream_t s) {
+    if (rank <= 0 || (n_in & 7) != 0) {
+        matvec_raw_fast_epi(w_down, down_bf16, normed, dm, rank, n_in, 1, (float)H, s);
+        if (w_inj) matvec_raw_fast_epi(w_inj, inj_bf16, normed, post, H, n_in, 2, (float)H, s);
+        return;
+    }
+    const int total = w_inj ? (rank + H) : rank;
+    const int blocks = (total + 3) / 4;
+    if (!down_bf16 && !inj_bf16)
+        hc_down_inject_decode_kernel<false, false><<<blocks, 128, 0, s>>>(
+            w_down, w_inj, normed, dm, post, rank, H, n_in);
+    else if (down_bf16 && inj_bf16)
+        hc_down_inject_decode_kernel<true, true><<<blocks, 128, 0, s>>>(
+            w_down, w_inj, normed, dm, post, rank, H, n_in);
+    else if (down_bf16)
+        hc_down_inject_decode_kernel<true, false><<<blocks, 128, 0, s>>>(
+            w_down, w_inj, normed, dm, post, rank, H, n_in);
+    else
+        hc_down_inject_decode_kernel<false, true><<<blocks, 128, 0, s>>>(
+            w_down, w_inj, normed, dm, post, rank, H, n_in);
+    ck(cudaGetLastError(), "hc_down_inject_decode");
+}
+
+template <bool BF16, int HVAL>
+__global__ __launch_bounds__(128)
+void hc_up_mixed_decode_kernel(const uint16_t* __restrict__ w_up,
+                               const float* __restrict__ dm,
+                               const float* __restrict__ normed,
+                               float* __restrict__ mixed,
+                               int rank, int D) {
+    extern __shared__ float sh_dm[];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < rank; i += blockDim.x) sh_dm[i] = dm[i];
+    __syncthreads();
+    const int lane = tid & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (tid >> 5);
+    const int d = warp;
+    if (d >= D) return;
+    const int vecs = rank >> 3;
+    float acc[HVAL];
+#pragma unroll
+    for (int h = 0; h < HVAL; ++h) acc[h] = 0.0f;
+    for (int v = lane; v < vecs; v += 32) {
+        const float4 xa = *reinterpret_cast<const float4*>(sh_dm + v * 8);
+        const float4 xb = *reinterpret_cast<const float4*>(sh_dm + v * 8 + 4);
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int h = 0; h < HVAL; ++h) {
+            const uint4* wv = reinterpret_cast<const uint4*>(
+                w_up + (size_t)(h * D + d) * rank);
+            const uint4 q = __ldg(wv + v);
+            const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if constexpr (BF16) {
+                    const float w0 = bf16v((uint16_t)(bits[i] & 0xffffu));
+                    const float w1 = bf16v((uint16_t)(bits[i] >> 16));
+                    acc[h] = __fmaf_rn(w0, xs[2 * i], acc[h]);
+                    acc[h] = __fmaf_rn(w1, xs[2 * i + 1], acc[h]);
+                } else {
+                    const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(&bits[i]));
+                    acc[h] = __fmaf_rn(wf.x, xs[2 * i], acc[h]);
+                    acc[h] = __fmaf_rn(wf.y, xs[2 * i + 1], acc[h]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < HVAL; ++h) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc[h] += __shfl_down_sync(0xffffffffu, acc[h], off);
+    }
+    if (lane == 0) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int h = 0; h < HVAL; ++h)
+            sum = fmaf(sigmoid_d(acc[h]), normed[(size_t)h * D + d], sum);
+        mixed[d] = __half2float(__float2half_rn(sum / (float)HVAL));
+    }
+}
+
+void hc_up_mixed_decode(const uint16_t* w_up, bool up_bf16,
+                        const float* dm, const float* normed, float* mixed,
+                        int rank, int H, int D, cudaStream_t s) {
+    if (H != 4 || (rank & 7) != 0 || rank > 1024) {
+        throw std::runtime_error("hc_up_mixed_decode: unsupported shape");
+    }
+    const int blocks = (D + 3) / 4;
+    const size_t smem = (size_t)rank * sizeof(float);
+    if (up_bf16)
+        hc_up_mixed_decode_kernel<true, 4><<<blocks, 128, smem, s>>>(w_up, dm, normed, mixed, rank, D);
+    else
+        hc_up_mixed_decode_kernel<false, 4><<<blocks, 128, smem, s>>>(w_up, dm, normed, mixed, rank, D);
+    ck(cudaGetLastError(), "hc_up_mixed_decode");
+}
+
+template <bool DOWN_BF16, bool INJ_BF16>
+__global__ __launch_bounds__(128)
+void hc_down_inject_multi_kernel(const uint16_t* __restrict__ w_down,
+                                 const uint16_t* __restrict__ w_inj,
+                                 const float* __restrict__ x,
+                                 float* __restrict__ dm, float* __restrict__ post,
+                                 int m, int rank, int H, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int total = w_inj ? (rank + H) : rank;
+    if (warp >= total) return;
+    const bool is_inj = (warp >= rank);
+    const int row = is_inj ? (warp - rank) : warp;
+    const uint16_t* wr = (is_inj ? w_inj : w_down) + (size_t)row * n_in;
+    const int vecs = n_in >> 3;
+    const uint4* wv = reinterpret_cast<const uint4*>(wr);
+    const bool use_bf16 = is_inj ? INJ_BF16 : DOWN_BF16;
+    float acc[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
+    for (int v = lane; v < vecs; v += 32) {
+        const uint4 q = __ldg(wv + v);
+        const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (use_bf16) {
+                wf[2 * i] = bf16v((uint16_t)(bits[i] & 0xffffu));
+                wf[2 * i + 1] = bf16v((uint16_t)(bits[i] >> 16));
+            } else {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits[i]));
+                wf[2 * i] = f.x;
+                wf[2 * i + 1] = f.y;
+            }
+        }
+        for (int r = 0; r < m; ++r) {
+            const float* xr = x + (size_t)r * n_in + (size_t)v * 8;
+            const float4 xa = *reinterpret_cast<const float4*>(xr);
+            const float4 xb = *reinterpret_cast<const float4*>(xr + 4);
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[r] = __fmaf_rn(wf[i], xs[i], acc[r]);
+        }
+    }
+    for (int r = 0; r < m; ++r) {
+        float a = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+        if (lane == 0) {
+            if (is_inj) post[(size_t)r * H + row] = 2.0f * sigmoid_d(a / (float)H);
+            else dm[(size_t)r * rank + row] = silu_d(a / (float)H);
+        }
+    }
+}
+
+void hc_down_inject_multi(const uint16_t* w_down, bool down_bf16,
+                          const uint16_t* w_inj, bool inj_bf16,
+                          const float* normed, float* dm, float* post,
+                          int m, int rank, int H, int n_in, cudaStream_t s) {
+    if (m <= 0 || m > 8 || (n_in & 7) != 0)
+        throw std::runtime_error("hc_down_inject_multi: unsupported shape");
+    if (m == 1) {
+        hc_down_inject_decode(w_down, down_bf16, w_inj, inj_bf16, normed, dm, post, rank, H, n_in, s);
+        return;
+    }
+    const int total = w_inj ? (rank + H) : rank;
+    const int blocks = (total + 3) / 4;
+    if (!down_bf16 && !inj_bf16)
+        hc_down_inject_multi_kernel<false, false><<<blocks, 128, 0, s>>>(
+            w_down, w_inj, normed, dm, post, m, rank, H, n_in);
+    else if (down_bf16 && inj_bf16)
+        hc_down_inject_multi_kernel<true, true><<<blocks, 128, 0, s>>>(
+            w_down, w_inj, normed, dm, post, m, rank, H, n_in);
+    else if (down_bf16)
+        hc_down_inject_multi_kernel<true, false><<<blocks, 128, 0, s>>>(
+            w_down, w_inj, normed, dm, post, m, rank, H, n_in);
+    else
+        hc_down_inject_multi_kernel<false, true><<<blocks, 128, 0, s>>>(
+            w_down, w_inj, normed, dm, post, m, rank, H, n_in);
+    ck(cudaGetLastError(), "hc_down_inject_multi");
+}
+
+template <bool BF16, int HVAL>
+__global__ __launch_bounds__(128)
+void hc_up_mixed_multi_kernel(const uint16_t* __restrict__ w_up,
+                              const float* __restrict__ dm,
+                              const float* __restrict__ normed,
+                              float* __restrict__ mixed,
+                              int m, int rank, int D) {
+    extern __shared__ float sh_dm[];
+    const int tid = threadIdx.x;
+    const int ndm = m * rank;
+    for (int i = tid; i < ndm; i += blockDim.x) sh_dm[i] = dm[i];
+    __syncthreads();
+    const int lane = tid & 31;
+    const int d = blockIdx.x * (blockDim.x >> 5) + (tid >> 5);
+    if (d >= D) return;
+    const int vecs = rank >> 3;
+    // Handle up to 8 rows per warp in chunks of 2 to keep register pressure low.
+    for (int r0 = 0; r0 < m; r0 += 2) {
+        const int nr = (m - r0 < 2) ? (m - r0) : 2;
+        float acc[2][HVAL];
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int h = 0; h < HVAL; ++h) acc[r][h] = 0.0f;
+        for (int v = lane; v < vecs; v += 32) {
+            float xs[2][8];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                if (r < nr) {
+                    const float4 xa = *reinterpret_cast<const float4*>(sh_dm + (r0 + r) * rank + v * 8);
+                    const float4 xb = *reinterpret_cast<const float4*>(sh_dm + (r0 + r) * rank + v * 8 + 4);
+                    xs[r][0] = xa.x; xs[r][1] = xa.y; xs[r][2] = xa.z; xs[r][3] = xa.w;
+                    xs[r][4] = xb.x; xs[r][5] = xb.y; xs[r][6] = xb.z; xs[r][7] = xb.w;
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < HVAL; ++h) {
+                const uint4* wv = reinterpret_cast<const uint4*>(
+                    w_up + (size_t)(h * D + d) * rank);
+                const uint4 q = __ldg(wv + v);
+                const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+                float wf[8];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if constexpr (BF16) {
+                        wf[2 * i] = bf16v((uint16_t)(bits[i] & 0xffffu));
+                        wf[2 * i + 1] = bf16v((uint16_t)(bits[i] >> 16));
+                    } else {
+                        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits[i]));
+                        wf[2 * i] = f.x;
+                        wf[2 * i + 1] = f.y;
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    if (r < nr) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            acc[r][h] = __fmaf_rn(wf[i], xs[r][i], acc[r][h]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            if (r >= nr) continue;
+#pragma unroll
+            for (int h = 0; h < HVAL; ++h) {
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    acc[r][h] += __shfl_down_sync(0xffffffffu, acc[r][h], off);
+            }
+            if (lane == 0) {
+                float sum = 0.0f;
+                const float* nr_base = normed + (size_t)(r0 + r) * (size_t)HVAL * D + d;
+#pragma unroll
+                for (int h = 0; h < HVAL; ++h)
+                    sum = fmaf(sigmoid_d(acc[r][h]), nr_base[(size_t)h * D], sum);
+                mixed[(size_t)(r0 + r) * D + d] = __half2float(__float2half_rn(sum / (float)HVAL));
+            }
+        }
+    }
+}
+
+void hc_up_mixed_multi(const uint16_t* w_up, bool up_bf16,
+                       const float* dm, const float* normed, float* mixed,
+                       int m, int rank, int H, int D, cudaStream_t s) {
+    if (m <= 0 || m > 8 || H != 4 || (rank & 7) != 0 || (size_t)m * rank > 4096)
+        throw std::runtime_error("hc_up_mixed_multi: unsupported shape");
+    if (m == 1) {
+        hc_up_mixed_decode(w_up, up_bf16, dm, normed, mixed, rank, H, D, s);
+        return;
+    }
+    const int blocks = (D + 3) / 4;
+    const size_t smem = (size_t)m * rank * sizeof(float);
+    if (up_bf16)
+        hc_up_mixed_multi_kernel<true, 4><<<blocks, 128, smem, s>>>(w_up, dm, normed, mixed, m, rank, D);
+    else
+        hc_up_mixed_multi_kernel<false, 4><<<blocks, 128, smem, s>>>(w_up, dm, normed, mixed, m, rank, D);
+    ck(cudaGetLastError(), "hc_up_mixed_multi");
+}
+
 template <bool BF16>
 __global__ __launch_bounds__(128)
 void gdn_ba_fused_kernel(const uint16_t* __restrict__ wb, const uint16_t* __restrict__ wa,

@@ -36,6 +36,26 @@ void hc_tc_up_mixed(const void* dm16, const void* up16, const void* normed16, fl
 // 8-element uint4 weight loads, fp32 accumulation. Requires n_in % 8 == 0 and 16B-aligned w/x.
 void matvec_raw_fast(const uint16_t* w, bool bf16, const float* x, float* y, int n_out, int n_in,
                      cudaStream_t s = 0);
+// Fused HC decode kernels (exact per-row FMA order matching matvec_raw_fast_epi / hc_mixed).
+// hc_down_inject_decode computes dm[0..rank-1] = silu(dot(w_down, x)/H) and optionally
+// post[0..H-1] = 2*sigmoid(dot(w_inj, x)/H) in a single launch.
+void hc_down_inject_decode(const uint16_t* w_down, bool down_bf16,
+                           const uint16_t* w_inj, bool inj_bf16,
+                           const float* normed, float* dm, float* post,
+                           int rank, int H, int n_in, cudaStream_t s = 0);
+// hc_up_mixed_decode computes mixed[d] = hval(sum_h sigmoid(dot(w_up[h*D+d], dm)) * normed[h*D+d] / H)
+// in a single launch with dm staged in shared memory (no intermediate g buffer).
+void hc_up_mixed_decode(const uint16_t* w_up, bool up_bf16,
+                        const float* dm, const float* normed, float* mixed,
+                        int rank, int H, int D, cudaStream_t s = 0);
+// Multi-row (m <= 8) fused HC verify kernels (exact per-row FMA order matching matvec_raw_rows).
+void hc_down_inject_multi(const uint16_t* w_down, bool down_bf16,
+                          const uint16_t* w_inj, bool inj_bf16,
+                          const float* normed, float* dm, float* post,
+                          int m, int rank, int H, int n_in, cudaStream_t s = 0);
+void hc_up_mixed_multi(const uint16_t* w_up, bool up_bf16,
+                       const float* dm, const float* normed, float* mixed,
+                       int m, int rank, int H, int D, cudaStream_t s = 0);
 // Exact-order multi-row variant of matvec_raw_fast (per-row FMA order identical to single-row kernel).
 void matvec_raw_rows(const uint16_t* w, bool bf16, const float* x, int m, int n_in, float* y,
                      int n_out, int epilogue = 0, float param = 0.0f, cudaStream_t s = 0);

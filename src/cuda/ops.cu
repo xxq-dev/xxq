@@ -98,6 +98,10 @@ __global__ void rms_norm_kernel(const float* __restrict__ x, const uint16_t* __r
     if (row >= rows) return;
     const float* xr = x + (size_t)row * dim;
     const uint16_t* wr = w + (size_t)(row % groups) * dim;
+    const bool vec4 = ((dim & 3) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(xr) & 15u) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(wr) & 7u) == 0);
+    // Keep exact stride-blockDim.x sum-of-squares order for bit-exact rmf.
     float ss = 0.0f;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) ss = fmaf(xr[d], xr[d], ss);
     __shared__ float red[32];
@@ -115,11 +119,36 @@ __global__ void rms_norm_kernel(const float* __restrict__ x, const uint16_t* __r
     __syncthreads();
     float rmf = sh_rmf;
     float* yr = y + (size_t)row * dim;
-    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        float wv = (w_bf16 ? bf16v(wr[d]) : f16v(wr[d])) + bias;
-        float v = order == 0 ? (xr[d] * wv) * rmf : (xr[d] * rmf) * wv;
-        if (round_half) v = hval(v);
-        yr[d] = v;
+    if (vec4 && ((reinterpret_cast<uintptr_t>(yr) & 15u) == 0)) {
+        const int n4 = dim >> 2;
+        const float4* xv = reinterpret_cast<const float4*>(xr);
+        const uint2* wv = reinterpret_cast<const uint2*>(wr);
+        float4* yv = reinterpret_cast<float4*>(yr);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 xi = xv[i];
+            const uint2 wi = wv[i];
+            const uint16_t w0 = (uint16_t)(wi.x & 0xffffu);
+            const uint16_t w1 = (uint16_t)(wi.x >> 16);
+            const uint16_t w2 = (uint16_t)(wi.y & 0xffffu);
+            const uint16_t w3 = (uint16_t)(wi.y >> 16);
+            float f0 = (w_bf16 ? bf16v(w0) : f16v(w0)) + bias;
+            float f1 = (w_bf16 ? bf16v(w1) : f16v(w1)) + bias;
+            float f2 = (w_bf16 ? bf16v(w2) : f16v(w2)) + bias;
+            float f3 = (w_bf16 ? bf16v(w3) : f16v(w3)) + bias;
+            float o0 = order == 0 ? (xi.x * f0) * rmf : (xi.x * rmf) * f0;
+            float o1 = order == 0 ? (xi.y * f1) * rmf : (xi.y * rmf) * f1;
+            float o2 = order == 0 ? (xi.z * f2) * rmf : (xi.z * rmf) * f2;
+            float o3 = order == 0 ? (xi.w * f3) * rmf : (xi.w * rmf) * f3;
+            if (round_half) { o0 = hval(o0); o1 = hval(o1); o2 = hval(o2); o3 = hval(o3); }
+            yv[i] = make_float4(o0, o1, o2, o3);
+        }
+    } else {
+        for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+            float wv = (w_bf16 ? bf16v(wr[d]) : f16v(wr[d])) + bias;
+            float v = order == 0 ? (xr[d] * wv) * rmf : (xr[d] * rmf) * wv;
+            if (round_half) v = hval(v);
+            yr[d] = v;
+        }
     }
 }
 
@@ -342,17 +371,44 @@ __global__ void gdn_recurrence_kernel(const float* __restrict__ conv_out, const 
     float bh = beta[vh];
     const float* vsrc = conv_out + (size_t)2 * kdim + (size_t)vh * vd;
     uint16_t* st = state + (size_t)vh * kd * vd;
-    float dot1 = 0.0f;
-    for (int kk = 0; kk < kd; ++kk)
-        dot1 = fmaf(sh_k[kk], f16v(st[(size_t)kk * vd + tid]), dot1);
-    float veff = vsrc[tid] - dot1 * gh;
     float outv = 0.0f;
-    for (int kk = 0; kk < kd; ++kk) {
-        uint16_t* cell = st + (size_t)kk * vd + tid;
-        float old = f16v(*cell);
-        float ns = old * gh + (sh_k[kk] * veff) * bh;
-        *cell = f16b(ns);
-        outv = fmaf(sh_q[kk], ns, outv);
+    if (kd <= 128 && (kd & 1) == 0) {
+        const int npairs = kd >> 1;
+        uint32_t s_pair[64];
+        float dot1 = 0.0f;
+        for (int p = 0; p < npairs; ++p) {
+            const int k0 = p << 1;
+            const uint16_t u0 = __ldg(st + (size_t)k0 * vd + tid);
+            const uint16_t u1 = __ldg(st + (size_t)(k0 + 1) * vd + tid);
+            s_pair[p] = (uint32_t)u0 | ((uint32_t)u1 << 16);
+            dot1 = fmaf(sh_k[k0], f16v(u0), dot1);
+            dot1 = fmaf(sh_k[k0 + 1], f16v(u1), dot1);
+        }
+        const float veff = vsrc[tid] - dot1 * gh;
+        for (int p = 0; p < npairs; ++p) {
+            const int k0 = p << 1;
+            const uint32_t pk = s_pair[p];
+            const float old0 = f16v((uint16_t)(pk & 0xffffu));
+            const float old1 = f16v((uint16_t)(pk >> 16));
+            const float ns0 = old0 * gh + (sh_k[k0] * veff) * bh;
+            const float ns1 = old1 * gh + (sh_k[k0 + 1] * veff) * bh;
+            st[(size_t)k0 * vd + tid] = f16b(ns0);
+            st[(size_t)(k0 + 1) * vd + tid] = f16b(ns1);
+            outv = fmaf(sh_q[k0], ns0, outv);
+            outv = fmaf(sh_q[k0 + 1], ns1, outv);
+        }
+    } else {
+        float dot1 = 0.0f;
+        for (int kk = 0; kk < kd; ++kk)
+            dot1 = fmaf(sh_k[kk], f16v(st[(size_t)kk * vd + tid]), dot1);
+        float veff = vsrc[tid] - dot1 * gh;
+        for (int kk = 0; kk < kd; ++kk) {
+            uint16_t* cell = st + (size_t)kk * vd + tid;
+            float old = f16v(*cell);
+            float ns = old * gh + (sh_k[kk] * veff) * bh;
+            *cell = f16b(ns);
+            outv = fmaf(sh_q[kk], ns, outv);
+        }
     }
     float scale = 1.0f / sqrtf((float)kd);
     float ov = outv * scale;

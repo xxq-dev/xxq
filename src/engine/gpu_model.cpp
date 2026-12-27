@@ -2329,15 +2329,18 @@ void GpuModel::hc_mix_gpu(const HCWeights& hc, const float* streams, bool combin
     int rank = (int)hc.down.shape[0];
     if ((int)hc.down.shape[1] != hc_dim) throw std::runtime_error("hc down shape");
     float* dm = alloc_f32(rank);
-    cuda::matvec_raw_fast_epi(tensor_dev_u16(hc.down), is_bf16(hc.down), normed, dm, rank, hc_dim,
-                              1, (float)H_);
-    float* g = alloc_f32(hc_dim);
-    cuda::matvec_raw_fast(tensor_dev_u16(hc.up), is_bf16(hc.up), dm, g, hc_dim, rank);
-    cuda::hc_mixed(normed, g, mixed_dev, H_, D_);
-    if (combine) {
-        if (!hc.inject.valid) throw std::runtime_error("hc inject missing");
-        cuda::matvec_raw_fast_epi(tensor_dev_u16(hc.inject), is_bf16(hc.inject), normed, post_dev,
-                                  H_, hc_dim, 2, (float)H_);
+    if (combine && !hc.inject.valid) throw std::runtime_error("hc inject missing");
+    cuda::hc_down_inject_decode(tensor_dev_u16(hc.down), is_bf16(hc.down),
+                                combine ? tensor_dev_u16(hc.inject) : nullptr,
+                                combine ? is_bf16(hc.inject) : false,
+                                normed, dm, post_dev, rank, H_, hc_dim);
+    if (H_ == 4 && (rank & 7) == 0 && rank <= 1024) {
+        cuda::hc_up_mixed_decode(tensor_dev_u16(hc.up), is_bf16(hc.up),
+                                 dm, normed, mixed_dev, rank, H_, D_);
+    } else {
+        float* g = alloc_f32(hc_dim);
+        cuda::matvec_raw_fast(tensor_dev_u16(hc.up), is_bf16(hc.up), dm, g, hc_dim, rank);
+        cuda::hc_mixed(normed, g, mixed_dev, H_, D_);
     }
 }
 
@@ -3278,13 +3281,22 @@ void GpuModel::hc_mix_verify(const HCWeights& hc, const float* streams_batch, in
     cuda::rms_norm(streams_batch, tensor_dev_u16(hc.hc_norm), is_bf16(hc.hc_norm), normed, m * H_,
                    D_, H_, 1.0f, (float)W_.cfg.rms_norm_eps, 1, false);
     float* dm = alloc_f32(m * rank);
+    if (combine && !hc.inject.valid) throw std::runtime_error("hc inject missing");
+    if (m <= 8 && (hc_dim & 7) == 0 && (rank & 7) == 0 && H_ == 4 && (size_t)m * rank <= 4096) {
+        cuda::hc_down_inject_multi(tensor_dev_u16(hc.down), is_bf16(hc.down),
+                                   combine ? tensor_dev_u16(hc.inject) : nullptr,
+                                   combine ? is_bf16(hc.inject) : false,
+                                   normed, dm, post_batch, m, rank, H_, hc_dim, 0);
+        cuda::hc_up_mixed_multi(tensor_dev_u16(hc.up), is_bf16(hc.up),
+                                dm, normed, mixed_batch, m, rank, H_, D_, 0);
+        return;
+    }
     cuda::matvec_raw_rows(tensor_dev_u16(hc.down), is_bf16(hc.down), normed, m, hc_dim, dm, rank,
                           1, (float)H_);
     float* g = alloc_f32(m * hc_dim);
     cuda::matvec_raw_rows(tensor_dev_u16(hc.up), is_bf16(hc.up), dm, m, rank, g, hc_dim, 0, 0.0f);
     cuda::hc_mixed_batch(normed, g, mixed_batch, m, H_, D_, 0);
     if (combine) {
-        if (!hc.inject.valid) throw std::runtime_error("hc inject missing");
         float* dinj = alloc_f32(m * H_);
         cuda::matvec_raw_rows(tensor_dev_u16(hc.inject), is_bf16(hc.inject), normed, m, hc_dim,
                               dinj, H_, 0, 0.0f);

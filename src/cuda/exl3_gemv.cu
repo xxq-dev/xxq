@@ -219,6 +219,31 @@ void exl3_gemv_kernel(const uint32_t* __restrict__ trellis,
             uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
             accum_kt<K>(w, prevw, sact + kl * 16, a0, a1);
         }
+    } else if constexpr (K == 5 || K == 6) {
+        const int lane = tid & 31;
+        const int prev_lane = (lane & ~7) | ((lane + 7) & 7);
+        const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * TILE_WORDS + lane8 * K;
+        const size_t kt_stride = (size_t)nt * TILE_WORDS;
+        uint32_t w_next[K];
+        if (nk > 0) {
+#pragma unroll
+            for (int i = 0; i < K; ++i) w_next[i] = __ldg(p + i);
+        } else {
+#pragma unroll
+            for (int i = 0; i < K; ++i) w_next[i] = 0u;
+        }
+        for (int kl = 0; kl < nk; ++kl) {
+            uint32_t w[K];
+#pragma unroll
+            for (int i = 0; i < K; ++i) w[i] = w_next[i];
+            if (kl + 1 < nk) {
+                const uint32_t* pn = p + (size_t)(kl + 1) * kt_stride;
+#pragma unroll
+                for (int i = 0; i < K; ++i) w_next[i] = __ldg(pn + i);
+            }
+            uint32_t prevw = __shfl_sync(0xffffffffu, w[K - 1], prev_lane);
+            accum_kt<K>(w, prevw, sact + kl * 16, a0, a1);
+        }
     } else {
         constexpr int words_per_kt = TILES * TILE_WORDS;
         constexpr int vec_per_kt = words_per_kt / 4;
@@ -331,7 +356,7 @@ void launch_impl(const uint16_t* trellis, const void* suh, const void* svh_half,
     const int max_nk = (kt + ksplit - 1) / ksplit;
     const size_t act_bytes = (size_t)max_nk * 16 * sizeof(float);
     const size_t pre_bytes = (size_t)128 * GROUPS * sizeof(float);
-    const size_t w_bytes = (K == 4) ? 0
+    const size_t w_bytes = (K == 4 || K == 5 || K == 6) ? 0
         : (size_t)kStagingKt * (kTilesPerGroup * GROUPS) * (8 * K) * sizeof(uint32_t);
     const size_t smem = act_bytes + pre_bytes + w_bytes + 16;
 
@@ -1028,6 +1053,196 @@ void exl3_gemm_batched_kernel(const uint32_t* __restrict__ trellis,
 
 
 
+template <int K, int G, int J, int M>
+__device__ __forceinline__ void accum_pair_m(const uint32_t* w, uint32_t prevw,
+                                             const float* sact_base, int nact, int kl,
+                                             float (&a0)[M], float (&a1)[M]) {
+    constexpr int d0 = 8 * G + J;
+    constexpr int d1 = 8 * G + 4 + J;
+    const uint32_t s0 = extract_state<K, d0>(w, prevw);
+    const uint32_t s1 = extract_state<K, d1>(w, prevw);
+    const float2 ww = mul1_weights2(s0, s1);
+    const int xi = kl * 16 + 4 * G + J;
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+        const float x = sact_base[(size_t)r * nact + xi];
+        a0[r] = __fmaf_rn(ww.x, x, a0[r]);
+        a1[r] = __fmaf_rn(ww.y, x, a1[r]);
+    }
+}
+
+template <int K, int G, int M>
+__device__ __forceinline__ void accum_group4_m(const uint32_t* w, uint32_t prevw,
+                                               const float* sact_base, int nact, int kl,
+                                               float (&a0)[M], float (&a1)[M]) {
+    accum_pair_m<K, G, 0, M>(w, prevw, sact_base, nact, kl, a0, a1);
+    accum_pair_m<K, G, 1, M>(w, prevw, sact_base, nact, kl, a0, a1);
+    accum_pair_m<K, G, 2, M>(w, prevw, sact_base, nact, kl, a0, a1);
+    accum_pair_m<K, G, 3, M>(w, prevw, sact_base, nact, kl, a0, a1);
+}
+
+template <int K, int M>
+__device__ __forceinline__ void accum_kt_m(const uint32_t* w, uint32_t prevw,
+                                           const float* sact_base, int nact, int kl,
+                                           float (&a0)[M], float (&a1)[M]) {
+    accum_group4_m<K, 0, M>(w, prevw, sact_base, nact, kl, a0, a1);
+    accum_group4_m<K, 1, M>(w, prevw, sact_base, nact, kl, a0, a1);
+    accum_group4_m<K, 2, M>(w, prevw, sact_base, nact, kl, a0, a1);
+    accum_group4_m<K, 3, M>(w, prevw, sact_base, nact, kl, a0, a1);
+}
+
+// Fast exact 2-row EXL3 GEMV (MTP verify hot path): keeps a0[2]/a1[2] in registers (0-byte stack),
+// decodes each trellis weight once for both rows, and uses direct __ldg + __shfl_sync for K=4,5,6.
+template <int K, int GROUPS, bool SPLIT>
+__global__ __launch_bounds__(kThreadsPerGroup * GROUPS)
+void exl3_gemv_m2_kernel(const uint32_t* __restrict__ trellis,
+                         const __half* __restrict__ svh,
+                         int kt, int nt, int ksplit,
+                         const __half* __restrict__ xh,
+                         float* __restrict__ y, int ldy,
+                         float* __restrict__ partials, int* __restrict__ counters) {
+    constexpr int THREADS = kThreadsPerGroup * GROUPS;
+    constexpr int TILES = kTilesPerGroup * GROUPS;
+    constexpr int TILE_WORDS = 8 * K;
+    const int tid = threadIdx.x;
+    const int tile_local = tid >> 3;
+    const int lane8 = tid & 7;
+    const int group = tile_local >> 3;
+    const int tile_in_group = tile_local & 7;
+    const int nb = blockIdx.x;
+    const int slice = blockIdx.y;
+    const int tile_global = nb * TILES + tile_local;
+    const int n_out = nt * 16;
+    const int col_base = nb * (128 * GROUPS);
+    const int kt0 = (kt * slice) / ksplit;
+    const int kt1 = (kt * (slice + 1)) / ksplit;
+    const int nk = kt1 - kt0;
+    const int nact = nk * 16;
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    float* sact = reinterpret_cast<float*>(smem);            // [2][nact]
+    float* sh_pre = sact + 2 * nact;                         // [128*GROUPS]
+    for (int idx = tid; idx < 2 * nact; idx += THREADS) {
+        const int r = (idx >= nact) ? 1 : 0;
+        const int ii = r ? (idx - nact) : idx;
+        sact[idx] = __half2float(xh[(size_t)r * (kt * 16) + (size_t)kt0 * 16 + ii]);
+    }
+    __syncthreads();
+
+    float a0[2] = {0.0f, 0.0f}, a1[2] = {0.0f, 0.0f};
+    const int lane = tid & 31;
+    const int prev_lane = (lane & ~7) | ((lane + 7) & 7);
+    const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * TILE_WORDS + lane8 * K;
+    const size_t kt_stride = (size_t)nt * TILE_WORDS;
+    if constexpr (K == 4) {
+        uint4 v_next = (nk > 0) ? __ldg(reinterpret_cast<const uint4*>(p)) : make_uint4(0, 0, 0, 0);
+        for (int kl = 0; kl < nk; ++kl) {
+            const uint4 v = v_next;
+            if (kl + 1 < nk)
+                v_next = __ldg(reinterpret_cast<const uint4*>(p + (size_t)(kl + 1) * kt_stride));
+            uint32_t w[4] = {v.x, v.y, v.z, v.w};
+            uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
+            accum_kt_m<K, 2>(w, prevw, sact, nact, kl, a0, a1);
+        }
+    } else {
+        uint32_t w_next[K];
+        if (nk > 0) {
+#pragma unroll
+            for (int i = 0; i < K; ++i) w_next[i] = __ldg(p + i);
+        } else {
+#pragma unroll
+            for (int i = 0; i < K; ++i) w_next[i] = 0u;
+        }
+        for (int kl = 0; kl < nk; ++kl) {
+            uint32_t w[K];
+#pragma unroll
+            for (int i = 0; i < K; ++i) w[i] = w_next[i];
+            if (kl + 1 < nk) {
+                const uint32_t* pn = p + (size_t)(kl + 1) * kt_stride;
+#pragma unroll
+                for (int i = 0; i < K; ++i) w_next[i] = __ldg(pn + i);
+            }
+            uint32_t prevw = __shfl_sync(0xffffffffu, w[K - 1], prev_lane);
+            accum_kt_m<K, 2>(w, prevw, sact, nact, kl, a0, a1);
+        }
+    }
+
+    const int local_col0 = group * 128 + tile_in_group * 16 + lane8;
+    const int warp = tid >> 5;
+    if constexpr (!SPLIT) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            sh_pre[local_col0] = a0[r];
+            sh_pre[local_col0 + 8] = a1[r];
+            __syncthreads();
+            if (warp < GROUPS) {
+                const int c0 = col_base + warp * 128 + lane * 4;
+                float4 v = *reinterpret_cast<const float4*>(sh_pre + warp * 128 + lane * 4);
+                hadamard128_warp(v.x, v.y, v.z, v.w, lane);
+                const uint32_t lo = *reinterpret_cast<const uint32_t*>(svh + c0);
+                const uint32_t hi = *reinterpret_cast<const uint32_t*>(svh + c0 + 2);
+                const __half2 sh0 = *reinterpret_cast<const __half2*>(&lo);
+                const __half2 sh1 = *reinterpret_cast<const __half2*>(&hi);
+                float* dst = y + (size_t)r * ldy + c0;
+                dst[0] = v.x * __low2float(sh0);
+                dst[1] = v.y * __high2float(sh0);
+                dst[2] = v.z * __low2float(sh1);
+                dst[3] = v.w * __high2float(sh1);
+            }
+            if (r == 0) __syncthreads();
+        }
+    } else {
+        const int grid_nb = gridDim.x;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float* prow = partials + (size_t)r * (size_t)ksplit * (size_t)n_out;
+            const int gcol0 = col_base + local_col0;
+            prow[(size_t)slice * n_out + gcol0] = a0[r];
+            prow[(size_t)slice * n_out + gcol0 + 8] = a1[r];
+        }
+        __threadfence();
+        __syncthreads();
+        __shared__ int sflag[2];
+        if (tid == 0) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                int* ctr = counters + (size_t)r * (size_t)grid_nb + nb;
+                int old = atomicAdd(ctr, 1);
+                if (old == ksplit - 1) { *ctr = 0; sflag[r] = 1; }
+                else sflag[r] = 0;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            if (!sflag[r]) continue;
+            float* prow = partials + (size_t)r * (size_t)ksplit * (size_t)n_out;
+            for (int c = tid; c < 128 * GROUPS; c += THREADS) {
+                float s = 0.0f;
+                for (int sl = 0; sl < ksplit; ++sl)
+                    s += __ldcg(prow + (size_t)sl * n_out + col_base + c);
+                sh_pre[c] = s;
+            }
+            __syncthreads();
+            if (warp < GROUPS) {
+                const int c0 = col_base + warp * 128 + lane * 4;
+                float4 v = *reinterpret_cast<const float4*>(sh_pre + warp * 128 + lane * 4);
+                hadamard128_warp(v.x, v.y, v.z, v.w, lane);
+                const uint32_t lo = *reinterpret_cast<const uint32_t*>(svh + c0);
+                const uint32_t hi = *reinterpret_cast<const uint32_t*>(svh + c0 + 2);
+                const __half2 sh0 = *reinterpret_cast<const __half2*>(&lo);
+                const __half2 sh1 = *reinterpret_cast<const __half2*>(&hi);
+                float* dst = y + (size_t)r * ldy + c0;
+                dst[0] = v.x * __low2float(sh0);
+                dst[1] = v.y * __high2float(sh0);
+                dst[2] = v.z * __low2float(sh1);
+                dst[3] = v.w * __high2float(sh1);
+            }
+            if (r == 0) __syncthreads();
+        }
+    }
+}
+
 // Exact multi-row EXL3 GEMV: same math/reduction order as exl3_gemv_kernel per row, but each
 // weight trellis tile is decoded once and applied to all rows. Uses prep_x_kernel (identical
 // activation transform to single-row) for exactness.
@@ -1083,6 +1298,32 @@ void exl3_gemv_multi_kernel(const uint32_t* __restrict__ trellis,
                 v_next = __ldg(reinterpret_cast<const uint4*>(p + (size_t)(kl + 1) * kt_stride));
             uint32_t w[4] = {v.x, v.y, v.z, v.w};
             uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
+            for (int r = 0; r < m; ++r)
+                accum_kt<K>(w, prevw, sact + (size_t)r * nact + kl * 16, a0[r], a1[r]);
+        }
+    } else if constexpr (K == 5 || K == 6) {
+        const int lane = tid & 31;
+        const int prev_lane = (lane & ~7) | ((lane + 7) & 7);
+        const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * TILE_WORDS + lane8 * K;
+        const size_t kt_stride = (size_t)nt * TILE_WORDS;
+        uint32_t w_next[K];
+        if (nk > 0) {
+#pragma unroll
+            for (int i = 0; i < K; ++i) w_next[i] = __ldg(p + i);
+        } else {
+#pragma unroll
+            for (int i = 0; i < K; ++i) w_next[i] = 0u;
+        }
+        for (int kl = 0; kl < nk; ++kl) {
+            uint32_t w[K];
+#pragma unroll
+            for (int i = 0; i < K; ++i) w[i] = w_next[i];
+            if (kl + 1 < nk) {
+                const uint32_t* pn = p + (size_t)(kl + 1) * kt_stride;
+#pragma unroll
+                for (int i = 0; i < K; ++i) w_next[i] = __ldg(pn + i);
+            }
+            uint32_t prevw = __shfl_sync(0xffffffffu, w[K - 1], prev_lane);
             for (int r = 0; r < m; ++r)
                 accum_kt<K>(w, prevw, sact + (size_t)r * nact + kl * 16, a0[r], a1[r]);
         }
@@ -1215,14 +1456,24 @@ bool launch_multi_impl(const uint16_t* trellis, const void* suh, const void* svh
     const int max_nk = (kt + ksplit - 1) / ksplit;
     const size_t act_bytes = (size_t)m * max_nk * 16 * sizeof(float);
     const size_t pre_bytes = (size_t)128 * GROUPS * sizeof(float);
-    const size_t w_bytes = (K == 4) ? 0
+    const size_t w_bytes = (K == 4 || K == 5 || K == 6) ? 0
         : (size_t)kStagingKt * (kTilesPerGroup * GROUPS) * (8 * K) * sizeof(uint32_t);
     const size_t smem = act_bytes + pre_bytes + w_bytes + 16;
     if (smem > 48 * 1024) return false;
     prep_x_kernel<<<dim3(n_in / 128, m, 1), 128, 0, stream>>>(
         x, ldx, reinterpret_cast<const __half*>(suh), n_in, xh, m);
     dim3 grid(blocks_n, ksplit, 1);
-    if (ksplit == 1) {
+    if (m == 2) {
+        if (ksplit == 1) {
+            exl3_gemv_m2_kernel<K, GROUPS, false><<<grid, kThreadsPerGroup * GROUPS, smem, stream>>>(
+                reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(svh_half),
+                kt, nt, ksplit, xh, y, ldy, partials, counters);
+        } else {
+            exl3_gemv_m2_kernel<K, GROUPS, true><<<grid, kThreadsPerGroup * GROUPS, smem, stream>>>(
+                reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(svh_half),
+                kt, nt, ksplit, xh, y, ldy, partials, counters);
+        }
+    } else if (ksplit == 1) {
         exl3_gemv_multi_kernel<K, GROUPS, false><<<grid, kThreadsPerGroup * GROUPS, smem, stream>>>(
             reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(svh_half),
             kt, nt, ksplit, xh, y, ldy, m, partials, counters);
