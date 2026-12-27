@@ -175,7 +175,7 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--max-context", type=int, default=200000)
     ap.add_argument("--experts", type=int, default=0, help="VRAM expert cache slots (0 = auto)")
     ap.add_argument("--ram-experts", type=int, default=0, help="pinned RAM expert cache slots (0 = auto)")
-    ap.add_argument("--kv-file", default="", help="KV file path used by disk/mmap KV backends")
+    ap.add_argument("--kv-file", default="", help="deprecated (ignored; xxq uses RAM KV only)")
     ap.add_argument("--gpu-kv-tokens", type=int, default=-1)
     ap.add_argument("--mtp", nargs="?", const=1, type=int, default=1,
                     help="greedy MTP draft width (default 1; pass --mtp 0 to disable)")
@@ -215,17 +215,12 @@ def cmd_serve(argv: list[str]) -> int:
     tokenizer_dir = ensure_tokenizer(py, server_dir, model_dir, cache)
 
     if a.kv_file:
-        kv_path = Path(a.kv_file).expanduser().resolve()
-        kv_path.parent.mkdir(parents=True, exist_ok=True)
-        kv_file = str(kv_path)
-    else:
-        kv_file = str(cache / "kv.bin")
+        sys.stderr.write("xxq: warning: --kv-file is deprecated and ignored (RAM KV only)\n")
     args = [
         "--model", str(model_dir),
         "--max-context", str(a.max_context),
         "--experts", str(a.experts),
         "--ram-experts", str(a.ram_experts),
-        "--kv-file", kv_file,
     ]
     if a.gpu_kv_tokens >= 0:
         args += ["--gpu-kv-tokens", str(a.gpu_kv_tokens)]
@@ -275,7 +270,7 @@ def cmd_serve(argv: list[str]) -> int:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
-    env["XXQ_KV_MODE"] = env.get("XXQ_KV_MODE", "auto")
+    env["XXQ_KV_MODE"] = env.get("XXQ_KV_MODE", "ram")
     env["XXQ_VISION_MAX_PIXELS"] = str(vision_max_pixels)
     env["XXQ_LOG_LEVEL"] = a.log_level
     cmd = [py, "-m", "serve.server", "--engine", "xxq", "--config", str(cfg_path), "--port", str(a.port)]

@@ -52,7 +52,7 @@ def main() -> int:
     ap.add_argument("--variant", default="xhigh", choices=("default", "none", "low", "high", "xhigh"))
     ap.add_argument("--temperature", default="default", help="float override (e.g. 0) or 'default' (model card)")
     ap.add_argument("--mtp", type=int, default=1, choices=(0, 1))
-    ap.add_argument("--kv-mode", default="ram", choices=("auto", "ram", "mmap", "disk"))
+    ap.add_argument("--kv-mode", default="ram", choices=("ram",))
     ap.add_argument("--experts", type=int, default=0)
     ap.add_argument("--ram-experts", type=int, default=0)
     ap.add_argument("--vision", action="store_true", default=False)

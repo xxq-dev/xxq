@@ -11879,7 +11879,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         einfo = getattr(engine, "info", None) or {}
         eng_ver = einfo.get("engine") or "xxq"
         kv_prec = str(einfo.get("kv") or "int8").upper()
-        kv_mode = os.environ.get("XXQ_KV_MODE", "auto")
+        kv_mode = str(einfo.get("kv_backend") or "ram")
         vram_exp = einfo.get("expert_slots")
         ram_exp = einfo.get("ram_expert_slots")
         exp_txt = (f"{int(vram_exp):,} VRAM / {int(ram_exp):,} RAM slots"

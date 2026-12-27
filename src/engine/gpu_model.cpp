@@ -176,7 +176,7 @@ void GpuModel::ram_release_after_copy(int rslot, int key) {
 }
 
 bool GpuModel::ensure_kv_registered(int slot, int64_t block_needed) {
-    if (kv_.backend() == KvDiskStore::Backend::Disk || !kv_.host_ptr()) return false;
+    if (!kv_.host_ptr()) return false;
     if (slot < 0 || slot >= n_qsa_) return false;
     if ((int)kv_reg_blocks_.size() != n_qsa_) kv_reg_blocks_.assign((size_t)n_qsa_, 0);
     const int64_t max_blocks = kv_.max_blocks();
@@ -345,20 +345,39 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         const size_t kv_blk_bytes = kv_q8_ ? (size_t)(8 * kv_dim_ + 16 * kv_scale_count_)
                                            : (size_t)kv_dim_ * 16u;
         const size_t kv_bytes = (size_t)n_qsa_ * (size_t)kv_max_blocks * kv_blk_bytes;
-        std::string mode = "auto";
-        if (const char* e = std::getenv("XXQ_KV_MODE")) mode = e;
-        if (mode == "auto") {
+        std::string mode = "ram";
+        if (const char* e = std::getenv("XXQ_KV_MODE")) {
+            if (*e) mode = e;
+        }
+        if (mode == "disk" || mode == "mmap") {
+            throw std::runtime_error(
+                "XXQ_KV_MODE=" + mode + " has been removed to avoid SSD wear; "
+                "xxq uses RAM KV only. Free system RAM or lower --max-context.");
+        }
+        if (mode != "ram" && mode != "auto") {
+            throw std::runtime_error("invalid XXQ_KV_MODE='" + mode + "' (only 'ram' is supported)");
+        }
+        {
+            constexpr size_t kStartupReserve = 1ull << 30;  // 1 GiB OS/staging margin
             const size_t avail = read_mem_available_bytes();
-            if (ram_expert_slots > 0) {
-                const size_t ram_b = (size_t)ram_expert_slots * (size_t)W_.source.expert_record_size;
-                mode = (ram_b + kv_bytes + (2ull << 30) <= avail) ? "ram" : "disk";
-            } else {
-                mode = (kv_bytes + (3ull << 30) + (256ull << 20) <= avail) ? "ram" : "disk";
+            const size_t ram_b = (ram_expert_slots > 0)
+                ? (size_t)ram_expert_slots * (size_t)W_.source.expert_record_size : 0;
+            if (avail > 0 && ram_b + kv_bytes + kStartupReserve > avail) {
+                char msg[320];
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "not enough RAM for RAM-only KV cache (max_context=%lld needs ~%.0f MiB KV%s "
+                    "+ 1024 MiB reserve, MemAvailable=%.0f MiB). Close other apps to free RAM or "
+                    "lower --max-context.",
+                    (long long)max_context_tokens_,
+                    (double)kv_bytes / (1024.0 * 1024.0),
+                    ram_b ? " + explicit RAM experts" : "",
+                    (double)avail / (1024.0 * 1024.0));
+                throw std::runtime_error(msg);
             }
         }
-        if (mode != "ram" && mode != "mmap" && mode != "disk") mode = "disk";
-        kv_.open(kp, n_qsa_, kv_dim_, max_context_tokens_, W_.cfg.indexer_head_dim, cache_blocks, mode,
-                 kv_q8_, kv_heads_);
+        kv_.open(kp, n_qsa_, kv_dim_, max_context_tokens_, W_.cfg.indexer_head_dim, cache_blocks,
+                 "ram", kv_q8_, kv_heads_);
         if (kv_q8_)
             log_info("KV quantization: int8 per-32-dim-block scales (default; XXQ_KV_Q8=0 for fp16)");
     }
@@ -589,7 +608,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     } else if (ram_slots_ <= 0 && exp_record_size_ > 0) {
         const size_t avail = read_mem_available_bytes();
         const size_t total_ram = read_mem_total_bytes();
-        const size_t kv_ram = (kv_.backend() == KvDiskStore::Backend::Disk) ? 0 : kv_.memory_bytes();
+        const size_t kv_ram = kv_.memory_bytes();
         size_t engine_budget = 0;
         if (const char* re = std::getenv("XXQ_RAM_RESERVE_MB")) {
             const long v = std::atol(re);
@@ -639,7 +658,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         init_ram_cache_meta();
     }
     kv_reg_blocks_.assign((size_t)n_qsa_, 0);
-    if (kv_.backend() != KvDiskStore::Backend::Disk && kv_.host_ptr() &&
+    if (kv_.host_ptr() &&
         kv_.memory_bytes() > 0 && !std::getenv("XXQ_KV_NO_GPU_MAP")) {
         // Register only the chunks actually reached by the session (16 MiB block ranges per slot)
         // so short/medium contexts do not pin the full max-context KV reservation.
@@ -1385,8 +1404,66 @@ void GpuModel::reset() {
                 "reset qsa indexer maxnorm");
     std::fill(qsa_idx_tracked_.begin(), qsa_idx_tracked_.end(), 0);
     for (auto& b : pooled_pending_block_) b = -1;
+    if (cache_len_ > kv_hwm_tokens_) kv_hwm_tokens_ = cache_len_;
     kv_deferred_pos_ = -1;
     cache_len_ = 0;
+}
+
+void GpuModel::note_kv_hwm(int64_t tokens) {
+    if (tokens > kv_hwm_tokens_) kv_hwm_tokens_ = tokens;
+}
+
+bool GpuModel::check_ram_headroom(int64_t needed_tokens, std::string& err_out) const {
+    if (cache_len_ > kv_hwm_tokens_) kv_hwm_tokens_ = cache_len_;
+    const size_t avail = read_mem_available_bytes();
+    if (avail == 0) return true;  // unavailable /proc/meminfo
+    constexpr size_t kRuntimeReserve = 512ull << 20;  // 512 MiB anti-swap floor
+    constexpr size_t kWarnFloor = 1024ull << 20;      // 1 GiB early warning
+    constexpr size_t kCriticalFloor = 256ull << 20;   // refuse even without KV growth
+    const int64_t extra_tokens = needed_tokens > kv_hwm_tokens_ ? (needed_tokens - kv_hwm_tokens_) : 0;
+    const size_t kv_layers = (size_t)n_qsa_ + (mtp_spec_ ? 1u : 0u);
+    const size_t extra_bytes = (size_t)extra_tokens * kv_layers * (size_t)kv_.token_bytes();
+    if (extra_bytes > 0) {
+        if (avail < extra_bytes + kRuntimeReserve) {
+            char msg[360];
+            std::snprintf(
+                msg, sizeof(msg),
+                "request needs ~%.0f MiB more RAM for KV (%lld -> %lld tok) + 512 MiB reserve, "
+                "but only %.0f MiB MemAvailable. Close other apps to free RAM, shorten the prompt, "
+                "lower --max-context, or quit/restart xxq.",
+                (double)extra_bytes / (1024.0 * 1024.0),
+                (long long)kv_hwm_tokens_, (long long)needed_tokens,
+                (double)avail / (1024.0 * 1024.0));
+            err_out = msg;
+            log_warn("low memory: %s", msg);
+            return false;
+        }
+        if (avail < extra_bytes + kWarnFloor) {
+            log_warn("low system RAM headroom: %.0f MiB MemAvailable for ~%.0f MiB KV growth "
+                     "(%lld -> %lld tok); close other apps to avoid swapping",
+                     (double)avail / (1024.0 * 1024.0),
+                     (double)extra_bytes / (1024.0 * 1024.0),
+                     (long long)kv_hwm_tokens_, (long long)needed_tokens);
+        }
+        return true;
+    }
+    if (avail < kCriticalFloor) {
+        char msg[300];
+        std::snprintf(
+            msg, sizeof(msg),
+            "system RAM critically low (only %.0f MiB MemAvailable); refusing request to avoid "
+            "swapping. Close other apps to free RAM or quit/restart xxq with a smaller --max-context.",
+            (double)avail / (1024.0 * 1024.0));
+        err_out = msg;
+        log_warn("low memory: %s", msg);
+        return false;
+    }
+    if (avail < kWarnFloor) {
+        log_warn("system RAM is low (%.0f MiB MemAvailable); OS may start swapping if memory "
+                 "usage grows — close other apps or restart xxq with a smaller --max-context",
+                 (double)avail / (1024.0 * 1024.0));
+    }
+    return true;
 }
 
 void GpuModel::save_checkpoint(const std::string& path) {
@@ -6283,7 +6360,7 @@ void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
                                         cudaMemcpyDeviceToDevice, 0), "verify q8 mirror vs");
             }
         }
-        if (kv_.backend() != KvDiskStore::Backend::Disk && kv_gpu_mapped_) {
+        if (kv_gpu_mapped_) {
             if (!ensure_kv_registered(slot, (pos0 + m - 1) / 4))
                 throw std::runtime_error("verify KV chunk registration failed");
             const size_t blk_b = (size_t)kv_block_bytes();
@@ -6325,8 +6402,8 @@ void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
                                         cudaMemcpyDeviceToDevice, 0), "verify mirror v");
             }
         }
-        // Authoritative host KV store write (mapped fast path or disk/CPU fallback).
-        if (kv_.backend() != KvDiskStore::Backend::Disk && kv_gpu_mapped_) {
+        // Authoritative host RAM KV store write (mapped fast path or CPU copy).
+        if (kv_gpu_mapped_) {
             if (!ensure_kv_registered(slot, (pos0 + m - 1) / 4))
                 throw std::runtime_error("verify KV chunk registration failed");
             const size_t slot_u16 = (size_t)slot * (size_t)kv_.max_blocks() * (size_t)(8 * kvdim);
@@ -6355,7 +6432,7 @@ void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
     //   2. Row 0 gathers its full K/V block set over PCIe once; row 1 only fetches blocks absent
     //      from row 0 (typically ~5-15% of blocks), then attends directly on the L2 union buffer.
     const bool sparse_m2_q8 =
-        (m == 2 && kv_q8_ && kv_.backend() != KvDiskStore::Backend::Disk && kv_gpu_mapped_ &&
+        (m == 2 && kv_q8_ && kv_gpu_mapped_ &&
          (pos0 + 1) > cfg.indexer_sparse_threshold &&
          !(ls.kq_cache != nullptr && (pos0 + 2) <= gpu_kv_cap_));
     if (sparse_m2_q8) {
@@ -6456,7 +6533,7 @@ void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
                 ks_src = ls.kq_scale;
                 vs_src = ls.vq_scale;
                 q8_indices = indices_dev;
-            } else if (kv_.backend() != KvDiskStore::Backend::Disk && kv_gpu_mapped_) {
+            } else if (kv_gpu_mapped_) {
                 cuda::kv_gather_planar_q8(kv_map_dev_, slot_base_blocks, indices_dev, n_tokens,
                                           gather_kq_dev_, gather_vq_dev_, gather_ks_dev_,
                                           gather_vs_dev_, kvdim, kvh, 0);
@@ -6496,7 +6573,7 @@ void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
                 k_src = ls.k_cache;
                 v_src = ls.v_cache;
                 attn_indices = indices_dev;
-            } else if (kv_.backend() != KvDiskStore::Backend::Disk && kv_gpu_mapped_) {
+            } else if (kv_gpu_mapped_) {
                 cuda::kv_gather_planar(kv_map_dev_ + slot_base_u16, 0, indices_dev, n_tokens,
                                        gather_k_dev_, gather_v_dev_, kvdim, 0);
                 k_src = gather_k_dev_;

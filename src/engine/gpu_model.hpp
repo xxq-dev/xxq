@@ -90,6 +90,8 @@ public:
     double expert_load_seconds() const { return exp_load_s_; }
     size_t ram_cache_bytes() const { return ram_bytes_; }
     const KvDiskStore& kv_store() const { return kv_; }
+    bool check_ram_headroom(int64_t needed_tokens, std::string& err_out) const;
+    void note_kv_hwm(int64_t tokens);
     void tick_freq();
     void warm_vram_from_ram();
     void ple_prefetch_async(int64_t token);
@@ -315,8 +317,9 @@ private:
     bool expert_copies_pending_ = false;
     std::vector<cudaEvent_t> expert_copy_ev_;
 
-    // Disk-authoritative QSA KV store + host gather/upload staging.
+    // RAM-only QSA KV store + host gather/upload staging.
     KvDiskStore kv_;
+    mutable int64_t kv_hwm_tokens_ = 0;    // monotonic high-water mark of touched anonymous KV pages
     std::vector<uint16_t*> kv_tmp_dev_;    // per QSA slot [2*kv_dim] halfs (K then V) or q8 K/V bytes
     std::vector<uint16_t*> kv_tmp_pin_;    // pinned mirror of kv_tmp_dev_
     std::vector<uint16_t*> kv_tmp_scale_dev_; // q8 per-slot [2*kv_heads*8] f16 scales (K then V)

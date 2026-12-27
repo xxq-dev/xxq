@@ -20,7 +20,7 @@ The model directory must be a complete original checkpoint: `config.json`, `mode
 | `--max-context N` | `200000` | Context capacity in tokens. |
 | `--experts N` | `0` (auto) | VRAM expert cache slots. |
 | `--ram-experts N` | `0` (auto) | Pinned RAM expert cache slots. |
-| `--kv-file PATH` | `~/.cache/xxq/kv.bin` | KV file for disk/mmap backends. |
+| `--kv-file PATH` | *(deprecated)* | Ignored; xxq uses RAM KV only (no disk/mmap KV backend). |
 | `--gpu-kv-tokens N` | auto (max `8192`) | GPU KV mirror tokens; `0` disables. |
 | `--mtp [W]` | on (`1`) | Greedy MTP speculative draft width (`--mtp 0` disables). |
 | `--vision` / `--no-vision` | `--vision` (on) | Enable or disable the built-in Qwen4 vision tower. |
@@ -72,9 +72,9 @@ The checkpoint is about 29 GiB, so experts are tiered across VRAM, pinned host R
 | 200K | ~2.1 GiB | ~3.8 GiB |
 | 512K | ~5.4 GiB | ~10 GiB |
 
-- **KV backend:** `auto` (default) uses a RAM KV store when it fits and falls back to a disk/mmap KV file otherwise. Force it with `XXQ_KV_MODE=ram|disk|mmap` and `XXQ_KV_FILE=...`.
+- **KV backend:** RAM only (no disk/mmap KV backend and no silent disk fallback, avoiding SSD wear). Startup fails cleanly if `MemAvailable` cannot hold the KV cache plus a 1 GiB margin; runtime requests check `MemAvailable` before growing the KV high-water mark and return an API error (`ERR low memory: ...`) instead of forcing heavy swapping.
 - **KV precision:** default KV is INT8, symmetric per token, per KV head and per 32-dim block, with FP16 scales. It roughly halves KV memory and bandwidth and is near-lossless, but not bit-exact. Set `XXQ_KV_Q8=0` or `XXQ_KV_FP16=1` for FP16 KV with the exact greedy parity reference path.
-- **Long context:** On an RTX 4050 Laptop GPU (6 GB) with default INT8 RAM KV, 200K prefill takes ~116 s (~1,700 tok/s) and 512K prefill takes ~316 s (~1,700 tok/s). Decode depends on MTP and workload — see the [README performance table](../README.md#performance) for both MTP off and MTP on results.
+- **Long context:** See [BENCHMARK.md](../BENCHMARK.md) for measured 200K / 300K / 512K prefill and decode results from isolated OpenCode runs.
 
 ## Vision
 

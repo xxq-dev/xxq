@@ -234,7 +234,7 @@ static void print_usage(const char* argv0) {
         "  --max-context N      context capacity in tokens (default 200000)\n"
         "  --experts N          VRAM expert cache slots, 0 = auto (default 0)\n"
         "  --ram-experts N      pinned RAM expert cache slots, 0 = auto (default 0)\n"
-        "  --kv-file PATH       KV file used when the KV backend is disk/mmap (default: cache dir)\n"
+        "  --kv-file PATH       deprecated (ignored; xxq uses RAM KV only)\n"
         "  --gpu-kv-tokens N    GPU KV mirror tokens (default auto, max 8192)\n"
         "  --mtp W              greedy speculative decoding draft width (default 1; 0 = off)\n"
         "  --vision             enable the built-in Qwen4 vision tower (default: on)\n"
@@ -571,6 +571,14 @@ int main(int argc, char** argv) {
             int left = max_new;
             if ((int64_t)prompt.size() + left > max_context)
                 left = (int)std::max<int64_t>(0, max_context - (int64_t)prompt.size());
+            {
+                std::string mem_err;
+                if (!model.check_ram_headroom((int64_t)prompt.size() + left, mem_err)) {
+                    std::printf("ERR low memory: %s\n", mem_err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
 
             // Prefix reuse: keep state when the new prompt starts with all processed tokens; otherwise
             // replay the prompt from token 0 (state reset).  (Checkpointed partial rewind is future work.)

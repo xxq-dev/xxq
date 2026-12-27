@@ -46,7 +46,7 @@ def main() -> int:
     ap.add_argument("--no-early-stop", action="store_true", help="always decode full --decode-tokens")
     ap.add_argument("--repeats", type=int, default=2, help="distinct offsets per (context, domain)")
     ap.add_argument("--mtp", type=int, default=1, choices=(0, 1))
-    ap.add_argument("--kv-mode", default="ram", choices=("auto", "ram", "mmap", "disk"))
+    ap.add_argument("--kv-mode", default="ram", choices=("ram",))
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--experts", type=int, default=0)
     ap.add_argument("--ram-experts", type=int, default=0)

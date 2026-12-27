@@ -61,12 +61,12 @@ make tests
 `xxq-test-gpu-ops` is a self-contained GPU kernel test and needs a GPU. Model-backed validation tools are development binaries:
 
 ```bash
-XXQ_KV_MODE=ram ./build/xxq-test-prefill <model_dir> 4 --seed 7
+./build/xxq-test-prefill <model_dir> 4 --seed 7
 ./build/xxq-test-gpu-parity <model_dir> <cpu_trace.bin> [--experts N]
 ./build/xxq-test-mtp-spec <model_dir> <ids_file> <n_gen> <draft_w> <max_ctx> [experts] [ram_experts]
 ```
 
-See the header comments in `tools/xxq_test_*.cpp` for arguments and output. Set `XXQ_KV_MODE=ram` for short tests to avoid writing a KV file.
+See the header comments in `tools/xxq_test_*.cpp` for arguments and output. KV cache is RAM-only (zero disk I/O).
 
 ## Launcher and HTTP server
 
