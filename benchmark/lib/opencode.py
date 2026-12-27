@@ -106,8 +106,9 @@ def build_sandbox_config(port: int, max_context: int, max_output: int, temperatu
             "output": max_output,
         },
     }
+    model_cfg["body"] = {"max_tokens": max_output}
     if temperature is not None:
-        model_cfg["body"] = {"temperature": temperature}
+        model_cfg["body"]["temperature"] = temperature
     return {
         "$schema": "https://opencode.ai/config.json",
         "providers": {

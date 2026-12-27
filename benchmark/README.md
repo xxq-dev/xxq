@@ -23,11 +23,10 @@ benchmark/
     opencode.py        # Safe downloader/verifier + bwrap/XDG isolated OpenCode runner
     metrics.py         # XXQ_METRICS_FILE JSONL reader, median/p10/p90 stats, Markdown report
     server.py          # xxq HTTP server & direct engine lifecycle helpers
-  run_release.py       # Official release benchmark
+  run_release.py       # Official release benchmark (default --max-output 512)
   run_dev.py           # Fast dev estimate
-  .cache/              # (gitignored) pinned OpenCode binary, corpora, throwaway sandboxes
-  results/             # (gitignored) per-run JSONL, summary.json, report.md, server.log
 ```
+All runtime state (pinned OpenCode binary, generated corpora, throwaway sandboxes, server logs, and results) lives under **`/tmp/xxq-bench/`** by default (`--cache-dir` / `--out-dir` to override) — nothing is written into the repo.
 
 ## Isolation (no Docker overhead)
 
@@ -38,6 +37,7 @@ When `bubblewrap` (`bwrap`) is installed (`--isolation auto`, default), `run_rel
 - fresh tmpfs `/tmp` and `/home` with only the sandbox `home/`, pinned `opencode` binary, and throwaway `/work` bind-mounted (your real `~/.config/opencode`, `~/.local/share/opencode`, and repos are completely invisible)
 - `--standalone --archived` so it never attaches to or pollutes your background OpenCode service/session list
 - `permissions` allowing read-only inspection (`read`, `glob`, `grep`) and denying `shell`, `edit`, `webfetch`, `websearch`, and `subagent`
+- `--max-output 512` (sets both `limit.output` and `body.max_tokens`) so each prompt stops cleanly once 512 decoded tokens are collected instead of running to 4K tokens; cold prefill stats filter `prefill_tokens >= 50000` so cached-prefix follow-ups don't skew prefill throughput.
 
 Only loopback networking remains shared so OpenCode can reach `http://127.0.0.1:<port>/v1` (default `--port 18097` to avoid colliding with a running server on `8097`).
 

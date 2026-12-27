@@ -90,7 +90,12 @@ def summarize_values(values: list[float]) -> dict[str, float]:
     }
 
 
-def summarize_bucket(rows: list[dict[str, Any]], *, min_prefill_tokens: int = 1024) -> dict[str, Any]:
+def summarize_bucket(
+    rows: list[dict[str, Any]],
+    *,
+    min_prefill_tokens: int = 50_000,
+    min_decode_tokens: int = 64,
+) -> dict[str, Any]:
     prefill_rates = [
         float(r["prefill_tok_s"])
         for r in rows
@@ -99,7 +104,7 @@ def summarize_bucket(rows: list[dict[str, Any]], *, min_prefill_tokens: int = 10
     decode_rates = [
         float(r["decode_tok_s"])
         for r in rows
-        if int(r.get("decode_tokens", 0)) > 0 and float(r.get("decode_ms", 0)) > 0
+        if int(r.get("decode_tokens", 0)) >= min_decode_tokens and float(r.get("decode_ms", 0)) > 0
     ]
     v_hits = sum(int(r.get("expert_hits", 0)) for r in rows)
     v_miss = sum(int(r.get("expert_misses", 0)) for r in rows)

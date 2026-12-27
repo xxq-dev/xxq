@@ -21,7 +21,15 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from lib.corpus import CONTEXT_SPECS, REPO_ROOT, build_corpus_file, load_xxq_tokenizer, parse_contexts
+from lib.corpus import (
+    CONTEXT_SPECS,
+    DEFAULT_CACHE_DIR,
+    DEFAULT_RESULTS_DIR,
+    REPO_ROOT,
+    build_corpus_file,
+    load_xxq_tokenizer,
+    parse_contexts,
+)
 from lib.metrics import count_lines, read_metrics_jsonl, render_markdown, summarize_bucket
 from lib.opencode import ensure_opencode, probe_opencode_version, run_opencode_isolated
 from lib.server import XxqHttpServer
@@ -45,7 +53,9 @@ def main() -> int:
     ap.add_argument("--experts", type=int, default=0)
     ap.add_argument("--ram-experts", type=int, default=0)
     ap.add_argument("--vision", action="store_true", default=False)
-    ap.add_argument("--max-output", type=int, default=4096)
+    ap.add_argument("--max-output", type=int, default=512, help="cap decoded tokens per prompt so runs finish fast and cleanly (default 512)")
+    ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="temp cache dir (default /tmp/xxq-bench/cache)")
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_RESULTS_DIR, help="results output dir (default /tmp/xxq-bench/results)")
     ap.add_argument("--port", type=int, default=18097, help="isolated port (avoids default 8097)")
     ap.add_argument("--prose-file", type=Path, default=None, help="optional local .txt/.md prose corpus for 100%% unique 512K prose")
     ap.add_argument("--isolation", default="auto", choices=("auto", "bwrap", "env"))
@@ -66,7 +76,7 @@ def main() -> int:
             raise SystemExit(f"unknown domain {d!r}; expected coding or prose")
     temp_val: float | None = None if args.temperature == "default" else float(args.temperature)
 
-    cache_dir = HERE / ".cache"
+    cache_dir = args.cache_dir.expanduser().resolve()
     pin_path = HERE / "opencode_pin.json"
     opencode_bin, pin = ensure_opencode(pin_path, cache_dir)
     iso_mode, oc_ver = probe_opencode_version(opencode_bin, cache_dir / "probe_sandbox", args.isolation)
@@ -102,7 +112,7 @@ def main() -> int:
         return 0
 
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_dir = HERE / "results" / f"{ts}-release-{args.label}"
+    out_dir = args.out_dir.expanduser().resolve() / f"{ts}-release-{args.label}"
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_file = out_dir / "xxq_metrics.jsonl"
     requests_file = out_dir / "requests.jsonl"

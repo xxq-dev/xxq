@@ -18,7 +18,14 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from lib.corpus import CONTEXT_SPECS, REPO_ROOT, build_token_ids, load_xxq_tokenizer, parse_contexts
+from lib.corpus import (
+    CONTEXT_SPECS,
+    DEFAULT_RESULTS_DIR,
+    REPO_ROOT,
+    build_token_ids,
+    load_xxq_tokenizer,
+    parse_contexts,
+)
 from lib.metrics import count_lines, read_metrics_jsonl, render_markdown, summarize_bucket
 from lib.server import XxqDirectEngine
 
@@ -37,6 +44,7 @@ def main() -> int:
     ap.add_argument("--experts", type=int, default=0)
     ap.add_argument("--ram-experts", type=int, default=0)
     ap.add_argument("--prose-file", type=Path, default=None)
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_RESULTS_DIR, help="results output dir (default /tmp/xxq-bench/results)")
     ap.add_argument("--label", default="dev")
     ap.add_argument("--dry-run", action="store_true", help="tokenize corpora without starting the GPU engine")
     args = ap.parse_args()
@@ -76,7 +84,7 @@ def main() -> int:
         return 0
 
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_dir = HERE / "results" / f"{ts}-dev-{args.label}"
+    out_dir = args.out_dir.expanduser().resolve() / f"{ts}-dev-{args.label}"
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_file = out_dir / "xxq_metrics.jsonl"
     requests_file = out_dir / "requests.jsonl"

@@ -25,15 +25,20 @@ CONTEXT_SPECS: dict[str, dict[str, int]] = {
 }
 
 
+DEFAULT_TMP_ROOT = Path("/tmp/xxq-bench")
+DEFAULT_CACHE_DIR = DEFAULT_TMP_ROOT / "cache"
+DEFAULT_RESULTS_DIR = DEFAULT_TMP_ROOT / "results"
+
+
 def load_xxq_tokenizer(model_dir: Path | None = None, cache_dir: Path | None = None):
     """Load xxq's pure-Python strata_tokenizer from the cached tokenizer dir if available."""
     tok_dir = (cache_dir or (Path.home() / ".cache" / "xxq")) / "tokenizer"
     if not (tok_dir / "vocab.json").is_file() and model_dir is not None:
-        # Build tokenizer cache into benchmark/.cache/tokenizer via server/build_tokenizer.py.
+        # Build tokenizer cache under /tmp/xxq-bench/cache/tokenizer via server/build_tokenizer.py.
         tok_src = model_dir / "tokenizer.json"
         if tok_src.is_file():
             import subprocess
-            out = REPO_ROOT / "benchmark" / ".cache" / "tokenizer"
+            out = DEFAULT_CACHE_DIR / "tokenizer"
             out.mkdir(parents=True, exist_ok=True)
             subprocess.run(
                 [sys.executable, str(REPO_ROOT / "server" / "build_tokenizer.py"), str(tok_src), str(out)],
