@@ -4,6 +4,25 @@ All notable changes to **xxq** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-27
+
+Bit-exact decode and long-context QSA optimizations, vision kernel optimizations, and a critical MTP verify race fix.
+
+### Changed
+- **Bit-exact decode & long-context QSA optimizations** (zero quality loss, `0.0` diff vs `v0.1.0` dense logits):
+  - Fused hyper-connection decode/verify, direct K=5/6 EXL3 GEMV, register-resident `m=2` EXL3 verify, and single-pass GDN recurrence.
+  - Exact fused K=5 pair/single decode (`shared.gate`/`up` + `silu_mul_half`, `shared.down`, QSA `k`/`v`), fused `moe.gate` + `shared_gate` decode, and warp-parallel exact `moe_route`.
+  - Long-context QSA (INT8 KV): zero-SMEM `KPB=256` `qsa_block_scores` with software prefetch, shared-pooled `qsa_block_scores_m2`, 2-stage exact `M=16` radix `qsa_topk_blocks`, `TPB=16` GQA `attn_scores_q8`, GQA-shared tiled `attn_pv_q8`, and deduplicated `m=2` PCIe KV gather (`qsa_plan_gather_m2` + indirect gather).
+  - Measured on RTX 4050 Laptop (6 GB VRAM), 16 GB RAM, `XXQ_KV_MODE=ram`, INT8 KV, `n_decode=30` vs `v0.1.0`:
+    - **200K**: `mtp=0` `31.2 → 37.8 tok/s` (+21.2%); `mtp=1` `30.2 → 34.3 tok/s` (+13.5%, 5/8 drafts)
+    - **300K**: `mtp=0` `30.4 → 34.1 tok/s` (+12.1%); `mtp=1` `27.0 → 31.1 tok/s` (+15.4%, 3/8 drafts)
+    - **512K**: `mtp=0` `23.9 → 25.7 tok/s` (+7.7%, min `31.2 → 27.6 ms`); `mtp=1` `19.6* → 30.9 tok/s` (15/15 drafts; `*v0.1.0` had a 405 ms spike and diverged at token 8 due to the race fixed below)
+- **Vision tower kernel optimizations**: `cp.async` double-buffered attention, `ldmatrix` GEMMs, and fused epilogues.
+
+### Fixed
+- **`moe_layer_verify` async-copy race (silent `mtp=1` greedy corruption)**: row 1 routing to the same expert promoted by row 0 saw `exp_map_[midx] >= 0` and ran in `hit_e` before `finish_expert_copies`. Fixed by keeping promoted duplicates in `miss_e` behind `finish_expert_copies`, and guarded `release_promoted` in `expert_slot_base` with `!ram_protected_`. Fixes `v0.1.0` `mtp=1` nondeterminism and `512K` token-8 divergence (`31/31` exact match with `mtp=0` across 200K, 300K, and 512K).
+- **Shared-memory WAR hazards**: fixed `attn_softmax_kernel` (`sh_mx`, `sh_inv`) and `qsa_topk_blocks` (`sh_exact_key`, `sh_gt_cnt`, `sh_eq_cnt` + `__shfl_sync`). Verified `0 errors, 0 warnings` across `compute-sanitizer` `memcheck`, `racecheck`, `initcheck`, and `synccheck` on `xxq-test-gpu-ops`.
+
 ## [0.1.0] - 2026-12-26
 
 Initial public release of **xxq**, a native C++/CUDA inference engine for EXL3 v3 MoE models on low-VRAM consumer NVIDIA GPUs.

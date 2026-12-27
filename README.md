@@ -16,15 +16,17 @@ Native C++/CUDA inference engine for Poor people.
 
 | Workload | MTP off (`--mtp 0`) | MTP on (`--mtp 1`, default) |
 |---|---|---|
-| 200K prefill | ~116 s (~1,700 tok/s) | ~116 s (~1,700 tok/s) |
-| 200K decode | ~31 tok/s synthetic (~0.032 s/tok) | ~25 tok/s (real chat, 100K ctx) |
-| 512K prefill | ~316 s (~1,700 tok/s) | ~316 s (~1,700 tok/s) |
-| 512K decode | ~18 tok/s (~0.056 s/tok) | ~19 tok/s (real chat, 512K ctx) |
+| 200K prefill | ~115 s (~1,700 tok/s) | ~116 s (~1,700 tok/s) |
+| 200K decode | ~38 tok/s (~0.026 s/tok) | ~34 tok/s (5/8 drafts)* |
+| 300K prefill | ~175 s (~1,700 tok/s) | ~178 s (~1,700 tok/s) |
+| 300K decode | ~34 tok/s (~0.029 s/tok) | ~31 tok/s (3/8 drafts)* |
+| 512K prefill | ~316 s (~1,700 tok/s) | ~325 s (~1,600 tok/s) |
+| 512K decode | ~26 tok/s (~0.039 s/tok) | ~31 tok/s (15/15 drafts)* |
 | Short chat / code (160 tok, greedy) | ~25–28 tok/s | ~25–29 tok/s (~82% draft accept) |
 | Vision, 512×512 image | ~0.07 s (warm cache) | ~0.07 s (warm cache) |
 | Vision, 4 MP image | ~2.6–2.7 s (warm cache) | ~2.6–2.7 s (warm cache) |
 
-<sub>Tested on Linux with an NVIDIA RTX 4050 Laptop GPU (6 GB VRAM) and 16 GB RAM, Qwen4-35B-A3B-EXL3-v3-24GB, default INT8 KV. Long-context prefill/decode runs use RAM KV and 30 generated tokens after prefill (synthetic random prompt loops can hit higher VRAM cache rates: ~94% at 200K, ~95% at 512K; real chat at 10K–118K ctx with MTP off averaged ~17–22 tok/s). Vision timings use the persistent weight cache.</sub>
+<sub>Tested on Linux with an NVIDIA RTX 4050 Laptop GPU (6 GB VRAM) and 16 GB RAM, Qwen4-35B-A3B-EXL3-v3-24GB, default INT8 RAM KV. *Long-context rows are synthetic 30-token decode after prefill (high cache hit rates: ~93–95%); real-world chat/code with MTP off in v0.1.0 averaged ~17–22 tok/s at 10K–118K context. Vision and short-chat rows are carried from v0.1.0 measurements (vision kernels were further optimized in v0.1.1).</sub>
 
 ## Features
 
