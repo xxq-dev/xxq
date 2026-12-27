@@ -38,7 +38,7 @@ def main() -> int:
     ap.add_argument("--contexts", default="200k,300k,512k", help="comma-separated list from: 200k,300k,512k")
     ap.add_argument("--domains", default="coding,prose", help="comma-separated list from: coding,prose")
     ap.add_argument("--repeats", type=int, default=3, help="prompts run per (context, domain) bucket")
-    ap.add_argument("--variant", default="high", choices=("default", "none", "low", "high", "xhigh"))
+    ap.add_argument("--variant", default="xhigh", choices=("default", "none", "low", "high", "xhigh"))
     ap.add_argument("--temperature", default="default", help="float override (e.g. 0) or 'default' (model card)")
     ap.add_argument("--mtp", type=int, default=1, choices=(0, 1))
     ap.add_argument("--kv-mode", default="ram", choices=("auto", "ram", "mmap", "disk"))

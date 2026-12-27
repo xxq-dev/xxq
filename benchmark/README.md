@@ -58,7 +58,7 @@ python3 benchmark/run_release.py \
   --contexts 200k,300k,512k \
   --domains coding,prose \
   --repeats 3 \
-  --variant high \
+  --variant xhigh \
   --label v0.1.2
 ```
 Pass `--temperature 0` if you also want a greedy/MTP comparison alongside OpenCode's default `temp=1.0` thinking mode.
