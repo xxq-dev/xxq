@@ -110,6 +110,15 @@ void store_q8_planar_token(const int8_t* k_row, const int8_t* v_row, const uint1
 void kv_gather_planar_q8(const void* kv_map, int64_t slot_block_base, const int32_t* indices,
                          int n_tokens, int8_t* k_out, int8_t* v_out, uint16_t* k_scale_out,
                          uint16_t* v_scale_out, int kv_dim, int kv_heads, cudaStream_t s = 0);
+void kv_gather_planar_q8_indirect(const void* kv_map, int64_t slot_block_base,
+                                  const int32_t* indices, const int32_t* n_tokens_dev,
+                                  int max_tokens, int8_t* k_out, int8_t* v_out,
+                                  uint16_t* k_scale_out, uint16_t* v_scale_out,
+                                  int kv_dim, int kv_heads, cudaStream_t s = 0);
+void qsa_plan_gather_m2(const int32_t* sel0, const int32_t* sel1, int ksel,
+                        int nb0, int tail0, int nb1, int tail1, int cr,
+                        int32_t* new_toks_out, int32_t* new_cnt_out, int32_t* r1_remap_out,
+                        cudaStream_t s = 0);
 void attn_scores_q8(const float* q, const int8_t* kq_cache, const uint16_t* k_scale,
                     const int32_t* indices, int n_tokens, int kv_dim, int n_q_heads,
                     int n_kv_heads, int head_dim, float scale, float* scores, cudaStream_t s = 0);
@@ -119,6 +128,10 @@ void attn_pv_q8(const float* probs, const int8_t* vq_cache, const uint16_t* v_sc
 void pool_mean4(const uint16_t* raw_block, float* mean_rounded, int dim, cudaStream_t s = 0);
 void qsa_block_scores(const float* q_idx, const uint16_t* pooled, int nb, int ih, int id, float scale,
                       float* scores, cudaStream_t s = 0);
+// Shared-pooled 2-row variant for MTP verify (reads pooled[] once for both rows; nb1 in {nb0, nb0+1}).
+void qsa_block_scores_m2(const float* q_idx0, const float* q_idx1, const uint16_t* pooled,
+                         int nb0, int nb1, int ih, int id, float scale,
+                         float* scores0, float* scores1, cudaStream_t s = 0);
 // Batched prefill variants: process a contiguous range of query tokens (row -> pos_base+row).
 void qsa_block_scores_batch(const float* q_idx_base, int q_stride, const uint16_t* pooled,
                             float* scores, int64_t pos_base, int rows, int score_stride, int ih,

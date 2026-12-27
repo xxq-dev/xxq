@@ -49,6 +49,20 @@ bool exl3_gemv_multi_exact(const uint16_t* trellis, const void* suh_half, const 
                            int kt, int nt, int words16, const float* x, int ldx, float* y,
                            int ldy, int m, void* workspace, cudaStream_t stream);
 
+// Exact single-row K=5 EXL3 decode helpers (fused H128 prep_x, exact ksplit slice order,
+// optional output half rounding and fused silu_mul_half for gate+up pairs). Bit-identical to
+// separate exl3_gemv + round_half_f32 (+ silu_mul_half). Returns false if shape unsupported.
+bool exl3_k5_single_decode_exact(const uint16_t* trellis, const void* suh_half,
+                                 const void* svh_half, int kt, int nt, int words16,
+                                 const float* x, float* y, bool round_out,
+                                 void* workspace, cudaStream_t stream);
+bool exl3_k5_pair_decode_exact(const uint16_t* tr_a, const void* suh_a, const void* svh_a,
+                               const uint16_t* tr_b, const void* suh_b, const void* svh_b,
+                               int kt, int nt, int words16,
+                               const float* x, float* y_a, float* y_b,
+                               bool round_out, bool fuse_silu,
+                               void* workspace, cudaStream_t stream);
+
 // Grouped batched K=4 expert GEMM tasks: each task is one expert/projection tile of <=8 assignment
 // rows; row_src maps assignment rows to token rows in x (null => identity, for down projections).
 struct MoeGemmTask {

@@ -2647,6 +2647,79 @@ void hc_up_mixed_multi(const uint16_t* w_up, bool up_bf16,
     ck(cudaGetLastError(), "hc_up_mixed_multi");
 }
 
+template <bool GATE_BF16, bool SGATE_BF16>
+__global__ __launch_bounds__(128)
+void moe_gate_shared_gate_decode_kernel(const uint16_t* __restrict__ w_gate,
+                                        const uint16_t* __restrict__ w_sgate,
+                                        const float* __restrict__ x,
+                                        float* __restrict__ logits,
+                                        float* __restrict__ sgate_out,
+                                        int E, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int total = w_sgate ? (E + 1) : E;
+    if (warp >= total) return;
+    const bool is_sg = (warp == E);
+    const int row = is_sg ? 0 : warp;
+    const uint16_t* wr = is_sg ? w_sgate : (w_gate + (size_t)row * n_in);
+    const int vecs = n_in >> 3;
+    const uint4* wv = reinterpret_cast<const uint4*>(wr);
+    const bool use_bf16 = is_sg ? SGATE_BF16 : GATE_BF16;
+    float acc = 0.0f;
+    for (int v = lane; v < vecs; v += 32) {
+        const uint4 q = __ldg(wv + v);
+        const float4 xa = *reinterpret_cast<const float4*>(x + (size_t)v * 8);
+        const float4 xb = *reinterpret_cast<const float4*>(x + (size_t)v * 8 + 4);
+        const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (use_bf16) {
+                const float w0 = bf16v((uint16_t)(bits[i] & 0xffffu));
+                const float w1 = bf16v((uint16_t)(bits[i] >> 16));
+                acc = __fmaf_rn(w0, xs[2 * i], acc);
+                acc = __fmaf_rn(w1, xs[2 * i + 1], acc);
+            } else {
+                const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(&bits[i]));
+                acc = __fmaf_rn(wf.x, xs[2 * i], acc);
+                acc = __fmaf_rn(wf.y, xs[2 * i + 1], acc);
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) {
+        if (is_sg) sgate_out[0] = acc;
+        else logits[row] = acc;
+    }
+}
+
+void moe_gate_shared_gate_decode(const uint16_t* w_gate, bool gate_bf16,
+                                 const uint16_t* w_sgate, bool sgate_bf16,
+                                 const float* x, float* logits, float* sgate_out,
+                                 int E, int n_in, cudaStream_t s) {
+    if (E <= 0 || (n_in & 7) != 0) {
+        matvec_raw_fast(w_gate, gate_bf16, x, logits, E, n_in, s);
+        if (w_sgate) matvec_raw_fast(w_sgate, sgate_bf16, x, sgate_out, 1, n_in, s);
+        return;
+    }
+    const int total = w_sgate ? (E + 1) : E;
+    const int blocks = (total + 3) / 4;
+    if (!gate_bf16 && !sgate_bf16)
+        moe_gate_shared_gate_decode_kernel<false, false><<<blocks, 128, 0, s>>>(
+            w_gate, w_sgate, x, logits, sgate_out, E, n_in);
+    else if (gate_bf16 && sgate_bf16)
+        moe_gate_shared_gate_decode_kernel<true, true><<<blocks, 128, 0, s>>>(
+            w_gate, w_sgate, x, logits, sgate_out, E, n_in);
+    else if (gate_bf16)
+        moe_gate_shared_gate_decode_kernel<true, false><<<blocks, 128, 0, s>>>(
+            w_gate, w_sgate, x, logits, sgate_out, E, n_in);
+    else
+        moe_gate_shared_gate_decode_kernel<false, true><<<blocks, 128, 0, s>>>(
+            w_gate, w_sgate, x, logits, sgate_out, E, n_in);
+    ck(cudaGetLastError(), "moe_gate_shared_gate_decode");
+}
+
 template <bool BF16>
 __global__ __launch_bounds__(128)
 void gdn_ba_fused_kernel(const uint16_t* __restrict__ wb, const uint16_t* __restrict__ wa,

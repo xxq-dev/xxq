@@ -56,6 +56,11 @@ void hc_down_inject_multi(const uint16_t* w_down, bool down_bf16,
 void hc_up_mixed_multi(const uint16_t* w_up, bool up_bf16,
                        const float* dm, const float* normed, float* mixed,
                        int m, int rank, int H, int D, cudaStream_t s = 0);
+// Fused MoE router + shared-expert gate matvec (exact per-row FMA order matching matvec_raw_fast).
+void moe_gate_shared_gate_decode(const uint16_t* w_gate, bool gate_bf16,
+                                 const uint16_t* w_sgate, bool sgate_bf16,
+                                 const float* x, float* logits, float* sgate_out,
+                                 int E, int n_in, cudaStream_t s = 0);
 // Exact-order multi-row variant of matvec_raw_fast (per-row FMA order identical to single-row kernel).
 void matvec_raw_rows(const uint16_t* w, bool bf16, const float* x, int m, int n_in, float* y,
                      int n_out, int epilogue = 0, float param = 0.0f, cudaStream_t s = 0);

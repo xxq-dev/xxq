@@ -3604,6 +3604,253 @@ void exl3_gemv(const uint16_t* trellis, const void* suh_half, const void* svh_ha
     if (e != cudaSuccess) throw std::runtime_error(std::string("exl3_gemv launch: ") + cudaGetErrorString(e));
 }
 
+// Exact K=5 fused-prep_x decode kernel for nk=4 (half of one 128-element H128 block per slice).
+// Supports single matrix (grid.z=1) or paired shared-input matrices (grid.z=2, e.g. shared.gate+up
+// or QSA k_proj+v_proj), with optional exact round_half and fused silu_mul_half (into y_a).
+// Preserves exact ksplit slice summation order and Hadamard/rounding semantics (bit-exact 0.0).
+__device__ __forceinline__ float silu_hval(float x) {
+    return __half2float(__float2half_rn(x));
+}
+
+template <bool PAIR, bool ROUND_OUT, bool FUSE_SILU>
+__global__ __launch_bounds__(128)
+void exl3_k5_decode_nk4_kernel(const uint32_t* __restrict__ tr_a,
+                               const __half* __restrict__ suh_a,
+                               const __half* __restrict__ svh_a,
+                               const uint32_t* __restrict__ tr_b,
+                               const __half* __restrict__ suh_b,
+                               const __half* __restrict__ svh_b,
+                               int kt, int nt, int ksplit,
+                               const float* __restrict__ x,
+                               float* __restrict__ y_a, float* __restrict__ y_b,
+                               float* __restrict__ partials, int* __restrict__ counters) {
+    constexpr int K = 5;
+    constexpr int GROUPS = 2;
+    constexpr int THREADS = 128;
+    constexpr int TILES = 16;
+    constexpr int TILE_WORDS = 8 * K;  // 40
+    constexpr int NK = 4;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tile_local = tid >> 3;
+    const int lane8 = tid & 7;
+    const int group = tile_local >> 3;
+    const int tile_in_group = tile_local & 7;
+    const int nb = blockIdx.x;
+    const int slice = blockIdx.y;
+    const int mat = PAIR ? (int)blockIdx.z : 0;
+    const int grid_nb = gridDim.x;
+    const int tile_global = nb * TILES + tile_local;
+    const int n_out = nt * 16;
+    const int col_base = nb * 256;
+    const int kt0 = slice * NK;
+
+    const uint32_t* trellis = mat ? tr_b : tr_a;
+    const __half* suh = mat ? suh_b : suh_a;
+    const __half* svh = mat ? svh_b : svh_a;
+    float* y = mat ? y_b : y_a;
+
+    __shared__ __align__(16) float sact[64];
+    __shared__ __align__(16) float sh_pre[256];
+    __shared__ int sflag;
+
+    // Fused H128 prep_x for the single 128-input block containing [kt0, kt0+4).
+    if (warp == 0) {
+        const int hblock = kt0 >> 3;
+        const int half_sel = (kt0 >> 2) & 1;
+        const int base = hblock * 128 + lane * 4;
+        float v0 = __ldg(x + base + 0) * __half2float(__ldg(suh + base + 0));
+        float v1 = __ldg(x + base + 1) * __half2float(__ldg(suh + base + 1));
+        float v2 = __ldg(x + base + 2) * __half2float(__ldg(suh + base + 2));
+        float v3 = __ldg(x + base + 3) * __half2float(__ldg(suh + base + 3));
+        hadamard128_warp(v0, v1, v2, v3, lane);
+        const int in_half = lane >> 4;
+        if (in_half == half_sel) {
+            const float vv[4] = {v0, v1, v2, v3};
+            const int dst_blk = ((lane & 15) * 4) & ~15;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int r = ((lane * 4 + j) & 15);
+                const int p = ((r >> 1) & 3) * 4 + (r & 1) + 2 * ((r >> 3) & 1);
+                sact[dst_blk + p] = __half2float(__float2half_rn(vv[j]));
+            }
+        }
+    }
+    __syncthreads();
+
+    float a0 = 0.0f, a1 = 0.0f;
+    const int prev_lane = (lane & ~7) | ((lane + 7) & 7);
+    const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * TILE_WORDS + lane8 * K;
+    const size_t kt_stride = (size_t)nt * TILE_WORDS;
+    uint32_t w_next[K];
+#pragma unroll
+    for (int i = 0; i < K; ++i) w_next[i] = __ldg(p + i);
+#pragma unroll
+    for (int kl = 0; kl < NK; ++kl) {
+        uint32_t w[K];
+#pragma unroll
+        for (int i = 0; i < K; ++i) w[i] = w_next[i];
+        if (kl + 1 < NK) {
+            const uint32_t* pn = p + (size_t)(kl + 1) * kt_stride;
+#pragma unroll
+            for (int i = 0; i < K; ++i) w_next[i] = __ldg(pn + i);
+        }
+        const uint32_t prevw = __shfl_sync(0xffffffffu, w[K - 1], prev_lane);
+        accum_kt<K>(w, prevw, sact + kl * 16, a0, a1);
+    }
+
+    const int local_col0 = group * 128 + tile_in_group * 16 + lane8;
+    float* prow = partials + (size_t)mat * (size_t)ksplit * (size_t)n_out;
+    const int gcol0 = col_base + local_col0;
+    prow[(size_t)slice * n_out + gcol0] = a0;
+    prow[(size_t)slice * n_out + gcol0 + 8] = a1;
+    __threadfence();
+    __syncthreads();
+    int* ctr = counters + (size_t)mat * (size_t)grid_nb + nb;
+    if (tid == 0) {
+        const int old = atomicAdd(ctr, 1);
+        if (old == ksplit - 1) { *ctr = 0; sflag = 1; }
+        else sflag = 0;
+    }
+    __syncthreads();
+    if (sflag == 0) return;
+
+    for (int c = tid; c < 256; c += THREADS) {
+        float s = 0.0f;
+        for (int sl = 0; sl < ksplit; ++sl)
+            s += __ldcg(prow + (size_t)sl * n_out + col_base + c);
+        sh_pre[c] = s;
+    }
+    __syncthreads();
+    if (warp < GROUPS) {
+        const int c0 = col_base + warp * 128 + lane * 4;
+        float4 v = *reinterpret_cast<const float4*>(sh_pre + warp * 128 + lane * 4);
+        hadamard128_warp(v.x, v.y, v.z, v.w, lane);
+        const uint32_t lo = *reinterpret_cast<const uint32_t*>(svh + c0);
+        const uint32_t hi = *reinterpret_cast<const uint32_t*>(svh + c0 + 2);
+        const __half2 sh0 = *reinterpret_cast<const __half2*>(&lo);
+        const __half2 sh1 = *reinterpret_cast<const __half2*>(&hi);
+        float o0 = v.x * __low2float(sh0);
+        float o1 = v.y * __high2float(sh0);
+        float o2 = v.z * __low2float(sh1);
+        float o3 = v.w * __high2float(sh1);
+        if constexpr (ROUND_OUT) {
+            o0 = silu_hval(o0); o1 = silu_hval(o1); o2 = silu_hval(o2); o3 = silu_hval(o3);
+        }
+        float* dst = y + c0;
+        dst[0] = o0; dst[1] = o1; dst[2] = o2; dst[3] = o3;
+    }
+    if constexpr (PAIR && FUSE_SILU) {
+        __threadfence();
+        __syncthreads();
+        int* pctr = counters + (size_t)2 * (size_t)grid_nb + nb;
+        if (tid == 0) {
+            const int old = atomicAdd(pctr, 1);
+            if (old == 1) { *pctr = 0; sflag = 1; }
+            else sflag = 0;
+        }
+        __syncthreads();
+        if (sflag == 0) return;
+        for (int c = tid; c < 256; c += THREADS) {
+            const int gc = col_base + c;
+            const float g = __ldcg(y_a + gc);
+            const float u = __ldcg(y_b + gc);
+            const float e = silu_hval(expf(-g));
+            const float s = silu_hval(1.0f + e);
+            const float r = silu_hval(1.0f / s);
+            const float silu = silu_hval(g * r);
+            y_a[gc] = silu_hval(silu * u);
+        }
+    }
+}
+
+bool exl3_k5_single_decode_exact(const uint16_t* trellis, const void* suh_half,
+                                 const void* svh_half, int kt, int nt, int words16,
+                                 const float* x, float* y, bool round_out,
+                                 void* workspace, cudaStream_t stream) {
+    if (exl3::k2_from_words(words16) != 10) return false;
+    if (nt % 16 != 0 || (kt & 7) != 0) return false;
+    const int blocks_n = nt / 16;
+    const int n_out = nt * 16;
+    int ksplit = 1;
+    if (blocks_n < 64) ksplit = (64 + blocks_n - 1) / blocks_n;
+    ksplit = std::max(1, std::min(ksplit, std::min(kt, 32)));
+    ksplit = std::min(ksplit, std::max(1, (int)(kGemmMaxPartialFloats / (size_t)n_out)));
+    if (ksplit <= 1 || kt != ksplit * 4) return false;
+    const size_t xh_cap_bytes = (size_t)kGemmMaxInputsPerRow * sizeof(uint16_t);
+    const size_t partial_off = (xh_cap_bytes + 255) & ~(size_t)255;
+    const size_t counters_off = partial_off + kGemmMaxPartialFloats * sizeof(float);
+    uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
+    float* partials = reinterpret_cast<float*>(ws + partial_off);
+    int* counters = reinterpret_cast<int*>(ws + counters_off);
+    dim3 grid(blocks_n, ksplit, 1);
+    if (round_out)
+        exl3_k5_decode_nk4_kernel<false, true, false><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(suh_half),
+            reinterpret_cast<const __half*>(svh_half), nullptr, nullptr, nullptr,
+            kt, nt, ksplit, x, y, nullptr, partials, counters);
+    else
+        exl3_k5_decode_nk4_kernel<false, false, false><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(suh_half),
+            reinterpret_cast<const __half*>(svh_half), nullptr, nullptr, nullptr,
+            kt, nt, ksplit, x, y, nullptr, partials, counters);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("exl3_k5_single_decode_exact: ") + cudaGetErrorString(e));
+    return true;
+}
+
+bool exl3_k5_pair_decode_exact(const uint16_t* tr_a, const void* suh_a, const void* svh_a,
+                               const uint16_t* tr_b, const void* suh_b, const void* svh_b,
+                               int kt, int nt, int words16,
+                               const float* x, float* y_a, float* y_b,
+                               bool round_out, bool fuse_silu,
+                               void* workspace, cudaStream_t stream) {
+    if (exl3::k2_from_words(words16) != 10) return false;
+    if (nt % 16 != 0 || (kt & 7) != 0) return false;
+    if (fuse_silu && !round_out) return false;
+    const int blocks_n = nt / 16;
+    const int n_out = nt * 16;
+    int ksplit = 1;
+    if (blocks_n < 64) ksplit = (64 + blocks_n - 1) / blocks_n;
+    ksplit = std::max(1, std::min(ksplit, std::min(kt, 32)));
+    ksplit = std::min(ksplit, std::max(1, (int)(kGemmMaxPartialFloats / (size_t)n_out)));
+    if (ksplit <= 1 || kt != ksplit * 4) return false;
+    if ((size_t)2 * (size_t)ksplit * (size_t)n_out > kGemmMaxPartialFloats) return false;
+    if ((size_t)3 * (size_t)blocks_n > kGemmMaxCounters) return false;
+    const size_t xh_cap_bytes = (size_t)kGemmMaxInputsPerRow * sizeof(uint16_t);
+    const size_t partial_off = (xh_cap_bytes + 255) & ~(size_t)255;
+    const size_t counters_off = partial_off + kGemmMaxPartialFloats * sizeof(float);
+    uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
+    float* partials = reinterpret_cast<float*>(ws + partial_off);
+    int* counters = reinterpret_cast<int*>(ws + counters_off);
+    dim3 grid(blocks_n, ksplit, 2);
+    if (fuse_silu)
+        exl3_k5_decode_nk4_kernel<true, true, true><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(tr_a), reinterpret_cast<const __half*>(suh_a),
+            reinterpret_cast<const __half*>(svh_a), reinterpret_cast<const uint32_t*>(tr_b),
+            reinterpret_cast<const __half*>(suh_b), reinterpret_cast<const __half*>(svh_b),
+            kt, nt, ksplit, x, y_a, y_b, partials, counters);
+    else if (round_out)
+        exl3_k5_decode_nk4_kernel<true, true, false><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(tr_a), reinterpret_cast<const __half*>(suh_a),
+            reinterpret_cast<const __half*>(svh_a), reinterpret_cast<const uint32_t*>(tr_b),
+            reinterpret_cast<const __half*>(suh_b), reinterpret_cast<const __half*>(svh_b),
+            kt, nt, ksplit, x, y_a, y_b, partials, counters);
+    else
+        exl3_k5_decode_nk4_kernel<true, false, false><<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const uint32_t*>(tr_a), reinterpret_cast<const __half*>(suh_a),
+            reinterpret_cast<const __half*>(svh_a), reinterpret_cast<const uint32_t*>(tr_b),
+            reinterpret_cast<const __half*>(suh_b), reinterpret_cast<const __half*>(svh_b),
+            kt, nt, ksplit, x, y_a, y_b, partials, counters);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string("exl3_k5_pair_decode_exact: ") + cudaGetErrorString(e));
+    return true;
+}
+
 bool exl3_gemv_multi_exact(const uint16_t* trellis, const void* suh_half, const void* svh_half,
                            int kt, int nt, int words16, const float* x, int ldx, float* y,
                            int ldy, int m, void* workspace, cudaStream_t stream) {
