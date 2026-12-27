@@ -1,6 +1,4 @@
-// Greedy speculative MTP test/benchmark: compares speculative token sequence/timing against the
-// ordinary target token loop on the same prompt, and reports draft acceptance/timing breakdown,
-// expert cache and disk-IO statistics, and per-token latency medians.
+// Greedy speculative MTP correctness test (+ dev timing diagnostic; NOT for release benchmarks).
 // usage: xxq-test-mtp-spec <model_dir> <ids_file> <n_gen> <draft_w> <max_ctx> [experts] [ram_experts]
 #include <algorithm>
 #include <chrono>
@@ -138,9 +136,11 @@ int main(int argc, char** argv) {
             base.ram_hits = g.ram_hits();
             base.ram_misses = g.ram_misses();
             base.load_s = g.expert_load_seconds();
-            std::printf("base_stats: exp_hits=%llu exp_misses=%llu ram_hits=%llu ram_misses=%llu "
+            const double hit_pct = (base.exp_hits + base.exp_misses)
+                ? 100.0 * (double)base.exp_hits / (double)(base.exp_hits + base.exp_misses) : 0.0;
+            std::printf("base_stats: exp_hits=%llu exp_misses=%llu hit_pct=%.1f ram_hits=%llu ram_misses=%llu "
                         "load_s=%.3f slots=%d read_MiB=%.1f rchar_MiB=%.1f\n",
-                        base.exp_hits, base.exp_misses, base.ram_hits, base.ram_misses,
+                        base.exp_hits, base.exp_misses, hit_pct, base.ram_hits, base.ram_misses,
                         base.load_s, g.expert_cache_slots(), base.read_bytes / 1048576.0,
                         base.rchar / 1048576.0);
         }
@@ -208,9 +208,11 @@ int main(int argc, char** argv) {
             std::printf("mtp_spec_enabled=%d cache_len=%lld mtp_len=%lld\n",
                         g.mtp_spec_enabled() ? 1 : 0, (long long)g.cache_len(),
                         (long long)g.mtp_length());
-            std::printf("spec_stats: exp_hits=%llu exp_misses=%llu ram_hits=%llu ram_misses=%llu "
+            const double hit_pct = (spec.exp_hits + spec.exp_misses)
+                ? 100.0 * (double)spec.exp_hits / (double)(spec.exp_hits + spec.exp_misses) : 0.0;
+            std::printf("spec_stats: exp_hits=%llu exp_misses=%llu hit_pct=%.1f ram_hits=%llu ram_misses=%llu "
                         "load_s=%.3f slots=%d read_MiB=%.1f rchar_MiB=%.1f\n",
-                        spec.exp_hits, spec.exp_misses, spec.ram_hits, spec.ram_misses,
+                        spec.exp_hits, spec.exp_misses, hit_pct, spec.ram_hits, spec.ram_misses,
                         spec.load_s, g.expert_cache_slots(), spec.read_bytes / 1048576.0,
                         spec.rchar / 1048576.0);
         }
@@ -220,6 +222,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < std::min(base.toks.size(), spec.toks.size()); ++i)
                 if (base.toks[i] != spec.toks[i]) { same = false; first_diff = (int)i; break; }
         }
+        std::printf("[dev check only - not a release benchmark; use benchmark/run_release.py]\n");
         std::printf("tokens_same=%d first_diff=%d ngen=%d\n", same ? 1 : 0, first_diff, ngen);
         if (!same) {
             int lo = std::max(0, first_diff - 3);

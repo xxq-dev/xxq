@@ -197,6 +197,7 @@ def build_corpus_file(
             and meta.get("offset") == offset
             and meta.get("tokenized") == (tok is not None)
         ):
+            meta["path"] = str(out_path)
             return meta
 
     blocks = _build_coding_blocks() if domain == "coding" else _build_prose_blocks(prose_file)

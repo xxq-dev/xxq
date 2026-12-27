@@ -1,11 +1,13 @@
-// Chunked prefill vs token-loop equivalence + prefill timing test.
-// usage: xxq-test-prefill <model_dir> [n_tokens] [--seed N]
+// Chunked prefill vs token-loop correctness test (timings are dev-only, NOT release benchmarks).
+// usage: xxq-test-prefill <model_dir> [n_tokens] [--seed N] [--ids-file PATH] [--no-ref] [--max-ctx N] [--decode N]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -38,20 +40,37 @@ int main(int argc, char** argv) {
     bool no_ref = false;
     int max_ctx = 8192;
     int decode_steps = 0;
+    std::string ids_file;
     for (int i = 3; i < argc; ++i) {
         if (std::string(argv[i]) == "--seed" && i + 1 < argc) seed = atoi(argv[++i]);
         else if (std::string(argv[i]) == "--no-ref") no_ref = true;
         else if (std::string(argv[i]) == "--max-ctx" && i + 1 < argc) max_ctx = atoi(argv[++i]);
         else if (std::string(argv[i]) == "--decode" && i + 1 < argc) decode_steps = atoi(argv[++i]);
+        else if (std::string(argv[i]) == "--ids-file" && i + 1 < argc) ids_file = argv[++i];
     }
     ModelWeights W;
     W.open(model_dir);
-    std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> dist(100, 2000);
-    std::vector<int64_t> toks((size_t)n);
-    for (auto& t : toks) t = dist(rng);
-    if (n > 1) toks[0] = 5;
-    if (n > 2) toks[1] = 6;
+    std::vector<int64_t> toks;
+    if (!ids_file.empty()) {
+        std::ifstream f(ids_file);
+        std::string s;
+        std::getline(f, s);
+        std::stringstream ss(s);
+        std::string item;
+        while (std::getline(ss, item, ',') && (int)toks.size() < n)
+            if (!item.empty()) toks.push_back(std::atoll(item.c_str()));
+        if (toks.empty()) { std::fprintf(stderr, "empty ids file: %s\n", ids_file.c_str()); return 2; }
+        n = (int)toks.size();
+    } else {
+        std::mt19937 rng(seed);
+        std::uniform_int_distribution<int> dist(100, 2000);
+        toks.resize((size_t)n);
+        for (auto& t : toks) t = dist(rng);
+        if (n > 1) toks[0] = 5;
+        if (n > 2) toks[1] = 6;
+    }
+    std::printf("[correctness test only - %s prompt; NOT a release benchmark]\n",
+                ids_file.empty() ? "synthetic random" : "real ids-file");
 
     int ram_experts = 4096;
     if (const char* e = std::getenv("XXQ_RAM_EXPERTS")) ram_experts = std::atoi(e);

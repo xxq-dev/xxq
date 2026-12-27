@@ -94,7 +94,7 @@ def summarize_bucket(
     rows: list[dict[str, Any]],
     *,
     min_prefill_tokens: int = 50_000,
-    min_decode_tokens: int = 64,
+    min_decode_tokens: int = 128,
 ) -> dict[str, Any]:
     prefill_rates = [
         float(r["prefill_tok_s"])
