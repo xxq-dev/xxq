@@ -1,0 +1,14 @@
+[
+  {
+    "id": "exec_summary",
+    "prompt": "Write a clear, detailed technical overview synthesizing the major design decisions, operational constraints, trade-offs, and failure modes described in the attached document. Organize with concise headings and avoid filler."
+  },
+  {
+    "id": "compare_tradeoffs",
+    "prompt": "Analyze the competing engineering trade-offs discussed across the attached text (latency vs throughput, memory vs accuracy, simplicity vs flexibility). Compare the options in a table and give concrete recommendations."
+  },
+  {
+    "id": "onboarding_guide",
+    "prompt": "Using only the attached material, draft a practical onboarding guide for a new engineer: core concepts, key invariants they must not break, debugging workflow, and common pitfalls to watch out for."
+  }
+]

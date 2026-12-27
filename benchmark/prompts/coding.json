@@ -1,0 +1,14 @@
+[
+  {
+    "id": "arch_audit",
+    "prompt": "Read the attached source context carefully. Produce a structured architecture and data-flow summary covering the main subsystems, memory ownership, hot paths, and potential concurrency or lifetime risks. Cite exact file/function names from the context."
+  },
+  {
+    "id": "perf_review",
+    "prompt": "Based on the attached code, identify the top 5 performance bottlenecks for memory-bandwidth-bound execution and propose concrete, minimal-risk changes that preserve numerical behavior. Explain trade-offs for each."
+  },
+  {
+    "id": "bug_hunt",
+    "prompt": "Audit the attached code for subtle edge-case bugs: integer overflow, off-by-one indexing, uninitialized buffers, partial-tail handling, error-path leaks, and synchronization gaps. List concrete findings with proposed fixes."
+  }
+]
