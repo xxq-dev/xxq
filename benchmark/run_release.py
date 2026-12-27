@@ -14,6 +14,8 @@ import argparse
 import datetime as dt
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +34,8 @@ from lib.corpus import (
 )
 from lib.metrics import count_lines, read_metrics_jsonl, render_markdown, summarize_bucket
 from lib.opencode import ensure_opencode, probe_opencode_version, run_opencode_isolated
-from lib.server import XxqHttpServer
+from lib.server import XxqHttpServer, poll_live_metrics
+from lib.stability import SteadyTracker
 
 
 def _load_prompts(domain: str) -> list[dict[str, str]]:
@@ -53,7 +56,13 @@ def main() -> int:
     ap.add_argument("--experts", type=int, default=0)
     ap.add_argument("--ram-experts", type=int, default=0)
     ap.add_argument("--vision", action="store_true", default=False)
-    ap.add_argument("--max-output", type=int, default=512, help="cap decoded tokens per prompt so runs finish fast and cleanly (default 512)")
+    ap.add_argument("--max-output", type=int, default=768, help="hard token cap per prompt (gives room for ramp-up + plateau; default 768)")
+    ap.add_argument("--min-decode", type=int, default=160, help="minimum decoded tokens before plateau early-stop (default 160)")
+    ap.add_argument("--warmup-tokens", type=int, default=32, help="initial decode tokens ignored as cold ramp-up (default 32)")
+    ap.add_argument("--window-tokens", type=int, default=32, help="tokens per stabilization window (default 32)")
+    ap.add_argument("--stable-windows", type=int, default=3, help="consecutive agreeing windows required for plateau (default 3)")
+    ap.add_argument("--spread", type=float, default=0.08, help="max (max-min)/mean spread across stable windows (default 0.08)")
+    ap.add_argument("--no-early-stop", action="store_true", help="wait for full --max-output instead of stopping at plateau")
     ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="temp cache dir (default /tmp/xxq-bench/cache)")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_RESULTS_DIR, help="results output dir (default /tmp/xxq-bench/results)")
     ap.add_argument("--port", type=int, default=18097, help="isolated port (avoids default 8097)")
@@ -148,20 +157,79 @@ def main() -> int:
                     sandbox_root = cache_dir / "sandboxes" / f"{ts}_{run_id}"
                     before = count_lines(metrics_file)
                     print(f"  -> [{run_id}] running isolated opencode ...", flush=True)
-                    res = run_opencode_isolated(
-                        opencode_bin=opencode_bin,
-                        sandbox_root=sandbox_root,
-                        port=args.port,
-                        max_context=max_ctx,
-                        max_output=args.max_output,
-                        variant=args.variant,
-                        corpus_file=cpath,
-                        prompt=pitem["prompt"],
-                        temperature=temp_val,
-                        isolation=args.isolation,
-                        timeout_s=args.timeout,
-                        keep_sandbox=args.keep_sandbox,
-                    )
+                    stop_ev = threading.Event()
+                    done_ev = threading.Event()
+                    tracker_box: list[SteadyTracker] = [
+                        SteadyTracker(
+                            window_tokens=args.window_tokens,
+                            warmup_tokens=args.warmup_tokens,
+                            min_tokens=args.min_decode,
+                            stable_windows=args.stable_windows,
+                            max_rel_spread=args.spread,
+                        )
+                    ]
+
+                    def _poll_live() -> None:
+                        last_gen = 0
+                        was_gen = False
+                        while not done_ev.is_set():
+                            live = poll_live_metrics(args.port)
+                            if live is not None:
+                                st = str(live.get("state") or "")
+                                gen = int(live.get("generated") or 0)
+                                if st == "generating" and gen > 0:
+                                    if gen < last_gen or (was_gen and st != "generating"):
+                                        tracker_box[0] = SteadyTracker(
+                                            window_tokens=args.window_tokens,
+                                            warmup_tokens=args.warmup_tokens,
+                                            min_tokens=args.min_decode,
+                                            stable_windows=args.stable_windows,
+                                            max_rel_spread=args.spread,
+                                        )
+                                    was_gen = True
+                                    last_gen = gen
+                                    if tracker_box[0].update(gen, time.monotonic()) and not args.no_early_stop:
+                                        stop_ev.set()
+                                elif was_gen and st == "reading":
+                                    tracker_box[0] = SteadyTracker(
+                                        window_tokens=args.window_tokens,
+                                        warmup_tokens=args.warmup_tokens,
+                                        min_tokens=args.min_decode,
+                                        stable_windows=args.stable_windows,
+                                        max_rel_spread=args.spread,
+                                    )
+                                    was_gen = False
+                                    last_gen = 0
+                            done_ev.wait(0.4)
+
+                    poller = threading.Thread(target=_poll_live, daemon=True)
+                    poller.start()
+                    try:
+                        res = run_opencode_isolated(
+                            opencode_bin=opencode_bin,
+                            sandbox_root=sandbox_root,
+                            port=args.port,
+                            max_context=max_ctx,
+                            max_output=args.max_output,
+                            variant=args.variant,
+                            corpus_file=cpath,
+                            prompt=pitem["prompt"],
+                            temperature=temp_val,
+                            isolation=args.isolation,
+                            timeout_s=args.timeout,
+                            keep_sandbox=args.keep_sandbox,
+                            stop_event=stop_ev if not args.no_early_stop else None,
+                        )
+                    finally:
+                        done_ev.set()
+                        poller.join(timeout=2)
+                    st_res = tracker_box[0].finalize()
+                    # Allow xxq a moment to flush the final metrics row after early cancel.
+                    if res["stopped_early"]:
+                        for _ in range(15):
+                            if count_lines(metrics_file) > before:
+                                break
+                            time.sleep(0.2)
                     new_rows = read_metrics_jsonl(metrics_file, start_line=before)
                     for idx, row in enumerate(new_rows):
                         row.update({
@@ -171,21 +239,29 @@ def main() -> int:
                             "repeat": r,
                             "req_in_session": idx,
                             "opencode_rc": res["returncode"],
+                            "stopped_early": res["stopped_early"],
                             "opencode_wall_s": res["wall_s"],
                             "unique_ratio": cmeta["unique_ratio"],
                         })
+                        if idx == len(new_rows) - 1 and st_res["window_count"] > 0:
+                            row["steady_tok_s"] = st_res["steady_tok_s"]
+                            row["stabilized"] = st_res["stabilized"]
+                            row["ramp_curve"] = st_res["curve_str"]
                         dom_rows.append(row)
                         all_rows.append(row)
                         with requests_file.open("a", encoding="utf-8") as rf:
                             rf.write(json.dumps(row) + "\n")
-                    if res["returncode"] != 0:
+                    if res["returncode"] != 0 and not res["stopped_early"]:
                         (out_dir / f"{run_id}.stderr.log").write_text(res["stderr"], encoding="utf-8")
+                    tag = "STABLE" if st_res["stabilized"] else "CAP"
                     print(
-                        f"     rc={res['returncode']} wall={res['wall_s']:.1f}s "
-                        f"engine_reqs={len(new_rows)} "
+                        f"     rc={res['returncode']} early={res['stopped_early']} wall={res['wall_s']:.1f}s "
+                        f"reqs={len(new_rows)} "
                         + (
-                            f"last_dec={new_rows[-1].get('decode_tok_s', 0):.1f} tok/s "
-                            f"last_pf={new_rows[-1].get('prefill_tok_s', 0):.1f} tok/s"
+                            f"steady={st_res['steady_tok_s']:.1f} [{tag}] "
+                            f"overall={new_rows[-1].get('decode_tok_s', 0):.1f} "
+                            f"pf={new_rows[-1].get('prefill_tok_s', 0):.1f} tok/s "
+                            f"curve=({st_res['curve_str']})"
                             if new_rows else "NO METRICS"
                         ),
                         flush=True,

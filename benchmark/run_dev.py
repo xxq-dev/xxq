@@ -28,6 +28,7 @@ from lib.corpus import (
 )
 from lib.metrics import count_lines, read_metrics_jsonl, render_markdown, summarize_bucket
 from lib.server import XxqDirectEngine
+from lib.stability import SteadyTracker
 
 
 def main() -> int:
@@ -36,7 +37,13 @@ def main() -> int:
     ap.add_argument("--engine", default=str(REPO_ROOT / "build" / "xxq-engine"))
     ap.add_argument("--contexts", default="200k,300k,512k", help="comma-separated list from: 200k,300k,512k")
     ap.add_argument("--domains", default="coding,prose", help="comma-separated list from: coding,prose")
-    ap.add_argument("--decode-tokens", type=int, default=128, help="tokens decoded per slice (default 128)")
+    ap.add_argument("--decode-tokens", type=int, default=512, help="hard max decoded tokens per slice (default 512)")
+    ap.add_argument("--min-decode", type=int, default=128, help="minimum decoded tokens before plateau early-stop (default 128)")
+    ap.add_argument("--warmup-tokens", type=int, default=24, help="initial decode tokens ignored as ramp-up (default 24)")
+    ap.add_argument("--window-tokens", type=int, default=24, help="tokens per stabilization window (default 24)")
+    ap.add_argument("--stable-windows", type=int, default=3, help="consecutive agreeing windows required (default 3)")
+    ap.add_argument("--spread", type=float, default=0.08, help="max (max-min)/mean spread across stable windows (default 0.08)")
+    ap.add_argument("--no-early-stop", action="store_true", help="always decode full --decode-tokens")
     ap.add_argument("--repeats", type=int, default=2, help="distinct offsets per (context, domain)")
     ap.add_argument("--mtp", type=int, default=1, choices=(0, 1))
     ap.add_argument("--kv-mode", default="ram", choices=("auto", "ram", "mmap", "disk"))
@@ -107,19 +114,45 @@ def main() -> int:
                 for r in range(args.repeats):
                     ids, ur = slices[(ctx_key, dom, r)]
                     before = count_lines(metrics_file)
-                    print(f"  -> [{ctx_key}/{dom}/r{r}] generating {args.decode_tokens} tok ...", flush=True)
-                    eng.generate(ids, args.decode_tokens, temperature=args.temperature, cache_prompt=0)
+                    print(f"  -> [{ctx_key}/{dom}/r{r}] decoding (min={args.min_decode}, max={args.decode_tokens}) ...", flush=True)
+                    tracker = SteadyTracker(
+                        window_tokens=args.window_tokens,
+                        warmup_tokens=args.warmup_tokens,
+                        min_tokens=args.min_decode,
+                        stable_windows=args.stable_windows,
+                        max_rel_spread=args.spread,
+                    )
+                    eng.generate(
+                        ids,
+                        args.decode_tokens,
+                        temperature=args.temperature,
+                        cache_prompt=0,
+                        tracker=tracker,
+                        stop_on_stable=not args.no_early_stop,
+                    )
+                    st_res = tracker.finalize()
                     new_rows = read_metrics_jsonl(metrics_file, start_line=before)
                     for row in new_rows:
-                        row.update({"context": ctx_key, "domain": dom, "repeat": r, "unique_ratio": ur})
+                        row.update({
+                            "context": ctx_key,
+                            "domain": dom,
+                            "repeat": r,
+                            "unique_ratio": ur,
+                            "steady_tok_s": st_res["steady_tok_s"],
+                            "stabilized": st_res["stabilized"],
+                            "ramp_curve": st_res["curve_str"],
+                        })
                         dom_rows.append(row)
                         with requests_file.open("a", encoding="utf-8") as rf:
                             rf.write(json.dumps(row) + "\n")
+                        tag = "STABLE" if st_res["stabilized"] else "CAP"
                         print(
-                            f"     pf={row.get('prefill_tok_s', 0):.1f} tok/s "
-                            f"dec={row.get('decode_tok_s', 0):.1f} tok/s "
+                            f"     pf={row.get('prefill_tok_s', 0):.1f} "
+                            f"steady={st_res['steady_tok_s']:.1f} [{tag}] "
+                            f"overall={row.get('decode_tok_s', 0):.1f} tok/s "
                             f"hits={row.get('expert_hits', 0)}/{row.get('expert_hits', 0)+row.get('expert_misses', 0)} "
-                            f"drafts={row.get('drafts_accepted', 0)}/{row.get('drafts_offered', 0)}",
+                            f"drafts={row.get('drafts_accepted', 0)}/{row.get('drafts_offered', 0)} "
+                            f"curve=({st_res['curve_str']})",
                             flush=True,
                         )
                 bs = summarize_bucket(dom_rows)

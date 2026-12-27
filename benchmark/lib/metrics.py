@@ -106,6 +106,13 @@ def summarize_bucket(
         for r in rows
         if int(r.get("decode_tokens", 0)) >= min_decode_tokens and float(r.get("decode_ms", 0)) > 0
     ]
+    steady_rates = [
+        float(r["steady_tok_s"])
+        for r in rows
+        if float(r.get("steady_tok_s", 0)) > 0
+    ]
+    stabilized_n = sum(1 for r in rows if r.get("stabilized") is True)
+    steady_total = sum(1 for r in rows if "stabilized" in r)
     v_hits = sum(int(r.get("expert_hits", 0)) for r in rows)
     v_miss = sum(int(r.get("expert_misses", 0)) for r in rows)
     r_hits = sum(int(r.get("ram_hits", 0)) for r in rows)
@@ -117,6 +124,9 @@ def summarize_bucket(
         "requests": len(rows),
         "prefill_tok_s": summarize_values(prefill_rates),
         "decode_tok_s": summarize_values(decode_rates),
+        "steady_tok_s": summarize_values(steady_rates),
+        "stabilized_count": stabilized_n,
+        "stabilized_total": steady_total,
         "vram_hits": v_hits,
         "vram_misses": v_miss,
         "vram_hit_pct": round(100.0 * v_hits / v_tot, 2) if v_tot else 0.0,
@@ -137,17 +147,20 @@ def render_markdown(title: str, metadata: dict[str, Any], buckets: list[dict[str
         lines.append(f"- **{k}:** `{v}`")
     lines += [
         "",
-        "| Context | Domain | Reqs | Prefill tok/s (med [p10–p90]) | Decode tok/s (med [p10–p90]) | VRAM hit % | RAM hit/miss | Draft accept |",
-        "|---|---|---:|---:|---:|---:|---:|---:|",
+        "| Context | Domain | Reqs | Prefill tok/s (med [p10–p90]) | Steady tok/s (med [p10–p90]) | Overall tok/s | Stable | VRAM hit % | RAM hit/miss | Draft accept |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for b in buckets:
         pf = b["prefill_tok_s"]
         dc = b["decode_tok_s"]
+        st = b.get("steady_tok_s", {"n": 0, "median": 0.0, "p10": 0.0, "p90": 0.0})
         pf_s = f"{pf['median']:.1f} [{pf['p10']:.1f}–{pf['p90']:.1f}]" if pf["n"] else "—"
-        dc_s = f"{dc['median']:.1f} [{dc['p10']:.1f}–{dc['p90']:.1f}]" if dc["n"] else "—"
+        st_s = f"{st['median']:.1f} [{st['p10']:.1f}–{st['p90']:.1f}]" if st["n"] else "—"
+        dc_s = f"{dc['median']:.1f}" if dc["n"] else "—"
+        stb_s = f"{b.get('stabilized_count', 0)}/{b.get('stabilized_total', 0)}" if b.get("stabilized_total", 0) else "—"
         da_s = f"{b['drafts_accepted']}/{b['drafts_offered']} ({b['draft_accept_pct']:.1f}%)" if b["drafts_offered"] else "—"
         lines.append(
-            f"| {b['context']} | {b['domain']} | {b['requests']} | {pf_s} | {dc_s} | "
+            f"| {b['context']} | {b['domain']} | {b['requests']} | {pf_s} | {st_s} | {dc_s} | {stb_s} | "
             f"{b['vram_hit_pct']:.1f}% | {b['ram_hits']}/{b['ram_misses']} | {da_s} |"
         )
     lines.append("")

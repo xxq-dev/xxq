@@ -1,6 +1,7 @@
 """Lifecycle helpers for xxq HTTP server (release bench) and xxq-engine daemon (dev estimate)."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -12,6 +13,20 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def poll_live_metrics(port: int, timeout_s: float = 1.5) -> dict[str, Any] | None:
+    """Fetch live decode state and generated token count from xxq's GET /metrics."""
+    url = f"http://127.0.0.1:{port}/metrics"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            live = data.get("live")
+            return live if isinstance(live, dict) else None
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        return None
 
 
 class XxqHttpServer:
@@ -198,7 +213,16 @@ class XxqDirectEngine:
             if line.startswith("READY"):
                 return
 
-    def generate(self, prompt_ids: list[int], n_decode: int, *, temperature: float = 0.0, cache_prompt: int = 0) -> tuple[list[int], str]:
+    def generate(
+        self,
+        prompt_ids: list[int],
+        n_decode: int,
+        *,
+        temperature: float = 0.0,
+        cache_prompt: int = 0,
+        tracker: Any = None,
+        stop_on_stable: bool = True,
+    ) -> tuple[list[int], str]:
         assert self._proc and self._proc.stdin and self._proc.stdout
         joined = ",".join(str(t) for t in prompt_ids)
         req = f"GEN {n_decode + 1} ignore_eos=1 temperature={temperature} cache_prompt={cache_prompt} {joined}\n"
@@ -206,13 +230,21 @@ class XxqDirectEngine:
         self._proc.stdin.flush()
         toks: list[int] = []
         done = ""
+        sent_stop = False
         while True:
             line = self._proc.stdout.readline()
             if not line:
                 break
+            now = time.monotonic()
             line = line.strip()
             if line.startswith("T "):
                 toks.append(int(line.split()[1]))
+                if tracker is not None and len(toks) > 1:
+                    # Exclude prefill's first emitted token (T0) from decode throughput windows.
+                    if tracker.update(len(toks) - 1, now) and stop_on_stable and not sent_stop:
+                        self._proc.stdin.write("STOP\n")
+                        self._proc.stdin.flush()
+                        sent_stop = True
             elif line.startswith("DONE "):
                 done = line
                 break

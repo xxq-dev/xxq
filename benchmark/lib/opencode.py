@@ -5,9 +5,11 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tarfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -220,8 +222,13 @@ def run_opencode_isolated(
     isolation: str = "auto",
     timeout_s: int = 1800,
     keep_sandbox: bool = False,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Run one non-interactive ``opencode run`` completely isolated from host config/sessions."""
+    """Run one non-interactive ``opencode run`` completely isolated from host config/sessions.
+
+    If ``stop_event`` is set by the caller (e.g., once steady-state decode throughput stabilizes),
+    the sandboxed OpenCode process group is terminated cleanly so xxq cancels and records metrics.
+    """
     mode = detect_isolation_mode(isolation)
     host_home = sandbox_root / "home"
     host_work = sandbox_root / "work"
@@ -268,7 +275,7 @@ def run_opencode_isolated(
             host_work=host_work,
             env_map=env_map,
         )
-        proc = subprocess.run(full_cmd, capture_output=True, text=True, timeout=timeout_s)
+        popen_kwargs: dict[str, Any] = {}
     else:
         env_map = _make_isolated_env(
             str(host_home),
@@ -283,7 +290,61 @@ def run_opencode_isolated(
             "--file", str(host_work / ctx_name),
             prompt,
         ]
-        proc = subprocess.run(full_cmd, cwd=host_work, env=env_map, capture_output=True, text=True, timeout=timeout_s)
+        popen_kwargs = {"cwd": host_work, "env": env_map}
+
+    proc = subprocess.Popen(
+        full_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        **popen_kwargs,
+    )
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+
+    def _drain(stream, bucket: list[str]) -> None:
+        if stream is None:
+            return
+        for line in stream:
+            bucket.append(line)
+
+    tout = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    terr = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    tout.start()
+    terr.start()
+
+    stopped_early = False
+    timed_out = False
+    deadline = t0 + timeout_s
+    while proc.poll() is None:
+        if stop_event is not None and stop_event.is_set():
+            stopped_early = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+            break
+        time.sleep(0.2)
+
+    tout.join(timeout=2)
+    terr.join(timeout=2)
     elapsed_s = time.monotonic() - t0
 
     if not keep_sandbox:
@@ -291,10 +352,12 @@ def run_opencode_isolated(
 
     return {
         "isolation": mode,
-        "returncode": proc.returncode,
+        "returncode": proc.returncode if proc.returncode is not None else -1,
+        "stopped_early": stopped_early,
+        "timed_out": timed_out,
         "wall_s": round(elapsed_s, 3),
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
+        "stdout": "".join(out_chunks),
+        "stderr": "".join(err_chunks),
         "model_ref": model_ref,
     }
 
