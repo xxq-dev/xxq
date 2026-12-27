@@ -96,32 +96,35 @@ def summarize_bucket(
     min_prefill_tokens: int = 50_000,
     min_decode_tokens: int = 128,
 ) -> dict[str, Any]:
+    clean_rows = [r for r in rows if not r.get("excluded") and r.get("role", "primary") == "primary"]
+    excluded_rows = [r for r in rows if r.get("excluded") or r.get("role", "primary") != "primary"]
     prefill_rates = [
         float(r["prefill_tok_s"])
-        for r in rows
+        for r in clean_rows
         if int(r.get("prefill_tokens", 0)) >= min_prefill_tokens and float(r.get("prefill_ms", 0)) > 0
     ]
     decode_rates = [
         float(r["decode_tok_s"])
-        for r in rows
+        for r in clean_rows
         if int(r.get("decode_tokens", 0)) >= min_decode_tokens and float(r.get("decode_ms", 0)) > 0
     ]
     steady_rates = [
         float(r["steady_tok_s"])
-        for r in rows
+        for r in clean_rows
         if float(r.get("steady_tok_s", 0)) > 0
     ]
-    stabilized_n = sum(1 for r in rows if r.get("stabilized") is True)
-    steady_total = sum(1 for r in rows if "stabilized" in r)
-    v_hits = sum(int(r.get("expert_hits", 0)) for r in rows)
-    v_miss = sum(int(r.get("expert_misses", 0)) for r in rows)
-    r_hits = sum(int(r.get("ram_hits", 0)) for r in rows)
-    r_miss = sum(int(r.get("ram_misses", 0)) for r in rows)
-    d_acc = sum(int(r.get("drafts_accepted", 0)) for r in rows)
-    d_off = sum(int(r.get("drafts_offered", 0)) for r in rows)
+    stabilized_n = sum(1 for r in clean_rows if r.get("stabilized") is True)
+    steady_total = sum(1 for r in clean_rows if "stabilized" in r)
+    v_hits = sum(int(r.get("expert_hits", 0)) for r in clean_rows)
+    v_miss = sum(int(r.get("expert_misses", 0)) for r in clean_rows)
+    r_hits = sum(int(r.get("ram_hits", 0)) for r in clean_rows)
+    r_miss = sum(int(r.get("ram_misses", 0)) for r in clean_rows)
+    d_acc = sum(int(r.get("drafts_accepted", 0)) for r in clean_rows)
+    d_off = sum(int(r.get("drafts_offered", 0)) for r in clean_rows)
     v_tot = v_hits + v_miss
     return {
-        "requests": len(rows),
+        "requests": len(clean_rows),
+        "excluded_requests": len(excluded_rows),
         "prefill_tok_s": summarize_values(prefill_rates),
         "decode_tok_s": summarize_values(decode_rates),
         "steady_tok_s": summarize_values(steady_rates),
@@ -135,9 +138,9 @@ def summarize_bucket(
         "drafts_accepted": d_acc,
         "drafts_offered": d_off,
         "draft_accept_pct": round(100.0 * d_acc / d_off, 2) if d_off else 0.0,
-        "total_decode_tokens": sum(int(r.get("decode_tokens", 0)) for r in rows),
-        "total_prefill_tokens": sum(int(r.get("prefill_tokens", 0)) for r in rows),
-        "total_cached_tokens": sum(int(r.get("cached_tokens", 0)) for r in rows),
+        "total_decode_tokens": sum(int(r.get("decode_tokens", 0)) for r in clean_rows),
+        "total_prefill_tokens": sum(int(r.get("prefill_tokens", 0)) for r in clean_rows),
+        "total_cached_tokens": sum(int(r.get("cached_tokens", 0)) for r in clean_rows),
     }
 
 
@@ -163,5 +166,9 @@ def render_markdown(title: str, metadata: dict[str, Any], buckets: list[dict[str
             f"| {b['context']} | {b['domain']} | {b['requests']} | {pf_s} | {st_s} | {dc_s} | {stb_s} | "
             f"{b['vram_hit_pct']:.1f}% | {b['ram_hits']}/{b['ram_misses']} | {da_s} |"
         )
+    excluded_total = sum(int(b.get("excluded_requests", 0)) for b in buckets)
+    if excluded_total > 0:
+        lines.append("")
+        lines.append(f"> Note: {excluded_total} unexpected side/extra request(s) excluded from all metrics above (see `requests.jsonl`).")
     lines.append("")
     return "\n".join(lines)

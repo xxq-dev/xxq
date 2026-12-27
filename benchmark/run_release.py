@@ -159,15 +159,18 @@ def main() -> int:
                     print(f"  -> [{run_id}] running isolated opencode ...", flush=True)
                     stop_ev = threading.Event()
                     done_ev = threading.Event()
-                    tracker_box: list[SteadyTracker] = [
-                        SteadyTracker(
+                    def _new_tracker() -> SteadyTracker:
+                        return SteadyTracker(
                             window_tokens=args.window_tokens,
                             warmup_tokens=args.warmup_tokens,
                             min_tokens=args.min_decode,
                             stable_windows=args.stable_windows,
                             max_rel_spread=args.spread,
                         )
-                    ]
+
+                    tracker_box: list[SteadyTracker] = [_new_tracker()]
+                    primary_snap: list[dict[str, Any] | None] = [None]
+                    stopped_extra: list[bool] = [False]
 
                     def _poll_live() -> None:
                         last_gen = 0
@@ -178,26 +181,25 @@ def main() -> int:
                                 st = str(live.get("state") or "")
                                 gen = int(live.get("generated") or 0)
                                 if st == "generating" and gen > 0:
-                                    if gen < last_gen or (was_gen and st != "generating"):
-                                        tracker_box[0] = SteadyTracker(
-                                            window_tokens=args.window_tokens,
-                                            warmup_tokens=args.warmup_tokens,
-                                            min_tokens=args.min_decode,
-                                            stable_windows=args.stable_windows,
-                                            max_rel_spread=args.spread,
-                                        )
+                                    if gen < last_gen:
+                                        if primary_snap[0] is None:
+                                            primary_snap[0] = tracker_box[0].finalize()
+                                        tracker_box[0] = _new_tracker()
                                     was_gen = True
                                     last_gen = gen
                                     if tracker_box[0].update(gen, time.monotonic()) and not args.no_early_stop:
+                                        primary_snap[0] = tracker_box[0].finalize()
                                         stop_ev.set()
                                 elif was_gen and st == "reading":
-                                    tracker_box[0] = SteadyTracker(
-                                        window_tokens=args.window_tokens,
-                                        warmup_tokens=args.warmup_tokens,
-                                        min_tokens=args.min_decode,
-                                        stable_windows=args.stable_windows,
-                                        max_rel_spread=args.spread,
-                                    )
+                                    # Stop OpenCode if it launches a follow-up / continuation turn
+                                    # (e.g. after finish=length) once the primary request finished.
+                                    if primary_snap[0] is None:
+                                        primary_snap[0] = tracker_box[0].finalize()
+                                    if count_lines(metrics_file) > before:
+                                        stopped_extra[0] = True
+                                        stop_ev.set()
+                                        return
+                                    tracker_box[0] = _new_tracker()
                                     was_gen = False
                                     last_gen = 0
                             done_ev.wait(0.4)
@@ -214,55 +216,85 @@ def main() -> int:
                             variant=args.variant,
                             corpus_file=cpath,
                             prompt=pitem["prompt"],
+                            title=f"xxq-bench-{run_id}",
                             temperature=temp_val,
                             isolation=args.isolation,
                             timeout_s=args.timeout,
                             keep_sandbox=args.keep_sandbox,
-                            stop_event=stop_ev if not args.no_early_stop else None,
+                            stop_event=stop_ev,
                         )
                     finally:
                         done_ev.set()
                         poller.join(timeout=2)
-                    st_res = tracker_box[0].finalize()
-                    # Allow xxq a moment to flush the final metrics row after early cancel.
-                    if res["stopped_early"]:
+                    st_res = primary_snap[0] if primary_snap[0] is not None else tracker_box[0].finalize()
+                    # Allow xxq a moment to flush the primary metrics row after early cancel.
+                    if res["stopped_early"] and count_lines(metrics_file) == before:
                         for _ in range(15):
                             if count_lines(metrics_file) > before:
                                 break
                             time.sleep(0.2)
                     new_rows = read_metrics_jsonl(metrics_file, start_line=before)
+                    primary_idx: int | None = None
+                    if new_rows:
+                        # Prefer a full-context primary turn (never a tiny side/continuation call).
+                        candidates = [
+                            i for i, row in enumerate(new_rows)
+                            if int(row.get("prefill_tokens", 0)) >= 50_000 and int(row.get("decode_tokens", 0)) >= 128
+                        ]
+                        if candidates:
+                            primary_idx = candidates[0]
+                        else:
+                            primary_idx = max(
+                                range(len(new_rows)),
+                                key=lambda i: (int(new_rows[i].get("prefill_tokens", 0)), int(new_rows[i].get("decode_tokens", 0))),
+                            )
+                    if len(new_rows) > 1:
+                        print(
+                            f"     [WARN] expected 1 request, got {len(new_rows)}; "
+                            f"keeping req[{primary_idx}] as primary and excluding {len(new_rows) - 1} extra row(s)",
+                            flush=True,
+                        )
+                    primary_row: dict[str, Any] | None = None
                     for idx, row in enumerate(new_rows):
+                        is_primary = (idx == primary_idx)
                         row.update({
                             "context": ctx_key,
                             "domain": dom,
                             "prompt_id": pitem["id"],
                             "repeat": r,
                             "req_in_session": idx,
+                            "role": "primary" if is_primary else "extra",
+                            "excluded": not is_primary,
+                            "excluded_reason": "" if is_primary else "unexpected_extra_request",
                             "opencode_rc": res["returncode"],
                             "stopped_early": res["stopped_early"],
+                            "stopped_extra_turn": stopped_extra[0],
                             "opencode_wall_s": res["wall_s"],
                             "unique_ratio": cmeta["unique_ratio"],
                         })
-                        if idx == len(new_rows) - 1 and st_res["window_count"] > 0:
+                        if is_primary and st_res["window_count"] > 0:
                             row["steady_tok_s"] = st_res["steady_tok_s"]
                             row["stabilized"] = st_res["stabilized"]
                             row["ramp_curve"] = st_res["curve_str"]
+                        if is_primary:
+                            primary_row = row
                         dom_rows.append(row)
                         all_rows.append(row)
                         with requests_file.open("a", encoding="utf-8") as rf:
                             rf.write(json.dumps(row) + "\n")
-                    if res["returncode"] != 0 and not res["stopped_early"]:
+                    if res["returncode"] != 0 and not res["stopped_early"] and res["stderr"].strip():
                         (out_dir / f"{run_id}.stderr.log").write_text(res["stderr"], encoding="utf-8")
                     tag = "STABLE" if st_res["stabilized"] else "CAP"
                     print(
-                        f"     rc={res['returncode']} early={res['stopped_early']} wall={res['wall_s']:.1f}s "
-                        f"reqs={len(new_rows)} "
+                        f"     rc={res['returncode']} early={res['stopped_early']} extra_stopped={stopped_extra[0]} "
+                        f"wall={res['wall_s']:.1f}s reqs={len(new_rows)} "
                         + (
+                            f"finish={primary_row.get('finish', '?')} "
                             f"steady={st_res['steady_tok_s']:.1f} [{tag}] "
-                            f"overall={new_rows[-1].get('decode_tok_s', 0):.1f} "
-                            f"pf={new_rows[-1].get('prefill_tok_s', 0):.1f} tok/s "
+                            f"overall={primary_row.get('decode_tok_s', 0):.1f} "
+                            f"pf={primary_row.get('prefill_tok_s', 0):.1f} tok/s "
                             f"curve=({st_res['curve_str']})"
-                            if new_rows else "NO METRICS"
+                            if primary_row is not None else "NO METRICS"
                         ),
                         flush=True,
                     )
@@ -273,6 +305,7 @@ def main() -> int:
                 buckets_summary.append(bs)
 
     xxq_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    total_excluded = sum(int(b.get("excluded_requests", 0)) for b in buckets_summary)
     metadata = {
         "tier": "RELEASE (isolated pinned OpenCode)",
         "xxq_version": xxq_ver,
@@ -285,6 +318,7 @@ def main() -> int:
         "kv_mode": args.kv_mode,
         "repeats": args.repeats,
         "max_output": args.max_output,
+        "excluded_requests": total_excluded,
     }
     md = render_markdown(f"xxq Release Benchmark — {args.label}", metadata, buckets_summary)
     (out_dir / "summary.json").write_text(
