@@ -376,7 +376,9 @@ void GpuModel::regrow_ram_cache() {
     if (!dynamic_ram_cache_ || !ram_pinned_ || exp_record_size_ == 0) return;
     const size_t rec = (size_t)exp_record_size_;
     const size_t slab_bytes = (size_t)kRamSlabSlots * rec;
-    const size_t need_floor = ram_os_reserve_bytes_ + ram_init_kv_bytes_ + slab_bytes + (256ull << 20);
+    const size_t kv_reg = kv_registered_bytes();
+    const size_t rem_init_kv = (ram_init_kv_bytes_ > kv_reg) ? (ram_init_kv_bytes_ - kv_reg) : 0;
+    const size_t need_floor = ram_os_reserve_bytes_ + rem_init_kv + slab_bytes + (256ull << 20);
     int added = 0;
     while (ram_active_slots_ + kRamSlabSlots <= ram_max_slots_) {
         const size_t live_avail = read_mem_available_bytes();
@@ -816,7 +818,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo auto expert cache");
         // Reserve headroom for lazy MTP verify buffers (snap_gdn_, verify_gdn_mixed_,
         // exl3_multi_ws_) so short prompts never OOM before prefill shrinks the expert cache.
-        const size_t reserve = mtp_spec_ ? (224ull << 20) : (128ull << 20);
+        const size_t reserve = (mtp_spec_ || dflash2_.loaded()) ? (224ull << 20) : (128ull << 20);
         const char* vcache_env = std::getenv("XXQ_VISION_CACHE");
         const bool vcache_disabled = std::getenv("XXQ_NO_VISION") ||
             (vcache_env && std::atoi(vcache_env) == 0);
@@ -6614,7 +6616,12 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         arena_floats_ = saved_arena_floats;
         arena_used_ = saved_arena_used;
     }
-    if (layer_prefetch) cleanup_prefetch();
+    if (layer_prefetch) {
+        cleanup_prefetch();
+        static const bool post_pf_regrow = env_flag("XXQ_POST_PREFILL_REGROW", true);
+        if (post_pf_regrow && dynamic_ram_cache_ && ram_active_slots_ < ram_max_slots_)
+            regrow_ram_cache();
+    }
     if (!lmhead_dev_ && cache_len_ >= 0) reload_lmhead_vram();
     if (shrunk_experts) {
         int target_slots = saved_exp_slots;
