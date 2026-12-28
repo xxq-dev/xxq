@@ -5254,12 +5254,17 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         const char* e = std::getenv("XXQ_LAYER_PREFETCH");
         return e && std::atoi(e) == 0;
     }();
+    static const int min_layer_prefetch_toks = []() {
+        const char* e = std::getenv("XXQ_LAYER_PREFETCH_MIN_TOKENS");
+        return (e && *e) ? std::max(1, std::atoi(e)) : 512;
+    }();
     static const bool prefetch_double_on = []() {
         const char* e = std::getenv("XXQ_PREFETCH_DOUBLE");
         return e && std::atoi(e) != 0;
     }();
     const bool layer_prefetch =
-        will_long_ctx && !prefetch_off && cfg.num_experts > 0 && exp_record_size_ > 0;
+        will_long_ctx && total_new >= (size_t)min_layer_prefetch_toks && !prefetch_off &&
+        cfg.num_experts > 0 && exp_record_size_ > 0;
     prefill_defer_fill_ = layer_prefetch;
     if (layer_prefetch && !exp_prefetch_buf_) {
         const size_t pbytes = (size_t)cfg.num_experts * (size_t)exp_record_size_;
