@@ -1589,18 +1589,29 @@ void GpuModel::prefetch_expert_layer_host(int layer, uint8_t* dst_buf) {
     }
 }
 
-void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K) {
+namespace {
+struct DecodeIoRing {
+    struct io_uring ring{};
+    bool ok = false;
+    DecodeIoRing() { ok = (io_uring_queue_init(512, &ring, 0) == 0); }
+    ~DecodeIoRing() { if (ok) io_uring_queue_exit(&ring); }
+};
+DecodeIoRing& decode_io_ring() {
+    static DecodeIoRing holder;
+    return holder;
+}
+}  // namespace
+
+int GpuModel::submit_experts_host_decode(int layer, const int32_t* sel, uint8_t* const* dst_ptrs,
+                                         int K, DecodeDiskReq* reqs, int max_req, int& out_nreq) {
     exp_stage_count_ = 0;
+    out_nreq = 0;
     for (int i = 0; i < kExpStageSlots; ++i) exp_stage_meta_[i] = {-1, -1};
-    if (!exp_stage_buf_ || K <= 0 || K > kExpStageSlots) return;
+    if (!exp_stage_buf_ || K <= 0 || K > kExpStageSlots) return 0;
     const int E = W_.cfg.num_experts;
     const size_t rec = (size_t)exp_record_size_;
     const auto& pieces = W_.source.expert_pieces;
-    struct Req { int slot; int file; uint64_t off; uint32_t bytes; uint8_t* dst; };
-    constexpr int kMaxReq = kExpStageSlots * 16;
-    Req reqs[kMaxReq];
-    // Merge adjacent source/destination pieces into contiguous runs (fewer io_uring requests
-    // while still landing each block directly in canonical cache layout).
+    // Merge adjacent source/destination pieces into contiguous runs (1 read with identity layout).
     struct Run { uint32_t src_rel, dst_off, size; };
     Run runs[16];
     int nruns = 0;
@@ -1633,70 +1644,86 @@ void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K
     for (int k = 0; k < K; ++k) {
         const int e = sel[k];
         if (e < 0 || e >= E) continue;
-        const int midx = layer * E + e;
-        if (midx >= 0 && midx < (int)exp_map_.size() && exp_map_[(size_t)midx] >= 0) continue;
-        if (!ram_map_.empty() && midx < (int)ram_map_.size() && ram_map_[(size_t)midx] >= 0) continue;
-        if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) continue;
-        bool dup = false;
-        for (int i = 0; i < nexpert; ++i)
-            if (exp_stage_meta_[i].layer == layer && exp_stage_meta_[i].expert == e) dup = true;
-        if (dup) continue;
+        uint8_t* direct_dst = dst_ptrs ? dst_ptrs[k] : nullptr;
+        if (!direct_dst) {
+            const int midx = layer * E + e;
+            if (midx >= 0 && midx < (int)exp_map_.size() && exp_map_[(size_t)midx] >= 0) continue;
+            if (!ram_map_.empty() && midx < (int)ram_map_.size() && ram_map_[(size_t)midx] >= 0) continue;
+            if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) continue;
+            bool dup = false;
+            for (int i = 0; i < nexpert; ++i)
+                if (exp_stage_meta_[i].layer == layer && exp_stage_meta_[i].expert == e) dup = true;
+            if (dup) continue;
+        }
         const ExpertBlock& b = W_.source.expert_block(layer, e);
         if (b.file < 0 || b.bytes > rec) continue;
-        if (nruns == 0 || nruns * (nexpert + 1) > kMaxReq) continue;
-        const int slot = nexpert++;
-        exp_stage_meta_[slot] = {layer, e};
-        uint8_t* base = exp_stage_buf_ + (size_t)slot * rec;
+        if (nruns == 0 || nreq + nruns > max_req) continue;
+        uint8_t* base = direct_dst;
+        if (!base) {
+            const int slot = nexpert++;
+            exp_stage_meta_[slot] = {layer, e};
+            base = exp_stage_buf_ + (size_t)slot * rec;
+        }
         for (int ri = 0; ri < nruns; ++ri) {
             const Run& r = runs[ri];
             if ((uint64_t)r.src_rel + r.size > b.bytes) continue;
-            reqs[nreq++] = {slot, b.file, b.offset + r.src_rel, r.size,
-                            base + r.dst_off};
+            reqs[nreq++] = {b.file, b.offset + r.src_rel, r.size, base + r.dst_off};
         }
     }
     exp_stage_count_ = nexpert;
-    if (nreq == 0) return;
-    struct IoRing {
-        struct io_uring ring{};
-        bool ok = false;
-        IoRing() { ok = (io_uring_queue_init(512, &ring, 0) == 0); }
-        ~IoRing() { if (ok) io_uring_queue_exit(&ring); }
-    };
-    static IoRing holder;
-    bool all_ok = false;
-    if (holder.ok) {
-        struct io_uring& ring = holder.ring;
-        int submitted = 0;
-        bool submit_fail = false;
-        for (int i = 0; i < nreq; ++i) {
-            struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
-            if (!sqe) { submit_fail = true; break; }
-            const int fd = W_.source.file_fd(reqs[i].file);
-            io_uring_prep_read(sqe, fd, reqs[i].dst, reqs[i].bytes, (off_t)reqs[i].off);
-            io_uring_sqe_set_data64(sqe, (uint64_t)i);
-            submitted++;
-        }
-        if (!submit_fail) {
-            if (io_uring_submit(&ring) >= 0) {
-                int completed = 0;
-                bool bad = false;
-                while (completed < submitted && !bad) {
-                    struct io_uring_cqe* cqe = nullptr;
-                    if (io_uring_wait_cqe(&ring, &cqe) < 0) { bad = true; break; }
-                    const int i = (int)io_uring_cqe_get_data64(cqe);
-                    if (cqe->res != (int)reqs[i].bytes) bad = true;
-                    io_uring_cqe_seen(&ring, cqe);
-                    completed++;
-                }
-                all_ok = !bad;
-            }
+    out_nreq = nreq;
+    if (nreq == 0) return 0;
+    DecodeIoRing& holder = decode_io_ring();
+    if (!holder.ok) return 0;
+    struct io_uring& ring = holder.ring;
+    // Pre-check SQ space before preparing any SQE so zero unsubmitted SQEs are ever left dangling.
+    if (io_uring_sq_space_left(&ring) < (unsigned)nreq) return 0;
+    int prepared = 0;
+    for (int i = 0; i < nreq; ++i) {
+        struct io_uring_sqe* sqe = io_uring_get_sqe(&ring);
+        if (!sqe) break;
+        const int fd = W_.source.file_fd(reqs[i].file);
+        io_uring_prep_read(sqe, fd, reqs[i].dst, reqs[i].bytes, (off_t)reqs[i].off);
+        io_uring_sqe_set_data64(sqe, (uint64_t)i);
+        prepared++;
+    }
+    if (prepared == 0) return 0;
+    const int sub_ret = io_uring_submit(&ring);
+    if (sub_ret < 0) return 0;
+    return sub_ret;
+}
+
+void GpuModel::wait_experts_host_decode(const DecodeDiskReq* reqs, int nreq, int submitted) {
+    if (nreq <= 0) return;
+    constexpr int kMaxDone = kExpStageSlots * 16;
+    bool done[kMaxDone];
+    const int lim = std::min(nreq, kMaxDone);
+    std::memset(done, 0, (size_t)lim * sizeof(bool));
+    if (submitted > 0) {
+        struct io_uring& ring = decode_io_ring().ring;
+        int completed = 0;
+        while (completed < submitted) {
+            struct io_uring_cqe* cqe = nullptr;
+            if (io_uring_wait_cqe(&ring, &cqe) < 0) break;
+            const int i = (int)io_uring_cqe_get_data64(cqe);
+            if (i >= 0 && i < lim && cqe->res == (int)reqs[i].bytes) done[i] = true;
+            io_uring_cqe_seen(&ring, cqe);
+            completed++;
         }
     }
-    if (!all_ok) {
-        for (int i = 0; i < nreq; ++i) {
+    for (int i = 0; i < lim; ++i) {
+        if (!done[i]) {
             W_.source.read_at(reqs[i].file, reqs[i].dst, reqs[i].bytes, reqs[i].off);
         }
     }
+}
+
+void GpuModel::prefetch_experts_host_decode(int layer, const int32_t* sel, int K) {
+    constexpr int kMaxReq = kExpStageSlots * 16;
+    DecodeDiskReq reqs[kMaxReq];
+    int nreq = 0;
+    const int submitted = submit_experts_host_decode(layer, sel, nullptr, K, reqs, kMaxReq, nreq);
+    wait_experts_host_decode(reqs, nreq, submitted);
 }
 
 void GpuModel::alloc_state() {
@@ -2599,6 +2626,54 @@ void GpuModel::forecast_swap_step() {
 // Decode-only expert resolution for zero-copy host access: returns a device-accessible pointer to
 // the expert record, either from the VRAM cache or directly from the pinned RAM cache, without
 // copying misses into VRAM. The caller runs one grouped kernel over all K experts.
+int GpuModel::acquire_ram_slot(int layer, int expert, bool want_pin) {
+    const int E = W_.cfg.num_experts;
+    const int midx = layer * E + expert;
+    if (ram_slots_ <= 0 || midx < 0 || midx >= (int)ram_map_.size()) return -1;
+    int rslot = -1;
+    if (!ram_free_.empty()) {
+        rslot = ram_free_.back();
+        ram_free_.pop_back();
+    }
+    if (rslot < 0) {
+        for (int ri = (int)ram_released_.size() - 1; ri >= 0; --ri) {
+            const int cand = ram_released_[(size_t)ri];
+            cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
+            bool ready = (ev == nullptr);
+            if (ev) {
+                cudaError_t q = cudaEventQuery(ev);
+                if (q == cudaSuccess) ready = true;
+                else if (q != cudaErrorNotReady) cuda_ok(q, "ram release event query");
+            }
+            if (ready) {
+                ram_released_.erase(ram_released_.begin() + ri);
+                rslot = cand;
+                break;
+            }
+        }
+    }
+    if (rslot < 0 && !ram_released_.empty()) {
+        const int cand = ram_released_.back();
+        cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
+        if (ev) cuda_ok(cudaEventSynchronize(ev), "wait ram release event");
+        ram_released_.pop_back();
+        rslot = cand;
+    }
+    if (rslot < 0) {
+        rslot = ram_find_victim();
+        if (rslot < 0 || rslot >= ram_slots_ || ram_protected_[(size_t)rslot])
+            return -1;
+        lru_unlink(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+        const int old = ram_slot_mapidx_[(size_t)rslot];
+        if (old >= 0) ram_map_[(size_t)old] = -1;
+    }
+    ram_protected_[(size_t)rslot] = want_pin ? 1u : 0u;
+    ram_slot_mapidx_[(size_t)rslot] = midx;
+    ram_map_[(size_t)midx] = rslot;
+    if (!want_pin) lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+    return rslot;
+}
+
 uint8_t* GpuModel::decode_expert_ptr(int layer, int expert) {
     const int E = W_.cfg.num_experts;
     const int midx = layer * E + expert;
@@ -2632,51 +2707,9 @@ uint8_t* GpuModel::decode_expert_ptr(int layer, int expert) {
     ram_misses_++;
     auto tl0 = std::chrono::steady_clock::now();
     const bool want_pin = (layer < ram_pin_layers_);
-    rslot = -1;
-    if (!ram_free_.empty()) {
-        rslot = ram_free_.back();
-        ram_free_.pop_back();
-    }
-    if (rslot < 0) {
-        for (int ri = (int)ram_released_.size() - 1; ri >= 0; --ri) {
-            const int cand = ram_released_[(size_t)ri];
-            cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
-            bool ready = (ev == nullptr);
-            if (ev) {
-                cudaError_t q = cudaEventQuery(ev);
-                if (q == cudaSuccess) ready = true;
-                else if (q != cudaErrorNotReady) cuda_ok(q, "ram release event query");
-            }
-            if (ready) {
-                ram_released_.erase(ram_released_.begin() + ri);
-                rslot = cand;
-                break;
-            }
-        }
-    }
-    if (rslot < 0 && !ram_released_.empty()) {
-        const int cand = ram_released_.back();
-        cudaEvent_t ev = ram_slot_ev_[(size_t)cand];
-        if (ev) cuda_ok(cudaEventSynchronize(ev), "wait ram release event");
-        ram_released_.pop_back();
-        rslot = cand;
-    }
-    if (rslot < 0) {
-        rslot = ram_find_victim();
-        if (rslot < 0 || rslot >= ram_slots_)
-            throw std::runtime_error("ram cache eviction failed (no eligible slot)");
-        lru_unlink(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-        const int old = ram_slot_mapidx_[(size_t)rslot];
-        if (old >= 0) ram_map_[(size_t)old] = -1;
-    }
-    ram_protected_[(size_t)rslot] = 0;
-    ram_slot_mapidx_[(size_t)rslot] = midx;
-    ram_map_[(size_t)midx] = rslot;
-    if (want_pin) {
-        ram_protected_[(size_t)rslot] = 1;
-    } else {
-        lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-    }
+    rslot = acquire_ram_slot(layer, expert, want_pin);
+    if (rslot < 0)
+        throw std::runtime_error("ram cache eviction failed (no eligible slot)");
     uint8_t* rbuf = ram_slot_ptr(rslot);
     load_expert_record(rbuf, layer, expert, using_odirect());
     if (!using_odirect() && !keep_decode_page_cache()) {
@@ -3861,25 +3894,94 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
                                  kt_d, nt_d, exl3_ws_, 0);
             arena_used_ = saved_a;
         };
-        // Hit + zero-copy experts first (shared expert runs on the dense path while the route is
-        // read back), overlapping prefetch/promotion of disk misses.
-        run_set(hit_e);
-        if (!disk_unique.empty()) {
-            std::vector<int32_t> dsel(disk_unique.size());
-            for (size_t i = 0; i < disk_unique.size(); ++i) dsel[i] = disk_unique[i];
-            prefetch_experts_host_decode(layer_idx, dsel.data(), (int)dsel.size());
-            for (int expert : disk_unique) {
+        // Hit + zero-copy experts first, overlapping hardened direct-to-RAM io_uring reads of
+        // disk misses behind run_set(hit_e) so NVMe transfers run concurrently with GPU work and
+        // non-admitted misses avoid staging copies and double reads.
+        static const bool overlap_disk = env_flag("XXQ_OVERLAP_DISK_IO", true);
+        if (overlap_disk && !disk_unique.empty() && (int)disk_unique.size() <= kExpStageSlots) {
+            constexpr int kMaxDiskReq = kExpStageSlots * 16;
+            DecodeDiskReq dreqs[kMaxDiskReq];
+            int dnreq = 0;
+            int32_t dsel[kExpStageSlots];
+            uint8_t* ddst[kExpStageSlots];
+            bool disk_direct[kExpStageSlots];
+            bool disk_admit[kExpStageSlots];
+            const int ndisk = (int)disk_unique.size();
+            for (int i = 0; i < ndisk; ++i) {
+                const int expert = disk_unique[(size_t)i];
                 const int midx = layer_idx * E + expert;
                 const bool allow_p = !no_draft_promote || is_row0[expert];
-                uint8_t* b = (allow_p && admitted_v(midx))
-                    ? (demote_v ? promote_expert_demote(layer_idx, expert)
-                                : expert_slot_base(layer_idx, expert))
-                    : decode_expert_ptr(layer_idx, expert);
-                exp_base_cache[(size_t)expert] = b;
+                const bool admit = allow_p && admitted_v(midx);
+                dsel[i] = expert;
+                disk_admit[i] = admit;
+                disk_direct[i] = false;
+                ddst[i] = nullptr;
+                if (use_zc && !admit) {
+                    const bool want_pin = (layer_idx < ram_pin_layers_);
+                    const int rslot = acquire_ram_slot(layer_idx, expert, want_pin);
+                    if (rslot >= 0) {
+                        tick_freq();
+                        auto bump = [&](std::vector<uint32_t>& f) {
+                            const uint32_t old = f[(size_t)midx];
+                            if (old < UINT32_MAX - 8u) f[(size_t)midx] = old + 8u;
+                            else f[(size_t)midx] = UINT32_MAX;
+                        };
+                        bump(exp_freq_);
+                        if ((int)ram_freq_.size() > midx) bump(ram_freq_);
+                        exp_misses_++;
+                        ram_misses_++;
+                        ram_protected_[(size_t)rslot] |= 2u;
+                        zc_pin_slots_.push_back(rslot);
+                        uint8_t* rbuf = ram_slot_ptr(rslot);
+                        ddst[i] = rbuf;
+                        exp_base_cache[(size_t)expert] = rbuf;
+                        disk_direct[i] = true;
+                    }
+                }
+            }
+            const int dsub = submit_experts_host_decode(layer_idx, dsel, ddst, ndisk,
+                                                        dreqs, kMaxDiskReq, dnreq);
+            run_set(hit_e);
+            wait_experts_host_decode(dreqs, dnreq, dsub);
+            for (int i = 0; i < ndisk; ++i) {
+                const int expert = disk_unique[(size_t)i];
+                if (disk_direct[i]) {
+                    if (!using_odirect() && !keep_decode_page_cache()) {
+                        const ExpertBlock& blk = W_.source.expert_block(layer_idx, expert);
+                        (void)::posix_fadvise(W_.source.file_fd(blk.file), (off_t)blk.offset,
+                                              (off_t)blk.bytes, POSIX_FADV_DONTNEED);
+                    }
+                } else if (disk_admit[i]) {
+                    exp_base_cache[(size_t)expert] = demote_v
+                        ? promote_expert_demote(layer_idx, expert)
+                        : expert_slot_base(layer_idx, expert);
+                } else {
+                    exp_base_cache[(size_t)expert] = decode_expert_ptr(layer_idx, expert);
+                }
             }
             for (int e : disk_pos) {
                 bases_v[(size_t)e] = exp_base_cache[(size_t)verify_sel_pin_[(size_t)e]];
                 miss_e.push_back(e);
+            }
+        } else {
+            run_set(hit_e);
+            if (!disk_unique.empty()) {
+                std::vector<int32_t> dsel(disk_unique.size());
+                for (size_t i = 0; i < disk_unique.size(); ++i) dsel[i] = disk_unique[i];
+                prefetch_experts_host_decode(layer_idx, dsel.data(), (int)dsel.size());
+                for (int expert : disk_unique) {
+                    const int midx = layer_idx * E + expert;
+                    const bool allow_p = !no_draft_promote || is_row0[expert];
+                    uint8_t* b = (allow_p && admitted_v(midx))
+                        ? (demote_v ? promote_expert_demote(layer_idx, expert)
+                                    : expert_slot_base(layer_idx, expert))
+                        : decode_expert_ptr(layer_idx, expert);
+                    exp_base_cache[(size_t)expert] = b;
+                }
+                for (int e : disk_pos) {
+                    bases_v[(size_t)e] = exp_base_cache[(size_t)verify_sel_pin_[(size_t)e]];
+                    miss_e.push_back(e);
+                }
             }
         }
         if (!miss_e.empty()) {

@@ -415,7 +415,12 @@ private:
     void close_odirect_fds();
     bool using_odirect() const;
     void prefetch_expert_layer_host(int layer, uint8_t* dst);
+    struct DecodeDiskReq { int file; uint64_t off; uint32_t bytes; uint8_t* dst; };
+    int submit_experts_host_decode(int layer, const int32_t* sel, uint8_t* const* dst_ptrs,
+                                   int K, DecodeDiskReq* reqs, int max_req, int& out_nreq);
+    void wait_experts_host_decode(const DecodeDiskReq* reqs, int nreq, int submitted);
     void prefetch_experts_host_decode(int layer, const int32_t* sel, int K);
+    int acquire_ram_slot(int layer, int expert, bool want_pin);
     void prefetch_ple_pages(const int64_t* toks, int n, int64_t id0, int64_t id1);
     void load_expert_record(uint8_t* dst, int layer, int expert, bool use_direct);
     void alloc_state();
