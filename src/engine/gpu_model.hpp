@@ -201,8 +201,15 @@ private:
     float* verify_hidden_dev_ = nullptr;       // [max_verify][hc_dim]
     float* verify_gdn_mixed_ = nullptr;        // [n_gdn][max_verify][D]
     float* verify_ple_normed_ = nullptr;       // [max_verify][hc_dim]
-    uint8_t* snap_gdn_ = nullptr;              // device snapshot of all GDN conv+gdn state
+    uint8_t* snap_gdn_ = nullptr;              // device snapshot / double-buffer of GDN state
     size_t snap_gdn_bytes_ = 0;
+    std::vector<uint16_t*> gdn_alt_conv_;
+    std::vector<uint16_t*> gdn_alt_gdn_;
+    std::vector<uint8_t> gdn_swapped_;
+    float* verify_gdn_qkv_ = nullptr;
+    float* verify_gdn_gb_ = nullptr;
+    int verify_gdn_qkv_cap_ = 8;
+    bool verify_gdn_alt_ready_ = false;
     uint16_t* snap_ple_ = nullptr;             // device snapshot of PLE conv state
     size_t snap_ple_bytes_ = 0;
     uint16_t* snap_qsa_raw_ = nullptr;         // per QSA slot raw_block snapshot [n_qsa][4*id]
@@ -503,7 +510,10 @@ private:
     void moe_layer_verify(const LayerWeights& lw, int layer_idx, const float* x_batch, int m,
                           float* out_batch);
     void gdn_layer_verify(const LayerWeights& lw, LayerStateDev& ls, const float* x_batch, int m,
-                          float* out_batch);
+                          float* out_batch, float* qkv_save = nullptr,
+                          float* beta_save = nullptr, float* gv_save = nullptr,
+                          uint16_t* conv_out_state = nullptr, uint16_t* gdn_out_state = nullptr);
+    void commit_gdn_alt_swap();
 
     // MTP helpers
     bool ensure_mtp_kv_registered(int64_t block_needed);

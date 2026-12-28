@@ -1294,6 +1294,20 @@ void GpuModel::free_mtp_spec_buffers() {
     cfree(verify_hidden_dev_);
     cfree(verify_gdn_mixed_);
     cfree(verify_ple_normed_);
+    if (verify_gdn_qkv_) { cudaFree(verify_gdn_qkv_); verify_gdn_qkv_ = nullptr; }
+    if (verify_gdn_gb_) { cudaFree(verify_gdn_gb_); verify_gdn_gb_ = nullptr; }
+    for (int i = 0; i < (int)W_.layers.size() && i < (int)state_dev_.size(); ++i) {
+        const int g = (i < (int)gdn_layer_ord_.size()) ? gdn_layer_ord_[(size_t)i] : -1;
+        if (g >= 0 && g < (int)gdn_swapped_.size() && gdn_swapped_[(size_t)g]) {
+            std::swap(state_dev_[(size_t)i].conv, gdn_alt_conv_[(size_t)g]);
+            std::swap(state_dev_[(size_t)i].gdn, gdn_alt_gdn_[(size_t)g]);
+            gdn_swapped_[(size_t)g] = 0;
+        }
+    }
+    gdn_alt_conv_.clear();
+    gdn_alt_gdn_.clear();
+    gdn_swapped_.clear();
+    verify_gdn_alt_ready_ = false;
     if (snap_gdn_) { cudaFree(snap_gdn_); snap_gdn_ = nullptr; }
     if (snap_ple_) { cudaFree(snap_ple_); snap_ple_ = nullptr; }
     if (snap_qsa_raw_) { cudaFree(snap_qsa_raw_); snap_qsa_raw_ = nullptr; }
@@ -3652,22 +3666,36 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
 }
 
 void GpuModel::gdn_layer_verify(const LayerWeights& lw, LayerStateDev& ls, const float* x_batch,
-                                int m, float* out_batch) {
+                                int m, float* out_batch, float* qkv_save,
+                                float* beta_save, float* gv_save,
+                                uint16_t* conv_out_state, uint16_t* gdn_out_state) {
     const ModelConfig& cfg = W_.cfg;
     const int nk = cfg.linear_num_key_heads, nv = cfg.linear_num_value_heads;
     const int kd = cfg.linear_key_head_dim, vd = cfg.linear_value_head_dim;
     const int channels = 2 * nk * kd + nv * vd;
     const int zn = nv * vd;
-    float* qkv = alloc_f32((size_t)m * channels);
+    float* qkv = qkv_save ? qkv_save : alloc_f32((size_t)m * channels);
     gemv_exl3_dense_rows(lw.gdn.in_qkv, "dense", x_batch, m, qkv, false);
     float* z = alloc_f32((size_t)m * zn);
     gemv_exl3_dense_rows(lw.gdn.in_z, "dense", x_batch, m, z, false);
-    float* beta = alloc_f32((size_t)m * nv);
-    float* gv = alloc_f32((size_t)m * nv);
+    float* beta = beta_save ? beta_save : alloc_f32((size_t)m * nv);
+    float* gv = gv_save ? gv_save : alloc_f32((size_t)m * nv);
     cuda::gdn_ba_fused_batch(tensor_dev_u16(lw.gdn.in_b), tensor_dev_u16(lw.gdn.in_a),
                              is_bf16(lw.gdn.in_b), tensor_dev_u16(lw.gdn.dt_bias),
                              tensor_dev_u16(lw.gdn.a_log), x_batch, m, beta, gv, nv, D_);
     float* conv_out = alloc_f32((size_t)m * channels);
+    if (conv_out_state && gdn_out_state) {
+        cuda::gdn_conv_chunk_io(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out_state,
+                                conv_out, m, channels, cfg.linear_conv_kernel_dim, 0);
+        float* core = alloc_f32((size_t)m * zn);
+        cuda::gdn_recurrence_chunk_io(conv_out, gv, beta, ls.gdn, gdn_out_state, core,
+                                      m, nk, nv, kd, vd, true, 0);
+        float* norm_half = alloc_f32((size_t)m * zn);
+        cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, m * nv, vd,
+                                     (float)cfg.rms_norm_eps, 0);
+        gemv_exl3_dense_rows(lw.gdn.out_proj, "dense", norm_half, m, out_batch, false);
+        return;
+    }
     cuda::gdn_conv_chunk(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out, m, channels,
                          cfg.linear_conv_kernel_dim, 0);
     float* core = alloc_f32((size_t)m * zn);
@@ -3676,7 +3704,6 @@ void GpuModel::gdn_layer_verify(const LayerWeights& lw, LayerStateDev& ls, const
     cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, m * nv, vd,
                                  (float)cfg.rms_norm_eps, 0);
     gemv_exl3_dense_rows(lw.gdn.out_proj, "dense", norm_half, m, out_batch, false);
-
 }
 
 void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const float* x_batch,
@@ -7015,6 +7042,23 @@ void GpuModel::ensure_verify_buffers() {
                              cfg.linear_value_head_dim * 2;
     snap_gdn_bytes_ = (size_t)n_gdn_layers_ * (conv_bytes + gdn_bytes);
     cuda_ok(cudaMalloc(&snap_gdn_, snap_gdn_bytes_), "mtp snap gdn");
+    gdn_alt_conv_.assign((size_t)n_gdn_layers_, nullptr);
+    gdn_alt_gdn_.assign((size_t)n_gdn_layers_, nullptr);
+    gdn_swapped_.assign((size_t)n_gdn_layers_, 0);
+    const size_t gdn_layer_bytes = conv_bytes + gdn_bytes;
+    for (int g = 0; g < n_gdn_layers_; ++g) {
+        uint8_t* base_g = snap_gdn_ + (size_t)g * gdn_layer_bytes;
+        gdn_alt_conv_[(size_t)g] = reinterpret_cast<uint16_t*>(base_g);
+        gdn_alt_gdn_[(size_t)g] = reinterpret_cast<uint16_t*>(base_g + conv_bytes);
+    }
+    const size_t gdn_channels = (size_t)(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
+                                         cfg.linear_num_value_heads * cfg.linear_value_head_dim);
+    const size_t qkv_bytes = (size_t)n_gdn_layers_ * (size_t)verify_gdn_qkv_cap_ *
+                             gdn_channels * sizeof(float);
+    const size_t gb_bytes = (size_t)n_gdn_layers_ * (size_t)(2 * verify_gdn_qkv_cap_) *
+                            (size_t)cfg.linear_num_value_heads * sizeof(float);
+    cuda_ok(cudaMalloc(&verify_gdn_qkv_, qkv_bytes), "mtp verify gdn qkv");
+    cuda_ok(cudaMalloc(&verify_gdn_gb_, gb_bytes), "mtp verify gdn gb");
     if (W_.has_ple) {
         int win = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
         snap_ple_bytes_ = hc * (size_t)win * 2;
@@ -7047,7 +7091,7 @@ void GpuModel::ensure_verify_buffers() {
                               cudaHostAllocDefault), "argmax pin");
         vram_bytes_ += am_scratch + (size_t)max_verify_rows_ * sizeof(int32_t);
     }
-    vram_bytes_ += snap_gdn_bytes_ + snap_ple_bytes_ +
+    vram_bytes_ += snap_gdn_bytes_ + snap_ple_bytes_ + qkv_bytes + gb_bytes +
                    (size_t)max_verify_rows_ * hc * sizeof(float) * 2 +
                    (size_t)n_gdn_layers_ * (size_t)max_verify_rows_ * D_ * sizeof(float) +
                    (size_t)n_qsa_ * raw_slot_bytes +
@@ -7077,42 +7121,76 @@ void GpuModel::gemv_exl3_dense_rows_pad(const Exl3Ref& r, const std::string& sec
     gemv_exl3_dense_rows(r, section, x, m, y, round_out);
 }
 
-void GpuModel::replay_target_state(int k, const int64_t* tokens, const int64_t saved_ple_ids[2]) {
+void GpuModel::commit_gdn_alt_swap() {
+    if (!verify_gdn_alt_ready_) return;
     const ModelConfig& cfg = W_.cfg;
-    const size_t conv_bytes = (size_t)(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
-                                       cfg.linear_num_value_heads * cfg.linear_value_head_dim) *
-                              cfg.linear_conv_kernel_dim * 2;
-    const size_t gdn_bytes = (size_t)cfg.linear_num_value_heads * cfg.linear_key_head_dim *
-                             cfg.linear_value_head_dim * 2;
-    const size_t layer_bytes = conv_bytes + gdn_bytes;
-    // Restore recurrent snapshots (GDN conv+gdn and PLE conv).
     for (int i = 0; i < cfg.num_hidden_layers; ++i) {
         const int g = gdn_layer_ord_[(size_t)i];
         if (g < 0) continue;
-        LayerStateDev& ls = state_dev_[(size_t)i];
-        const uint8_t* src = snap_gdn_ + (size_t)g * layer_bytes;
-        cuda_ok(cudaMemcpyAsync(ls.conv, src, conv_bytes, cudaMemcpyDeviceToDevice, 0), "restore conv");
-        cuda_ok(cudaMemcpyAsync(ls.gdn, src + conv_bytes, gdn_bytes, cudaMemcpyDeviceToDevice, 0),
-                "restore gdn");
+        std::swap(state_dev_[(size_t)i].conv, gdn_alt_conv_[(size_t)g]);
+        std::swap(state_dev_[(size_t)i].gdn, gdn_alt_gdn_[(size_t)g]);
+        gdn_swapped_[(size_t)g] ^= 1u;
+    }
+    verify_gdn_alt_ready_ = false;
+}
+
+void GpuModel::replay_target_state(int k, const int64_t* tokens, const int64_t saved_ple_ids[2]) {
+    const ModelConfig& cfg = W_.cfg;
+    const int nk = cfg.linear_num_key_heads, nv = cfg.linear_num_value_heads;
+    const int kd = cfg.linear_key_head_dim, vd = cfg.linear_value_head_dim;
+    const int channels = 2 * nk * kd + nv * vd;
+    const size_t conv_bytes = (size_t)channels * cfg.linear_conv_kernel_dim * 2;
+    const size_t gdn_bytes = (size_t)nv * kd * vd * 2;
+    const size_t layer_bytes = conv_bytes + gdn_bytes;
+    const bool fast_gdn = verify_gdn_alt_ready_ && verify_gdn_qkv_ && verify_gdn_gb_ &&
+                          k <= verify_gdn_qkv_cap_;
+    if (fast_gdn) {
+        verify_gdn_alt_ready_ = false;
+        arena_used_ = 0;
+        float* replay_conv = alloc_f32((size_t)k * channels);
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            const int g = gdn_layer_ord_[(size_t)i];
+            if (g < 0) continue;
+            LayerStateDev& ls = state_dev_[(size_t)i];
+            const float* qkv_g = verify_gdn_qkv_ +
+                (size_t)g * (size_t)verify_gdn_qkv_cap_ * (size_t)channels;
+            const float* beta_g = verify_gdn_gb_ +
+                (size_t)g * (size_t)(2 * verify_gdn_qkv_cap_) * (size_t)nv;
+            const float* gv_g = beta_g + (size_t)verify_gdn_qkv_cap_ * (size_t)nv;
+            cuda::gdn_conv_chunk_io(qkv_g, tensor_dev_u16(W_.layers[i].gdn.conv1d),
+                                    ls.conv, ls.conv, replay_conv, k, channels, 4, 0);
+            cuda::gdn_recurrence_chunk_io(replay_conv, gv_g, beta_g, ls.gdn, ls.gdn, nullptr,
+                                          k, nk, nv, kd, vd, true, 0);
+        }
+    } else {
+        verify_gdn_alt_ready_ = false;
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            const int g = gdn_layer_ord_[(size_t)i];
+            if (g < 0) continue;
+            LayerStateDev& ls = state_dev_[(size_t)i];
+            const uint8_t* src = snap_gdn_ + (size_t)g * layer_bytes;
+            cuda_ok(cudaMemcpyAsync(ls.conv, src, conv_bytes, cudaMemcpyDeviceToDevice, 0), "restore conv");
+            cuda_ok(cudaMemcpyAsync(ls.gdn, src + conv_bytes, gdn_bytes, cudaMemcpyDeviceToDevice, 0),
+                    "restore gdn");
+        }
+        arena_used_ = 0;
+        float* dummy_out = alloc_f32((size_t)k * D_);
+        const size_t base = arena_used_;
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            const int g = gdn_layer_ord_[(size_t)i];
+            if (g < 0) continue;
+            const float* mixed = verify_gdn_mixed_ +
+                ((size_t)g * (size_t)max_verify_rows_ * (size_t)D_);
+            for (int t = 0; t < k; ++t) {
+                arena_used_ = base;
+                gdn_layer_gpu(W_.layers[i], state_dev_[(size_t)i], mixed + (size_t)t * D_,
+                              dummy_out + (size_t)t * D_);
+            }
+        }
     }
     if (W_.has_ple && snap_ple_) {
         cuda_ok(cudaMemcpyAsync(ple_conv_state_, snap_ple_, snap_ple_bytes_,
                                 cudaMemcpyDeviceToDevice, 0), "restore ple conv");
-    }
-    // Replay accepted GDN layers with the exact mixed inputs captured during verification.
-    arena_used_ = 0;
-    float* dummy_out = alloc_f32((size_t)k * D_);
-    const size_t base = arena_used_;
-    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
-        const int g = gdn_layer_ord_[(size_t)i];
-        if (g < 0) continue;
-        const float* mixed = verify_gdn_mixed_ +
-            ((size_t)g * (size_t)max_verify_rows_ * (size_t)D_);
-        for (int t = 0; t < k; ++t) {
-            arena_used_ = base;
-            gdn_layer_gpu(W_.layers[i], state_dev_[(size_t)i], mixed + (size_t)t * D_,
-                          dummy_out + (size_t)t * D_);
-        }
     }
     if (W_.has_ple) {
         const int win = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size;
@@ -7514,15 +7592,23 @@ void GpuModel::forward_verify_greedy(const std::vector<int64_t>& tokens,
     const size_t gdn_bytes = (size_t)cfg.linear_num_value_heads * cfg.linear_key_head_dim *
                              cfg.linear_value_head_dim * 2;
     const size_t layer_bytes = conv_bytes + gdn_bytes;
-    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
-        const int g = gdn_layer_ord_[(size_t)i];
-        if (g < 0) continue;
-        const LayerStateDev& ls = state_dev_[(size_t)i];
-        uint8_t* dst = snap_gdn_ + (size_t)g * layer_bytes;
-        cuda_ok(cudaMemcpyAsync(dst, ls.conv, conv_bytes, cudaMemcpyDeviceToDevice, 0),
-                "verify snap conv");
-        cuda_ok(cudaMemcpyAsync(dst + conv_bytes, ls.gdn, gdn_bytes, cudaMemcpyDeviceToDevice, 0),
-                "verify snap gdn");
+    static const bool gdn_fast_on = env_flag("XXQ_VERIFY_GDN_FAST", true);
+    const bool use_gdn_fast = gdn_fast_on && verify_gdn_qkv_ && verify_gdn_gb_ &&
+                              m <= verify_gdn_qkv_cap_;
+    verify_gdn_alt_ready_ = use_gdn_fast;
+    const size_t gdn_channels = (size_t)(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
+                                         cfg.linear_num_value_heads * cfg.linear_value_head_dim);
+    if (!use_gdn_fast) {
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            const int g = gdn_layer_ord_[(size_t)i];
+            if (g < 0) continue;
+            const LayerStateDev& ls = state_dev_[(size_t)i];
+            uint8_t* dst = snap_gdn_ + (size_t)g * layer_bytes;
+            cuda_ok(cudaMemcpyAsync(dst, ls.conv, conv_bytes, cudaMemcpyDeviceToDevice, 0),
+                    "verify snap conv");
+            cuda_ok(cudaMemcpyAsync(dst + conv_bytes, ls.gdn, gdn_bytes, cudaMemcpyDeviceToDevice, 0),
+                    "verify snap gdn");
+        }
     }
     if (W_.has_ple && snap_ple_) {
         cuda_ok(cudaMemcpyAsync(snap_ple_, ple_conv_state_, snap_ple_bytes_,
@@ -7587,11 +7673,24 @@ void GpuModel::forward_verify_greedy(const std::vector<int64_t>& tokens,
         double vt_attn0 = vmark(); vtp = vt_attn0;
         if (!lw.is_full) {
             const int g = gdn_layer_ord_[(size_t)i];
-            cuda_ok(cudaMemcpyAsync(verify_gdn_mixed_ +
-                                        (size_t)g * (size_t)max_verify_rows_ * (size_t)D_,
-                                    mixed, (size_t)m * D_ * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, 0), "verify capture gdn mixed");
-            gdn_layer_verify(lw, state_dev_[(size_t)i], mixed, m, attn_out);
+            if (use_gdn_fast) {
+                float* qkv_g = verify_gdn_qkv_ +
+                    (size_t)g * (size_t)verify_gdn_qkv_cap_ * gdn_channels;
+                float* beta_g = verify_gdn_gb_ +
+                    (size_t)g * (size_t)(2 * verify_gdn_qkv_cap_) *
+                    (size_t)cfg.linear_num_value_heads;
+                float* gv_g = beta_g +
+                    (size_t)verify_gdn_qkv_cap_ * (size_t)cfg.linear_num_value_heads;
+                gdn_layer_verify(lw, state_dev_[(size_t)i], mixed, m, attn_out,
+                                 qkv_g, beta_g, gv_g,
+                                 gdn_alt_conv_[(size_t)g], gdn_alt_gdn_[(size_t)g]);
+            } else {
+                cuda_ok(cudaMemcpyAsync(verify_gdn_mixed_ +
+                                            (size_t)g * (size_t)max_verify_rows_ * (size_t)D_,
+                                        mixed, (size_t)m * D_ * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, 0), "verify capture gdn mixed");
+                gdn_layer_verify(lw, state_dev_[(size_t)i], mixed, m, attn_out);
+            }
             { double t = vmark(); vt_gdn += t - vtp; vtp = t; }
         } else {
             qsa_layer_verify(lw, state_dev_[(size_t)i], mixed, m, pos0, attn_out);
@@ -8109,6 +8208,7 @@ void GpuModel::commit_verify_greedy(const std::vector<int64_t>& tokens,
                                     std::vector<int32_t>& argmax_out) {
     const int64_t K = cache_len_;
     forward_verify_greedy(tokens, argmax_out);
+    commit_gdn_alt_swap();
     cache_len_ = K + (int64_t)tokens.size();
     if (mtp_spec_) {
         cuda_ok(cudaMemcpyAsync(target_last_hidden_dev_,
@@ -8174,8 +8274,8 @@ SpecRoundOutput GpuModel::forward_spec_greedy_round(int64_t pending_token, int d
     if (k < (int)vtokens.size()) {
         int64_t saved_ids[2] = {ple_ids_before_verify_[0], ple_ids_before_verify_[1]};
         replay_target_state(k, vtokens.data(), saved_ids);
-    } else if (W_.has_ple) {
-        // All verify tokens were accepted; ple_ids_ is already correct.
+    } else {
+        commit_gdn_alt_swap();
     }
     cache_len_ = K + k;
     cuda_ok(cudaMemcpyAsync(target_last_hidden_dev_,
@@ -8247,6 +8347,8 @@ SpecRoundOutput GpuModel::forward_dflash2_greedy_round(int64_t pending_token, in
     if (k < (int)vtokens.size()) {
         int64_t saved_ids[2] = {ple_ids_before_verify_[0], ple_ids_before_verify_[1]};
         replay_target_state(k, vtokens.data(), saved_ids);
+    } else {
+        commit_gdn_alt_swap();
     }
     cache_len_ = K + k;
     dflash2_.commit_context(df_ver_taps_dev_, K, k, 0);
