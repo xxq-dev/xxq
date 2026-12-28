@@ -431,9 +431,31 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
                            ident.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
                 "copy ple ident map");
     }
+    const char* df_env = std::getenv("XXQ_DFLASH2");
+    const bool want_dflash2 = (df_env && *df_env);
     mtp_probe_ = W_.mtp.present && std::getenv("XXQ_MTP_PROBE") != nullptr;
-    mtp_spec_ = W_.mtp.present &&
+    mtp_spec_ = !want_dflash2 && W_.mtp.present &&
                 (std::getenv("XXQ_MTP_SPEC") != nullptr || std::getenv("XXQ_MTP") != nullptr);
+    if (want_dflash2) {
+        std::string df_err;
+        if (!dflash2_.load(df_env, W_.cfg.hidden_size, W_.cfg.vocab_size, df_err))
+            throw std::runtime_error("failed to load DFlash2 drafter: " + df_err);
+        df_tap_next_layer_.clear();
+        for (int lid : dflash2_.cfg().target_layer_ids) {
+            const int next_l = lid + 1;
+            if (next_l < 0 || next_l >= W_.cfg.num_hidden_layers)
+                throw std::runtime_error("dflash2 target_layer_id out of range: " + std::to_string(lid));
+            df_tap_next_layer_.push_back(next_l);
+        }
+        const size_t ver_bytes = (size_t)max_verify_rows_ * (size_t)dflash2_.tap_ld() * sizeof(float);
+        cuda_ok(cudaMalloc(&df_ver_taps_dev_, ver_bytes), "cudaMalloc dflash2 ver taps");
+        vram_bytes_ += dflash2_.vram_bytes() + ver_bytes;
+        df_mask_emb_host_ = W_.embed_row(dflash2_.cfg().mask_token_id);
+        exl3_multi_ws_bytes_ = cuda::exl3_gemv_workspace_bytes(8192, 8192, 8);
+        cuda_ok(cudaMalloc(&exl3_multi_ws_, exl3_multi_ws_bytes_), "cudaMalloc exl3 multi ws");
+        cuda_ok(cudaMemset(exl3_multi_ws_, 0, exl3_multi_ws_bytes_), "zero exl3 multi ws");
+        vram_bytes_ += exl3_multi_ws_bytes_;
+    }
     if (mtp_spec_ && max_context_tokens_ > (kv_q8_ ? 800000 : 400000)) {
         // Draft KV is host-mapped planar; keep it within a sane host RAM budget for now.
         log_warn("MTP disabled: max-context %lld too large for host draft KV",
@@ -627,7 +649,8 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     } else if (ram_slots_ <= 0 && exp_record_size_ > 0) {
         const size_t avail = read_mem_available_bytes();
         const size_t total_ram = read_mem_total_bytes();
-        const size_t kv_ram = kv_.memory_bytes() + (mtp_spec_ ? mtp_kv_bytes_ : 0);
+        const size_t kv_ram = kv_.memory_bytes() + (mtp_spec_ ? mtp_kv_bytes_ : 0) +
+                              (dflash2_.loaded() ? dflash2_.host_bytes() : 0);
         size_t engine_budget = 0;
         if (const char* re = std::getenv("XXQ_RAM_RESERVE_MB")) {
             const long v = std::atol(re);
@@ -743,6 +766,8 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
             fc_admit_on_ = env_flag("XXQ_FORECAST_ADMIT", true);
             if (const char* e = std::getenv("XXQ_FORECAST_ADMIT_MARGIN"))
                 fc_admit_margin_ = std::strtof(e, nullptr);
+            else
+                fc_admit_margin_ = dflash2_.loaded() ? 0.15f : 0.06f;
             if (const char* e = std::getenv("XXQ_FORECAST_SWAP_BUDGET"))
                 fc_swap_budget_ = std::max(0, std::atoi(e));
             if (const char* e = std::getenv("XXQ_FORECAST_SWAP_THETA"))
@@ -794,6 +819,7 @@ GpuModel::~GpuModel() {
     if (lmhead_dev_) cudaFree(lmhead_dev_);
     if (mtp_dev_) cudaFree(mtp_dev_);
     if (mtp_last_hidden_dev_) cudaFree(mtp_last_hidden_dev_);
+    if (df_ver_taps_dev_) { cudaFree(df_ver_taps_dev_); df_ver_taps_dev_ = nullptr; }
     free_mtp_spec_buffers();
     if (arena_) cudaFree(arena_);
     if (exl3_ws_) cudaFree(exl3_ws_);
@@ -1470,6 +1496,7 @@ void GpuModel::reset() {
     for (int s : fc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~4u;
     fc_pin_slots_.clear();
     if (forecaster_.loaded()) forecaster_.mark_new_request();
+    if (dflash2_.loaded()) dflash2_.reset();
 }
 
 void GpuModel::note_kv_hwm(int64_t tokens) {
@@ -3335,7 +3362,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
     for (int s : zc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~2u;
     zc_pin_slots_.clear();
     const ExpertLayout& L = W_.source.layout;
-    const bool fast_multi = grouped && m >= 2 && m <= 4 && K == 8;
+    const bool fast_multi = grouped && m >= 2 && m <= 8 && K == 8;
     if (!fast_multi) {
         if (!in_prefill_) prefetch_experts_host_decode(layer_idx, verify_sel_pin_, m * K);
     }
@@ -3358,6 +3385,7 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
             return v <= 0 ? 0ull : (uint64_t)v;
         }();
         static const bool demote_v = env_flag("XXQ_DECODE_DEMOTE", true);
+        const bool no_draft_promote = env_flag("XXQ_VERIFY_NO_DRAFT_PROMOTE", dflash2_.loaded());
         const bool use_zc = env_flag("XXQ_DECODE_ZEROCOPY", true) && ram_slots_ > 0 && ram_pinned_ &&
                             !in_prefill_;
         const bool use_fc_admit_v = use_zc && forecaster_.ready() && fc_admit_on_;
@@ -3371,9 +3399,19 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
             return admit_k_v == 0 ||
                    (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k_v;
         };
+        uint8_t is_row0[256];
+        if (no_draft_promote) {
+            std::memset(is_row0, 0, sizeof(is_row0));
+            for (int e = 0; e < K && e < NR; ++e) is_row0[verify_sel_pin_[(size_t)e]] = 1;
+        }
         std::vector<int> hit_e, miss_e, disk_pos;
+        std::vector<int> disk_unique;
         std::vector<uint8_t*> bases_v((size_t)NR, nullptr);
-        int pending_midx[32];
+        // Resolve each unique expert ID once so duplicates share the same VRAM/RAM/disk decision
+        // and are never prefetched or promoted multiple times in one layer.
+        std::vector<int8_t> exp_state((size_t)E, -1);  // -1=unseen, 0=hit, 1=miss, 2=disk
+        std::vector<uint8_t*> exp_base_cache((size_t)E, nullptr);
+        int pending_midx[64];
         int n_pending = 0;
         auto is_pending = [&](int mkey) {
             for (int i = 0; i < n_pending; ++i)
@@ -3382,98 +3420,127 @@ void GpuModel::moe_layer_verify(const LayerWeights& lw, int layer_idx, const flo
         };
         for (int e = 0; e < NR; ++e) {
             const int expert = verify_sel_pin_[(size_t)e];
+            if (exp_state[(size_t)expert] >= 0) {
+                bases_v[(size_t)e] = exp_base_cache[(size_t)expert];
+                if (exp_state[(size_t)expert] == 0) hit_e.push_back(e);
+                else if (exp_state[(size_t)expert] == 1) miss_e.push_back(e);
+                else disk_pos.push_back(e);
+                continue;
+            }
             const int midx = layer_idx * E + expert;
             const int slot = (midx >= 0 && midx < (int)exp_map_.size()) ? exp_map_[(size_t)midx] : -1;
             if (!use_zc) {
+                exp_state[(size_t)expert] = 1;
                 miss_e.push_back(e);
             } else if (slot >= 0) {
-                bases_v[(size_t)e] = expert_slot_base(layer_idx, expert);
-                // If an earlier row promoted this same expert in this loop, its H2D copy on
-                // aux_stream_ is still in flight; keep it in miss_e behind finish_expert_copies.
-                if (is_pending(midx)) miss_e.push_back(e);
-                else hit_e.push_back(e);
+                uint8_t* b = expert_slot_base(layer_idx, expert);
+                bases_v[(size_t)e] = exp_base_cache[(size_t)expert] = b;
+                // If an earlier row promoted this same expert in this loop, keep it behind sync.
+                if (is_pending(midx)) { exp_state[(size_t)expert] = 1; miss_e.push_back(e); }
+                else { exp_state[(size_t)expert] = 0; hit_e.push_back(e); }
             } else if (midx >= 0 && midx < (int)ram_map_.size() && ram_map_[(size_t)midx] >= 0) {
-                if (admitted_v(midx)) {
-                    bases_v[(size_t)e] = demote_v ? promote_expert_demote(layer_idx, expert)
-                                                  : expert_slot_base(layer_idx, expert);
-                    if (n_pending < 32) pending_midx[n_pending++] = midx;
+                const bool allow_p = !no_draft_promote || is_row0[expert];
+                if (allow_p && admitted_v(midx)) {
+                    uint8_t* b = demote_v ? promote_expert_demote(layer_idx, expert)
+                                          : expert_slot_base(layer_idx, expert);
+                    bases_v[(size_t)e] = exp_base_cache[(size_t)expert] = b;
+                    if (n_pending < 64) pending_midx[n_pending++] = midx;
+                    exp_state[(size_t)expert] = 1;
                     miss_e.push_back(e);
                 } else {
-                    bases_v[(size_t)e] = decode_expert_ptr(layer_idx, expert);
+                    uint8_t* b = decode_expert_ptr(layer_idx, expert);
+                    bases_v[(size_t)e] = exp_base_cache[(size_t)expert] = b;
+                    exp_state[(size_t)expert] = 0;
                     hit_e.push_back(e);
                 }
             } else {
+                exp_state[(size_t)expert] = 2;
+                disk_unique.push_back(expert);
                 disk_pos.push_back(e);
             }
         }
         float* dy_all = alloc_f32((size_t)NR * H);
         auto run_set = [&](const std::vector<int>& es) {
-            const int n = (int)es.size();
-            if (n <= 0) return;
-            cuda::MoeGateUpExpert gu[32];
-            cuda::MoeDownExpert dn[32];
-            const float* xptrs[32];
-            for (int i = 0; i < n; ++i) {
+            const int total = (int)es.size();
+            if (total <= 0) return;
+            // Group assignment indices in `es` by unique expert ID (reads each weight once).
+            int exp_to_u[256];
+            std::memset(exp_to_u, -1, sizeof(exp_to_u));
+            cuda::MoeDedupGuItem gu_items[64];
+            cuda::MoeDedupDownItem dn_items[64];
+            int n_unique = 0;
+            for (int i = 0; i < total; ++i) {
                 const int e = es[(size_t)i];
-                uint8_t* base = bases_v[(size_t)e];
-                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
-                gu[i].gate_trellis = u16(L.gate_trellis);
-                gu[i].gate_suh = u16(L.gate_suh);
-                gu[i].gate_svh = u16(L.gate_svh);
-                gu[i].up_trellis = u16(L.up_trellis);
-                gu[i].up_suh = u16(L.up_suh);
-                gu[i].up_svh = u16(L.up_svh);
-                xptrs[i] = x_batch + (size_t)(e / K) * D_;
+                const int expert = verify_sel_pin_[(size_t)e];
+                int u = exp_to_u[expert];
+                if (u < 0) {
+                    u = n_unique++;
+                    exp_to_u[expert] = u;
+                    uint8_t* base = bases_v[(size_t)e];
+                    auto u16 = [&](uint64_t o) { return reinterpret_cast<const uint16_t*>(base + o); };
+                    gu_items[u].gate_trellis = u16(L.gate_trellis);
+                    gu_items[u].gate_suh = u16(L.gate_suh);
+                    gu_items[u].gate_svh = u16(L.gate_svh);
+                    gu_items[u].up_trellis = u16(L.up_trellis);
+                    gu_items[u].up_suh = u16(L.up_suh);
+                    gu_items[u].up_svh = u16(L.up_svh);
+                    gu_items[u].n_rows = 0;
+                    dn_items[u].down_trellis = u16(L.down_trellis);
+                    dn_items[u].down_suh = u16(L.down_suh);
+                    dn_items[u].down_svh = u16(L.down_svh);
+                    dn_items[u].n_rows = 0;
+                }
+                const int r = gu_items[u].n_rows++;
+                gu_items[u].tok_rows[r] = e / K;
+                gu_items[u].out_slots[r] = i;
+                dn_items[u].n_rows = r + 1;
+                dn_items[u].in_slots[r] = i;
+                dn_items[u].out_slots[r] = e;
             }
-            const int ks_gu = ((size_t)2 * n * 8 * (nt_gu * 16) <= 262144) ? 8 :
-                              ((size_t)2 * n * 4 * (nt_gu * 16) <= 262144) ? 4 : 2;
-            const int ks_dn = ((size_t)n * 4 * (nt_d * 16) <= 262144) ? 4 :
-                              ((size_t)n * 2 * (nt_d * 16) <= 262144) ? 2 : 1;
-            float* gu_gate = alloc_f32((size_t)n * I);
-            float* gu_up = alloc_f32((size_t)n * I);
-            cuda::moe_gate_up_grouped_multi(gu, xptrs, n, kt_gu, nt_gu, ks_gu, gu_gate, gu_up, I,
-                                            exl3_ws_, 0);
-            cuda::silu_mul_half(gu_gate, gu_up, gu_gate, n * I);
-            for (int i = 0; i < n; ++i) {
-                const int e = es[(size_t)i];
-                uint8_t* base = bases_v[(size_t)e];
-                auto u16 = [&](uint64_t off) { return reinterpret_cast<const uint16_t*>(base + off); };
-                dn[i].down_trellis = u16(L.down_trellis);
-                dn[i].down_suh = u16(L.down_suh);
-                dn[i].down_svh = u16(L.down_svh);
-                dn[i].x = gu_gate + (size_t)i * I;
-                dn[i].y = dy_all + (size_t)e * H;
-            }
-            cuda::moe_down_grouped(dn, n, kt_d, nt_d, ks_dn, exl3_ws_, 0);
+            const size_t saved_a = arena_used_;
+            float* gu_gate = alloc_f32((size_t)total * I);
+            float* gu_up = alloc_f32((size_t)total * I);
+            cuda::moe_gate_up_dedup(gu_items, n_unique, x_batch, D_, gu_gate, gu_up, I,
+                                    kt_gu, nt_gu, exl3_ws_, 0);
+            cuda::silu_mul_half(gu_gate, gu_up, gu_gate, total * I);
+            cuda::moe_down_dedup(dn_items, n_unique, gu_gate, I, dy_all, H,
+                                 kt_d, nt_d, exl3_ws_, 0);
+            arena_used_ = saved_a;
         };
         // Hit + zero-copy experts first (shared expert runs on the dense path while the route is
         // read back), overlapping prefetch/promotion of disk misses.
         run_set(hit_e);
-        if (!disk_pos.empty()) {
-            std::vector<int32_t> dsel(disk_pos.size());
-            for (size_t i = 0; i < disk_pos.size(); ++i)
-                dsel[i] = verify_sel_pin_[(size_t)disk_pos[i]];
+        if (!disk_unique.empty()) {
+            std::vector<int32_t> dsel(disk_unique.size());
+            for (size_t i = 0; i < disk_unique.size(); ++i) dsel[i] = disk_unique[i];
             prefetch_experts_host_decode(layer_idx, dsel.data(), (int)dsel.size());
-            for (int e : disk_pos) {
-                const int expert = verify_sel_pin_[(size_t)e];
+            for (int expert : disk_unique) {
                 const int midx = layer_idx * E + expert;
-                if (admitted_v(midx)) {
-                    bases_v[(size_t)e] = demote_v ? promote_expert_demote(layer_idx, expert)
-                                                  : expert_slot_base(layer_idx, expert);
-                } else {
-                    bases_v[(size_t)e] = decode_expert_ptr(layer_idx, expert);
-                }
+                const bool allow_p = !no_draft_promote || is_row0[expert];
+                uint8_t* b = (allow_p && admitted_v(midx))
+                    ? (demote_v ? promote_expert_demote(layer_idx, expert)
+                                : expert_slot_base(layer_idx, expert))
+                    : decode_expert_ptr(layer_idx, expert);
+                exp_base_cache[(size_t)expert] = b;
+            }
+            for (int e : disk_pos) {
+                bases_v[(size_t)e] = exp_base_cache[(size_t)verify_sel_pin_[(size_t)e]];
                 miss_e.push_back(e);
             }
         }
         if (!miss_e.empty()) {
             if (!use_zc) {
-                std::vector<int32_t> msel(miss_e.size());
-                for (size_t i = 0; i < miss_e.size(); ++i)
-                    msel[i] = verify_sel_pin_[(size_t)miss_e[i]];
+                std::vector<int32_t> msel;
+                msel.reserve(miss_e.size());
+                std::vector<uint8_t> seen((size_t)E, 0);
+                for (int e : miss_e) {
+                    const int ex = verify_sel_pin_[(size_t)e];
+                    if (!seen[(size_t)ex]) { seen[(size_t)ex] = 1; msel.push_back(ex); }
+                }
                 if (!in_prefill_) prefetch_experts_host_decode(layer_idx, msel.data(), (int)msel.size());
+                for (int ex : msel) exp_base_cache[(size_t)ex] = expert_slot_base(layer_idx, ex);
                 for (int e : miss_e)
-                    bases_v[(size_t)e] = expert_slot_base(layer_idx, verify_sel_pin_[(size_t)e]);
+                    bases_v[(size_t)e] = exp_base_cache[(size_t)verify_sel_pin_[(size_t)e]];
             }
             finish_expert_copies(layer_idx);
             run_set(miss_e);
@@ -3541,7 +3608,7 @@ void GpuModel::gemv_exl3_dense_rows(const Exl3Ref& r, const std::string& section
                                     int m, float* y, bool round_out) {
     if (!r.valid) throw std::runtime_error("invalid EXL3 ref");
     const int n_in = r.kt * 16, n_out = r.nt * 16;
-    if (m < 8) {
+    if (m <= 8) {
         if (m >= 2 && !exl3_multi_ws_) {
             exl3_multi_ws_bytes_ = cuda::exl3_gemv_workspace_bytes(8192, 8192, 8);
             cuda_ok(cudaMalloc(&exl3_multi_ws_, exl3_multi_ws_bytes_), "cudaMalloc exl3 multi ws");
@@ -5651,6 +5718,17 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                          S, embed_uniq_count, te_prep, te_cpu, te_h2d, te_gpu, pnow() - temb0);
         }
         tp_emball += pnow() - temb0;
+        int df_cap_s0 = S, df_cap_n = 0;
+        std::vector<uint16_t> df_pf_taps_bf16;
+        if (dflash2_.loaded() && S > 0) {
+            const int64_t win = dflash2_.cfg().sliding_window;
+            const int64_t tail_start = std::max<int64_t>(0, (int64_t)tokens.size() - win);
+            df_cap_s0 = (int)std::max<int64_t>(0, tail_start - (int64_t)off);
+            if (df_cap_s0 < S) {
+                df_cap_n = S - df_cap_s0;
+                df_pf_taps_bf16.resize((size_t)df_cap_n * (size_t)dflash2_.tap_ld());
+            }
+        }
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {
             const LayerWeights& lw = W_.layers[i];
             if (i == 1 && W_.has_ple && S > 0 && ple_pf) {
@@ -5774,6 +5852,21 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 arena_used_ = attn_keep_end;
                 psync(); double th0p = pnow();
                 hc_mix_prefill(lw.attn_hc, batch_streams, true, post_all, mixed_all, batch_tokens);
+                if (df_cap_n > 0) {
+                    const int dslot = dflash2_tap_slot(i);
+                    if (dslot >= 0) {
+                        const int ov0 = std::max(bsub, df_cap_s0);
+                        const int ov1 = std::min(bsub + batch_tokens, df_cap_s0 + df_cap_n);
+                        if (ov1 > ov0) {
+                            const int tld = dflash2_.tap_ld();
+                            dflash2_.copy_tap_rows_bf16_to_host(
+                                mixed_all + (size_t)(ov0 - bsub) * D_,
+                                df_pf_taps_bf16.data() + (size_t)(ov0 - df_cap_s0) * tld +
+                                    (size_t)dslot * D_,
+                                tld, ov1 - ov0, D_, 0);
+                        }
+                    }
+                }
                 psync(); tp_hc += pnow() - th0p;
                 arena_used_ = attn_keep_end;
                 float* attn_out_batch = alloc_f32((size_t)batch_tokens * D_);
@@ -5941,6 +6034,11 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         if (mtp_spec_) {
             arena_used_ = persist_end;
             mtp_prepare_prompt_superchunk(tokens.data() + off, streams, S, pos_chunk0);
+        }
+        if (dflash2_.loaded() && df_cap_n > 0) {
+            dflash2_.commit_context_bf16_host(df_pf_taps_bf16.data(), pos_chunk0 + df_cap_s0,
+                                              df_cap_n, 0);
+            std::vector<uint16_t>().swap(df_pf_taps_bf16);
         }
         arena_used_ = 0;
         cache_len_ += S;
@@ -6282,6 +6380,14 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
         sync_if_prof(); double thc0 = pnow();
         ev_mark("hc");
         hc_mix_gpu(lw.attn_hc, streams, true, post, mixed);
+        if (dflash2_.loaded()) {
+            const int dslot = dflash2_tap_slot(i);
+            if (dslot >= 0) {
+                cuda_ok(cudaMemcpyAsync(df_ver_taps_dev_ + (size_t)dslot * D_, mixed,
+                                        (size_t)D_ * sizeof(float), cudaMemcpyDeviceToDevice, 0),
+                        "dflash2 fwd tap");
+            }
+        }
         sync_if_prof(); t_hc += pnow() - thc0;
         ev_mark("hc");
         if (lt) {
@@ -6407,6 +6513,7 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
                      (long long)pos, t_ple, t_hc, t_gdn, t_qsa, t_moe, t_apply, t_head, exp_load_s_);
     }
     flush_kv_disk();
+    if (dflash2_.loaded()) dflash2_.commit_context(df_ver_taps_dev_, pos, 1, 0);
     cache_len_ = pos + 1;
     return res;
 }
@@ -6980,6 +7087,17 @@ void GpuModel::forward_verify_greedy(const std::vector<int64_t>& tokens,
         float* post = alloc_f32((size_t)m * H_);
         float* mixed = alloc_f32((size_t)m * D_);
         hc_mix_verify(lw.attn_hc, streams, m, true, post, mixed);
+        if (dflash2_.loaded()) {
+            const int dslot = dflash2_tap_slot(i);
+            if (dslot >= 0) {
+                const int tld = dflash2_.tap_ld();
+                cuda_ok(cudaMemcpy2DAsync(df_ver_taps_dev_ + (size_t)dslot * D_,
+                                          (size_t)tld * sizeof(float), mixed,
+                                          (size_t)D_ * sizeof(float), (size_t)D_ * sizeof(float),
+                                          (size_t)m, cudaMemcpyDeviceToDevice, 0),
+                        "dflash2 ver tap");
+            }
+        }
         { double t = vmark(); vt_hc += t - vtp; vtp = t; }
         float* attn_out = alloc_f32((size_t)m * D_);
         double vt_attn0 = vmark(); vtp = vt_attn0;
@@ -7571,6 +7689,70 @@ SpecRoundOutput GpuModel::forward_spec_greedy_round(int64_t pending_token, int d
         mtp_prepare_kv_batch(vtokens.data() + 1, verify_hidden_dev_, K + 1, accepted, false);
     }
     mtp_len_ = K + k;
+    const auto t3 = std::chrono::steady_clock::now();
+    out.draft_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    out.verify_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    out.repair_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    return out;
+}
+
+SpecRoundOutput GpuModel::forward_dflash2_greedy_round(int64_t pending_token, int draft_w) {
+    if (!dflash2_.loaded()) throw std::runtime_error("DFlash2 drafter not enabled");
+    const int max_w = std::min(dflash2_.max_draft_w(), max_verify_rows_ - 1);
+    if (draft_w < 1 || draft_w > max_w)
+        throw std::runtime_error("DFlash2 draft width out of range");
+    const int64_t K = cache_len_;
+    if (dflash2_.ctx_len() != K)
+        throw std::runtime_error("DFlash2 state desynchronized (ctx_len != cache_len)");
+    SpecRoundOutput out;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<float> anchor_emb = W_.embed_row(pending_token);
+    std::vector<int32_t> drafts((size_t)draft_w);
+    dflash2_.draft_block((int32_t)pending_token, anchor_emb.data(), df_mask_emb_host_.data(),
+                         K, draft_w,
+                         [&](const float* x_last, int m, float* logits_dev) {
+                             gemv_exl3_dense_rows(W_.lm_head, "lm_head", x_last, m, logits_dev,
+                                                  false);
+                         },
+                         drafts.data(), 0);
+    const auto t1 = std::chrono::steady_clock::now();
+    std::vector<int64_t> vtokens((size_t)draft_w + 1);
+    vtokens[0] = pending_token;
+    for (int w = 0; w < draft_w; ++w) vtokens[(size_t)w + 1] = drafts[(size_t)w];
+    std::vector<int32_t> varg;
+    forward_verify_greedy(vtokens, varg);
+    const auto t2 = std::chrono::steady_clock::now();
+    int accepted = 0;
+    while (accepted < draft_w && drafts[(size_t)accepted] == varg[(size_t)accepted]) ++accepted;
+    const int k = accepted + 1;
+    if ((trace_writer_.enabled() || forecaster_.loaded()) &&
+        trace_ver_rows_ == (int)vtokens.size() && k >= 1 && k <= trace_ver_rows_) {
+        if (trace_writer_.enabled()) {
+            const uint16_t* h = trace_ver_hidden_.data() + (size_t)(k - 1) * (size_t)D_;
+            trace_writer_.write_record((int32_t)trace_ver_rows_, (int32_t)k, trace_new_req_, h,
+                                       trace_ver_sel_.data(), trace_ver_rw_.data());
+            trace_new_req_ = false;
+        }
+        if (forecaster_.loaded()) {
+            const float* h = trace_hidden_f32_.data() + (size_t)(k - 1) * (size_t)D_;
+            forecaster_.submit_window(trace_ver_sel_.data(), nullptr, trace_ver_rows_,
+                                      W_.cfg.num_experts_per_tok, h, false);
+            forecast_swap_step();
+        }
+        trace_ver_rows_ = 0;
+    }
+    const int next_tok = varg[(size_t)accepted];
+    out.tokens.reserve((size_t)k);
+    for (int i = 0; i < accepted; ++i) out.tokens.push_back(drafts[(size_t)i]);
+    out.tokens.push_back(next_tok);
+    out.accepted = accepted;
+    out.drafted = draft_w;
+    if (k < (int)vtokens.size()) {
+        int64_t saved_ids[2] = {ple_ids_before_verify_[0], ple_ids_before_verify_[1]};
+        replay_target_state(k, vtokens.data(), saved_ids);
+    }
+    cache_len_ = K + k;
+    dflash2_.commit_context(df_ver_taps_dev_, K, k, 0);
     const auto t3 = std::chrono::steady_clock::now();
     out.draft_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     out.verify_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();

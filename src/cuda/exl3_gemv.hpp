@@ -148,4 +148,32 @@ void moe_gate_up_grouped_multi(const MoeGateUpExpert* experts, const float* cons
 void moe_down_grouped(const MoeDownExpert* experts, int n_experts, int kt, int nt, int ksplit,
                       void* workspace, cudaStream_t stream);
 
+// Deduplicated grouped K=4 MoE verify kernels: read each unique expert's weights once for all
+// assigned rows (1..8 per unique expert), preserving exact per-row accumulation order.
+struct MoeDedupGuItem {
+    const uint16_t* gate_trellis;
+    const void* gate_suh;
+    const void* gate_svh;
+    const uint16_t* up_trellis;
+    const void* up_suh;
+    const void* up_svh;
+    int n_rows;
+    int tok_rows[8];   // index into x_base (stride x_stride)
+    int out_slots[8];  // index into gate_out/up_out (stride out_stride)
+};
+struct MoeDedupDownItem {
+    const uint16_t* down_trellis;
+    const void* down_suh;
+    const void* down_svh;
+    int n_rows;
+    int in_slots[8];   // index into x_base (stride x_stride)
+    int out_slots[8];  // index into y_base (stride y_stride)
+};
+void moe_gate_up_dedup(const MoeDedupGuItem* items, int n_unique, const float* x_base,
+                       int x_stride, float* gate_out, float* up_out, int out_stride,
+                       int kt, int nt, void* workspace, cudaStream_t stream);
+void moe_down_dedup(const MoeDedupDownItem* items, int n_unique, const float* x_base,
+                    int x_stride, float* y_base, int y_stride, int kt, int nt,
+                    void* workspace, cudaStream_t stream);
+
 }  // namespace xxq::cuda

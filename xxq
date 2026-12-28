@@ -179,6 +179,10 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--gpu-kv-tokens", type=int, default=-1)
     ap.add_argument("--mtp", nargs="?", const=1, type=int, default=1,
                     help="greedy MTP draft width (default 1; pass --mtp 0 to disable)")
+    ap.add_argument("--dflash2", default=os.environ.get("XXQ_DFLASH2", ""),
+                    help="DFlash2 drafter dir or model.safetensors (replaces MTP; also XXQ_DFLASH2)")
+    ap.add_argument("--draft-w", type=int, default=0,
+                    help="DFlash2 max draft width 1..7 (default 3 when --dflash2 is set; also XXQ_DRAFT_W)")
     ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
                     help="enable the built-in Qwen4 vision tower (--no-vision for text only)")
     try:
@@ -227,6 +231,10 @@ def cmd_serve(argv: list[str]) -> int:
     if a.gpu_kv_tokens >= 0:
         args += ["--gpu-kv-tokens", str(a.gpu_kv_tokens)]
     args += ["--mtp", str(max(0, int(a.mtp)))]
+    if a.dflash2:
+        args += ["--dflash2", str(Path(a.dflash2).expanduser().resolve())]
+        if a.draft_w > 0:
+            args += ["--draft-w", str(max(1, min(7, int(a.draft_w))))]
     args += ["--vision" if a.vision else "--no-vision"]
     vision_max_pixels = max(65536, min(16 * 1024 * 1024, int(a.vision_max_pixels)))
     args += ["--vision-max-pixels", str(vision_max_pixels)]

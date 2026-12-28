@@ -568,6 +568,161 @@ void moe_down_kernel(MoeDownArgs a, float* partials, int* counters) {
                            matrix, cb, blockIdx.y, partials, counters, smem);
 }
 
+// Deduplicated K=4 expert body: reads each unique expert's trellis once and applies it to rc <= 8
+// assigned rows, preserving the exact per-row kl accumulation order.
+struct MoeDedupGuArgs {
+    const uint32_t* tr[32];
+    const __half* suh[32];
+    const __half* svh[32];
+    uint8_t row_off[16];
+    uint8_t row_cnt[16];
+    uint8_t tok_row[64];
+    uint8_t out_slot[64];
+    const float* x_base;
+    float* gate_out;
+    float* up_out;
+    int kt, nt, ksplit, blocks_n, x_stride, out_stride;
+};
+
+struct MoeDedupDownArgs {
+    const uint32_t* tr[32];
+    const __half* suh[32];
+    const __half* svh[32];
+    uint8_t row_off[32];
+    uint8_t row_cnt[32];
+    uint8_t in_slot[64];
+    uint8_t out_slot[64];
+    const float* x_base;
+    float* y_base;
+    int kt, nt, ksplit, blocks_n, x_stride, y_stride;
+};
+
+template <bool ROUND_OUT>
+__device__ __forceinline__ void grouped_k4_dedup_body(
+    const uint32_t* trellis, const __half* suh, const __half* svh,
+    const float* x_base, int x_stride, float* y_base, int y_stride,
+    const uint8_t* in_idx, const uint8_t* out_idx, int ro, int rc, int p_base,
+    int kt, int nt, int ksplit, int cb, int slice,
+    float* partials, int* counters, uint8_t* smem) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tile_local = tid >> 3;
+    const int lane8 = tid & 7;
+    const int group = tile_local >> 3;
+    const int tile_in_group = tile_local & 7;
+    const int tile_global = cb * 32 + tile_local;
+    const int kt0 = (kt * slice) / ksplit;
+    const int kt1 = (kt * (slice + 1)) / ksplit;
+    const int nk = kt1 - kt0;
+    const int n_out = nt * 16;
+    const int col_base = cb * 512;
+
+    float* sact = reinterpret_cast<float*>(smem);
+    float* sh_pre = sact + rc * nk * 16;
+    for (int r = 0; r < rc; ++r) {
+        stage_activations_fused<8>(x_base + (size_t)in_idx[ro + r] * x_stride, suh,
+                                   kt0, nk, warp, lane, sact + r * nk * 16);
+    }
+    __syncthreads();
+
+    const int lane32 = tid & 31;
+    const int prev_lane = (lane32 & ~7) | ((lane32 + 7) & 7);
+    float a0[8], a1[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
+
+    const uint32_t* p = trellis + ((size_t)kt0 * nt + tile_global) * 32 + lane8 * 4;
+    const size_t kt_stride = (size_t)nt * 32;
+    uint4 v_next = (nk > 0) ? load_u4_tr(p) : make_uint4(0, 0, 0, 0);
+    for (int kl = 0; kl < nk; ++kl) {
+        const uint4 v = v_next;
+        if (kl + 1 < nk)
+            v_next = load_u4_tr(p + (size_t)(kl + 1) * kt_stride);
+        uint32_t w[4] = {v.x, v.y, v.z, v.w};
+        uint32_t prevw = __shfl_sync(0xffffffffu, v.w, prev_lane);
+        for (int r = 0; r < rc; ++r)
+            accum_kt<4>(w, prevw, sact + (r * nk + kl) * 16, a0[r], a1[r]);
+    }
+
+    const int local_col0 = group * 128 + tile_in_group * 16 + lane8;
+    if (ksplit == 1) {
+        for (int r = 0; r < rc; ++r) {
+            sh_pre[local_col0] = a0[r];
+            sh_pre[local_col0 + 8] = a1[r];
+            __syncthreads();
+            if (warp < 4)
+                finish_h128_block<ROUND_OUT>(sh_pre + warp * 128, svh + col_base,
+                                             y_base + (size_t)out_idx[ro + r] * y_stride + col_base,
+                                             warp * 128, lane);
+            if (r + 1 < rc) __syncthreads();
+        }
+        return;
+    }
+    const int gcol = col_base + local_col0;
+    for (int r = 0; r < rc; ++r) {
+        float* prow = partials + (size_t)(p_base + r) * (size_t)ksplit * (size_t)n_out;
+        prow[(size_t)slice * n_out + gcol] = a0[r];
+        prow[(size_t)slice * n_out + gcol + 8] = a1[r];
+    }
+    __threadfence();
+    __syncthreads();
+    int* sflag = reinterpret_cast<int*>(smem);
+    int* ctr = counters + blockIdx.x;
+    if (tid == 0) {
+        int old = atomicAdd(ctr, 1);
+        if (old == ksplit - 1) { *ctr = 0; *sflag = 1; }
+        else *sflag = 0;
+    }
+    __syncthreads();
+    if (*sflag == 0) return;
+    for (int r = 0; r < rc; ++r) {
+        float* prow = partials + (size_t)(p_base + r) * (size_t)ksplit * (size_t)n_out;
+        for (int c = tid; c < 512; c += 256) {
+            float s = 0.0f;
+            for (int sl = 0; sl < ksplit; ++sl)
+                s += __ldcg(prow + (size_t)sl * n_out + col_base + c);
+            sh_pre[c] = s;
+        }
+        __syncthreads();
+        if (warp < 4)
+            finish_h128_block<ROUND_OUT>(sh_pre + warp * 128, svh + col_base,
+                                         y_base + (size_t)out_idx[ro + r] * y_stride + col_base,
+                                         warp * 128, lane);
+        if (r + 1 < rc) __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256)
+void moe_gate_up_dedup_kernel(MoeDedupGuArgs a, float* partials, int* counters) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int matrix = blockIdx.x / a.blocks_n;
+    const int cb = blockIdx.x % a.blocks_n;
+    const int u = matrix >> 1;
+    const int proj = matrix & 1;
+    const int ro = a.row_off[u];
+    const int rc = a.row_cnt[u];
+    grouped_k4_dedup_body<true>(
+        a.tr[matrix], a.suh[matrix], a.svh[matrix],
+        a.x_base, a.x_stride, proj ? a.up_out : a.gate_out, a.out_stride,
+        a.tok_row, a.out_slot, ro, rc, 2 * ro + proj * rc,
+        a.kt, a.nt, a.ksplit, cb, blockIdx.y, partials, counters, smem);
+}
+
+__global__ __launch_bounds__(256)
+void moe_down_dedup_kernel(MoeDedupDownArgs a, float* partials, int* counters) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    const int u = blockIdx.x / a.blocks_n;
+    const int cb = blockIdx.x % a.blocks_n;
+    const int ro = a.row_off[u];
+    const int rc = a.row_cnt[u];
+    grouped_k4_dedup_body<false>(
+        a.tr[u], a.suh[u], a.svh[u],
+        a.x_base, a.x_stride, a.y_base, a.y_stride,
+        a.in_slot, a.out_slot, ro, rc, ro,
+        a.kt, a.nt, a.ksplit, cb, blockIdx.y, partials, counters, smem);
+}
+
 
 
 // ---------------------------------------------------------------------------------------------
@@ -1467,25 +1622,40 @@ bool launch_multi_impl(const uint16_t* trellis, const void* suh, const void* svh
     const size_t w_bytes = (K == 4 || K == 5 || K == 6) ? 0
         : (size_t)kStagingKt * (kTilesPerGroup * GROUPS) * (8 * K) * sizeof(uint32_t);
     const size_t smem = act_bytes + pre_bytes + w_bytes + 16;
-    if (smem > 48 * 1024) return false;
+    auto maybe_optin = [](const void* fn, size_t need) -> bool {
+        if (need <= 48 * 1024) return true;
+        static size_t max_optin = []() -> size_t {
+            int dev = 0, val = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return 48 * 1024;
+            if (cudaDeviceGetAttribute(&val, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
+                return 48 * 1024;
+            return (size_t)val;
+        }();
+        if (need > max_optin) return false;
+        return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)need) == cudaSuccess;
+    };
     prep_x_kernel<<<dim3(n_in / 128, m, 1), 128, 0, stream>>>(
         x, ldx, reinterpret_cast<const __half*>(suh), n_in, xh, m);
     dim3 grid(blocks_n, ksplit, 1);
     if (m == 2) {
         if (ksplit == 1) {
+            if (!maybe_optin((const void*)exl3_gemv_m2_kernel<K, GROUPS, false>, smem)) return false;
             exl3_gemv_m2_kernel<K, GROUPS, false><<<grid, kThreadsPerGroup * GROUPS, smem, stream>>>(
                 reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(svh_half),
                 kt, nt, ksplit, xh, y, ldy, partials, counters);
         } else {
+            if (!maybe_optin((const void*)exl3_gemv_m2_kernel<K, GROUPS, true>, smem)) return false;
             exl3_gemv_m2_kernel<K, GROUPS, true><<<grid, kThreadsPerGroup * GROUPS, smem, stream>>>(
                 reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(svh_half),
                 kt, nt, ksplit, xh, y, ldy, partials, counters);
         }
     } else if (ksplit == 1) {
+        if (!maybe_optin((const void*)exl3_gemv_multi_kernel<K, GROUPS, false>, smem)) return false;
         exl3_gemv_multi_kernel<K, GROUPS, false><<<grid, kThreadsPerGroup * GROUPS, smem, stream>>>(
             reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(svh_half),
             kt, nt, ksplit, xh, y, ldy, m, partials, counters);
     } else {
+        if (!maybe_optin((const void*)exl3_gemv_multi_kernel<K, GROUPS, true>, smem)) return false;
         exl3_gemv_multi_kernel<K, GROUPS, true><<<grid, kThreadsPerGroup * GROUPS, smem, stream>>>(
             reinterpret_cast<const uint32_t*>(trellis), reinterpret_cast<const __half*>(svh_half),
             kt, nt, ksplit, xh, y, ldy, m, partials, counters);
@@ -2182,6 +2352,116 @@ void moe_down_grouped(const MoeDownExpert* experts, int n_experts, int kt, int n
     moe_down_kernel<<<grid, 256, smem, stream>>>(a, partials, counters);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) throw std::runtime_error(std::string("moe_down launch: ") + cudaGetErrorString(err));
+}
+
+void moe_gate_up_dedup(const MoeDedupGuItem* items, int n_unique, const float* x_base,
+                       int x_stride, float* gate_out, float* up_out, int out_stride,
+                       int kt, int nt, void* workspace, cudaStream_t stream) {
+    if (n_unique <= 0) return;
+    if (nt % 32 != 0 || kt % 8 != 0) throw std::runtime_error("moe_gate_up_dedup: shape");
+    float* partials = nullptr;
+    int* counters = nullptr;
+    grouped_workspace(workspace, 1, partials, counters);
+    const int n_out = nt * 16;
+    const int blocks_n = nt / 32;
+    int idx = 0;
+    while (idx < n_unique) {
+        MoeDedupGuArgs a{};
+        a.x_base = x_base;
+        a.gate_out = gate_out;
+        a.up_out = up_out;
+        a.kt = kt; a.nt = nt; a.blocks_n = blocks_n;
+        a.x_stride = x_stride; a.out_stride = out_stride;
+        int nu = 0, nr = 0, max_rc = 1;
+        while (idx < n_unique && nu < 16) {
+            const auto& it = items[idx];
+            if (it.n_rows < 1 || it.n_rows > 8) throw std::runtime_error("moe_gate_up_dedup: n_rows");
+            if (nr + it.n_rows > 64) break;
+            a.tr[2 * nu] = reinterpret_cast<const uint32_t*>(it.gate_trellis);
+            a.suh[2 * nu] = reinterpret_cast<const __half*>(it.gate_suh);
+            a.svh[2 * nu] = reinterpret_cast<const __half*>(it.gate_svh);
+            a.tr[2 * nu + 1] = reinterpret_cast<const uint32_t*>(it.up_trellis);
+            a.suh[2 * nu + 1] = reinterpret_cast<const __half*>(it.up_suh);
+            a.svh[2 * nu + 1] = reinterpret_cast<const __half*>(it.up_svh);
+            a.row_off[nu] = (uint8_t)nr;
+            a.row_cnt[nu] = (uint8_t)it.n_rows;
+            if (it.n_rows > max_rc) max_rc = it.n_rows;
+            for (int r = 0; r < it.n_rows; ++r) {
+                a.tok_row[nr + r] = (uint8_t)it.tok_rows[r];
+                a.out_slot[nr + r] = (uint8_t)it.out_slots[r];
+            }
+            nr += it.n_rows;
+            nu++;
+            idx++;
+        }
+        int ksplit = 1;
+        for (int ks : {8, 4, 2, 1}) {
+            if ((kt / 8) % ks == 0 && (size_t)2 * nr * ks * n_out <= kGemmMaxPartialFloats) {
+                ksplit = ks;
+                break;
+            }
+        }
+        a.ksplit = ksplit;
+        const int nk = kt / ksplit;
+        const size_t smem = (size_t)max_rc * nk * 16 * sizeof(float) + 512 * sizeof(float) + 16;
+        dim3 grid(nu * 2 * blocks_n, ksplit, 1);
+        moe_gate_up_dedup_kernel<<<grid, 256, smem, stream>>>(a, partials, counters);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) throw std::runtime_error(std::string("moe_gate_up_dedup: ") + cudaGetErrorString(err));
+    }
+}
+
+void moe_down_dedup(const MoeDedupDownItem* items, int n_unique, const float* x_base,
+                    int x_stride, float* y_base, int y_stride, int kt, int nt,
+                    void* workspace, cudaStream_t stream) {
+    if (n_unique <= 0) return;
+    if (nt % 32 != 0 || kt % 8 != 0) throw std::runtime_error("moe_down_dedup: shape");
+    float* partials = nullptr;
+    int* counters = nullptr;
+    grouped_workspace(workspace, 1, partials, counters);
+    const int n_out = nt * 16;
+    const int blocks_n = nt / 32;
+    int idx = 0;
+    while (idx < n_unique) {
+        MoeDedupDownArgs a{};
+        a.x_base = x_base;
+        a.y_base = y_base;
+        a.kt = kt; a.nt = nt; a.blocks_n = blocks_n;
+        a.x_stride = x_stride; a.y_stride = y_stride;
+        int nu = 0, nr = 0, max_rc = 1;
+        while (idx < n_unique && nu < 32) {
+            const auto& it = items[idx];
+            if (it.n_rows < 1 || it.n_rows > 8) throw std::runtime_error("moe_down_dedup: n_rows");
+            if (nr + it.n_rows > 64) break;
+            a.tr[nu] = reinterpret_cast<const uint32_t*>(it.down_trellis);
+            a.suh[nu] = reinterpret_cast<const __half*>(it.down_suh);
+            a.svh[nu] = reinterpret_cast<const __half*>(it.down_svh);
+            a.row_off[nu] = (uint8_t)nr;
+            a.row_cnt[nu] = (uint8_t)it.n_rows;
+            if (it.n_rows > max_rc) max_rc = it.n_rows;
+            for (int r = 0; r < it.n_rows; ++r) {
+                a.in_slot[nr + r] = (uint8_t)it.in_slots[r];
+                a.out_slot[nr + r] = (uint8_t)it.out_slots[r];
+            }
+            nr += it.n_rows;
+            nu++;
+            idx++;
+        }
+        int ksplit = 1;
+        for (int ks : {4, 2, 1}) {
+            if ((kt / 8) % ks == 0 && (size_t)nr * ks * n_out <= kGemmMaxPartialFloats) {
+                ksplit = ks;
+                break;
+            }
+        }
+        a.ksplit = ksplit;
+        const int nk = kt / ksplit;
+        const size_t smem = (size_t)max_rc * nk * 16 * sizeof(float) + 512 * sizeof(float) + 16;
+        dim3 grid(nu * blocks_n, ksplit, 1);
+        moe_down_dedup_kernel<<<grid, 256, smem, stream>>>(a, partials, counters);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) throw std::runtime_error(std::string("moe_down_dedup: ") + cudaGetErrorString(err));
+    }
 }
 
 void exl3_gemv_rows(const uint16_t* trellis, const void* suh_half, const void* svh_half,

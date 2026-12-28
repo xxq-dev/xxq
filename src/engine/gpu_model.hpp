@@ -15,6 +15,7 @@
 #include "../model/weights.hpp"
 #include "kv_disk.hpp"
 #include "expert_forecast.hpp"
+#include "dflash2.hpp"
 
 namespace xxq {
 namespace vision { struct EncodedImage; }
@@ -71,6 +72,8 @@ public:
     bool kv_q8_enabled() const { return kv_q8_; }
     bool mtp_probe_enabled() const { return mtp_probe_; }
     bool mtp_spec_enabled() const { return mtp_spec_; }
+    bool dflash2_enabled() const { return dflash2_.loaded(); }
+    int dflash2_max_draft_w() const { return dflash2_.loaded() ? dflash2_.max_draft_w() : 0; }
     int64_t mtp_length() const { return mtp_len_; }
     std::vector<float> mtp_get_last_trunk_hidden();
     std::vector<float> mtp_probe_forward(int64_t token, int64_t pos,
@@ -80,6 +83,8 @@ public:
     // them in one batched target forward, repairs state to the accepted prefix, and returns the
     // emitted tokens (accepted drafts + correction/bonus). Requires MTP speculative mode.
     SpecRoundOutput forward_spec_greedy_round(int64_t pending_token, int draft_w);
+    // Same exact greedy speculative contract using the DFlash2 block-diffusion drafter.
+    SpecRoundOutput forward_dflash2_greedy_round(int64_t pending_token, int draft_w);
     // Diagnostic/qualified batch verification path (commits all tokens without rollback).
     void commit_verify_greedy(const std::vector<int64_t>& tokens, std::vector<int32_t>& argmax_out);
     int expert_cache_entries() const { return exp_loaded_; }
@@ -519,6 +524,17 @@ private:
     bool fc_swap_pending_ = false;
     cudaEvent_t fc_swap_ev_ = nullptr;
     std::vector<int> fc_pin_slots_;
+
+    // Optional DFlash2 block-diffusion speculative drafter (--dflash2 / XXQ_DFLASH2).
+    DFlash2Drafter dflash2_;
+    std::vector<int> df_tap_next_layer_;
+    float* df_ver_taps_dev_ = nullptr;
+    std::vector<float> df_mask_emb_host_;
+    int dflash2_tap_slot(int layer_idx) const {
+        for (size_t k = 0; k < df_tap_next_layer_.size(); ++k)
+            if (df_tap_next_layer_[k] == layer_idx) return (int)k;
+        return -1;
+    }
 };
 
 }  // namespace xxq
