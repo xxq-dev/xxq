@@ -5709,7 +5709,14 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         std::fill(prefill_admit_done_.begin(), prefill_admit_done_.end(), (uint8_t)0);
         prefill_admit_n_ = 0;
     }
-    auto prefill_temp_need = [](size_t chunk_s) -> size_t {
+    static const bool small_pf_keep_lmhead = env_flag("XXQ_SMALL_PF_KEEP_LMHEAD", true);
+    auto prefill_temp_need = [&](size_t chunk_s) -> size_t {
+        if (small_pf_keep_lmhead && chunk_s <= 128) {
+            const size_t attn = chunk_s * 60196u + (2u << 20);
+            const size_t moe = chunk_s * 27941u + (2u << 20);
+            const size_t ple = chunk_s * 6148u + (1u << 20);
+            return std::max(std::max(attn, moe), ple);
+        }
         const size_t b = std::min<size_t>(chunk_s, 8192);
         const size_t attn = b * 8196u + std::min<size_t>(chunk_s, 4096) * 30000u + (8u << 20);
         const size_t moe = b * 27941u + (6u << 20);
@@ -5863,9 +5870,13 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         const size_t max_pos = (size_t)(cache_len_ + (int64_t)total_new);
         const size_t pref_bytes = max_pos * kv_token_bytes();
         const size_t est_stream = std::min<size_t>((size_t)kSuperShort, total_new);
-        const size_t min_temp =
+        const bool fits_existing_arena =
+            small_pf_keep_lmhead && total_new <= 128 &&
+            (total_new * (size_t)H_ * (size_t)D_ + temp_need_floats) <= arena_floats_;
+        const size_t min_temp = fits_existing_arena ? 0 :
             (est_stream * (size_t)H_ * (size_t)D_ + temp_need_floats) * sizeof(float);
-        const size_t need_pref = pref_bytes + min_temp + (100ull << 20);
+        const size_t plan_margin = fits_existing_arena ? (24ull << 20) : (100ull << 20);
+        const size_t need_pref = pref_bytes + min_temp + plan_margin;
         const size_t freed_experts = (exp_slots_ > 256)
             ? (size_t)(exp_slots_ - 256) * (size_t)exp_record_size_ : 0;
         if (long_only) {
