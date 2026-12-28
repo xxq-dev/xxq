@@ -2561,71 +2561,67 @@ void hc_up_mixed_multi_kernel(const uint16_t* __restrict__ w_up,
     const int d = blockIdx.x * (blockDim.x >> 5) + (tid >> 5);
     if (d >= D) return;
     const int vecs = rank >> 3;
-    // Handle up to 8 rows per warp in chunks of 2 to keep register pressure low.
-    for (int r0 = 0; r0 < m; r0 += 2) {
-        const int nr = (m - r0 < 2) ? (m - r0) : 2;
-        float acc[2][HVAL];
+    // Read w_up strictly once across all m<=8 rows by looping h outside r (bit-identical FMA order).
+    float sum[8];
 #pragma unroll
-        for (int r = 0; r < 2; ++r)
+    for (int r = 0; r < 8; ++r) sum[r] = 0.0f;
 #pragma unroll
-            for (int h = 0; h < HVAL; ++h) acc[r][h] = 0.0f;
+    for (int h = 0; h < HVAL; ++h) {
+        const uint4* wv = reinterpret_cast<const uint4*>(
+            w_up + (size_t)(h * D + d) * rank);
+        float acc[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
         for (int v = lane; v < vecs; v += 32) {
-            float xs[2][8];
+            const uint4 q = __ldg(wv + v);
+            const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
+            float wf[8];
 #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                if (r < nr) {
-                    const float4 xa = *reinterpret_cast<const float4*>(sh_dm + (r0 + r) * rank + v * 8);
-                    const float4 xb = *reinterpret_cast<const float4*>(sh_dm + (r0 + r) * rank + v * 8 + 4);
-                    xs[r][0] = xa.x; xs[r][1] = xa.y; xs[r][2] = xa.z; xs[r][3] = xa.w;
-                    xs[r][4] = xb.x; xs[r][5] = xb.y; xs[r][6] = xb.z; xs[r][7] = xb.w;
+            for (int i = 0; i < 4; ++i) {
+                if constexpr (BF16) {
+                    wf[2 * i] = bf16v((uint16_t)(bits[i] & 0xffffu));
+                    wf[2 * i + 1] = bf16v((uint16_t)(bits[i] >> 16));
+                } else {
+                    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits[i]));
+                    wf[2 * i] = f.x;
+                    wf[2 * i + 1] = f.y;
                 }
             }
 #pragma unroll
-            for (int h = 0; h < HVAL; ++h) {
-                const uint4* wv = reinterpret_cast<const uint4*>(
-                    w_up + (size_t)(h * D + d) * rank);
-                const uint4 q = __ldg(wv + v);
-                const uint32_t bits[4] = {q.x, q.y, q.z, q.w};
-                float wf[8];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    if constexpr (BF16) {
-                        wf[2 * i] = bf16v((uint16_t)(bits[i] & 0xffffu));
-                        wf[2 * i + 1] = bf16v((uint16_t)(bits[i] >> 16));
-                    } else {
-                        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits[i]));
-                        wf[2 * i] = f.x;
-                        wf[2 * i + 1] = f.y;
-                    }
-                }
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    if (r < nr) {
-#pragma unroll
-                        for (int i = 0; i < 8; ++i)
-                            acc[r][h] = __fmaf_rn(wf[i], xs[r][i], acc[r][h]);
-                    }
+            for (int r = 0; r < 8; ++r) {
+                if (r < m) {
+                    const float4 xa = *reinterpret_cast<const float4*>(sh_dm + r * rank + v * 8);
+                    const float4 xb = *reinterpret_cast<const float4*>(sh_dm + r * rank + v * 8 + 4);
+                    acc[r] = __fmaf_rn(wf[0], xa.x, acc[r]);
+                    acc[r] = __fmaf_rn(wf[1], xa.y, acc[r]);
+                    acc[r] = __fmaf_rn(wf[2], xa.z, acc[r]);
+                    acc[r] = __fmaf_rn(wf[3], xa.w, acc[r]);
+                    acc[r] = __fmaf_rn(wf[4], xb.x, acc[r]);
+                    acc[r] = __fmaf_rn(wf[5], xb.y, acc[r]);
+                    acc[r] = __fmaf_rn(wf[6], xb.z, acc[r]);
+                    acc[r] = __fmaf_rn(wf[7], xb.w, acc[r]);
                 }
             }
         }
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            if (r >= nr) continue;
-#pragma unroll
-            for (int h = 0; h < HVAL; ++h) {
+        for (int r = 0; r < 8; ++r) {
+            if (r < m) {
+                float a = acc[r];
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1)
-                    acc[r][h] += __shfl_down_sync(0xffffffffu, acc[r][h], off);
-            }
-            if (lane == 0) {
-                float sum = 0.0f;
-                const float* nr_base = normed + (size_t)(r0 + r) * (size_t)HVAL * D + d;
-#pragma unroll
-                for (int h = 0; h < HVAL; ++h)
-                    sum = fmaf(sigmoid_d(acc[r][h]), nr_base[(size_t)h * D], sum);
-                mixed[(size_t)(r0 + r) * D + d] = __half2float(__float2half_rn(sum / (float)HVAL));
+                    a += __shfl_down_sync(0xffffffffu, a, off);
+                if (lane == 0) {
+                    const float* nr_base = normed + (size_t)r * (size_t)HVAL * D + d;
+                    sum[r] = fmaf(sigmoid_d(a), nr_base[(size_t)h * D], sum[r]);
+                }
             }
         }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+            if (r < m)
+                mixed[(size_t)r * D + d] = __half2float(__float2half_rn(sum[r] / (float)HVAL));
     }
 }
 

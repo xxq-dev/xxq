@@ -886,8 +886,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         }
         const size_t kv_total = kv_.memory_bytes();
         const size_t init_kv = std::min<size_t>(kv_total, 512ull << 20) +
-                               (mtp_spec_ ? std::min<size_t>(mtp_kv_bytes_, 128ull << 20) : 0) +
-                               (dflash2_.loaded() ? dflash2_.host_bytes() : 0);
+                               (mtp_spec_ ? std::min<size_t>(mtp_kv_bytes_, 128ull << 20) : 0);
         ram_os_reserve_bytes_ = os_reserve;
         ram_init_kv_bytes_ = init_kv;
         const size_t slab_bytes = (size_t)kRamSlabSlots * (size_t)exp_record_size_;
