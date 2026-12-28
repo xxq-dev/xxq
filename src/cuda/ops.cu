@@ -153,6 +153,47 @@ __global__ void rms_norm_kernel(const float* __restrict__ x, const uint16_t* __r
     }
 }
 
+__global__ __launch_bounds__(256)
+void apply_and_rms_norm_kernel(float* __restrict__ streams,
+                               const float* __restrict__ post,
+                               const float* __restrict__ add_y,
+                               const uint16_t* __restrict__ w, int w_bf16,
+                               float* __restrict__ y, int H, int dim,
+                               float bias, float eps) {
+    const int row = blockIdx.x;
+    const int tok = row / H;
+    const int h = row - tok * H;
+    const float ph = post[row];
+    float* sr = streams + (size_t)row * dim;
+    const float* ar = add_y + (size_t)tok * dim;
+    const uint16_t* wr = w + (size_t)h * dim;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        const float sv = __fmaf_rn(ph, ar[d], sr[d]);
+        sr[d] = sv;
+        ss = __fmaf_rn(sv, sv, ss);
+    }
+    __shared__ float red[32];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    __shared__ float sh_rmf;
+    if (threadIdx.x == 0) {
+        const int nw = (blockDim.x + 31) >> 5;
+        float s = 0.0f;
+        for (int i = 0; i < nw; ++i) s += red[i];
+        sh_rmf = rsqrt_mean(s, (float)dim, eps);
+    }
+    __syncthreads();
+    const float rmf = sh_rmf;
+    float* yr = y + (size_t)row * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        const float wv = (w_bf16 ? bf16v(wr[d]) : f16v(wr[d])) + bias;
+        yr[d] = (sr[d] * rmf) * wv;
+    }
+}
+
 __global__ void gated_rms_norm_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                       const float* __restrict__ gate, float* __restrict__ y, int rows,
                                       int dim, float eps) {
@@ -1903,6 +1944,13 @@ void rms_norm(const float* x, const uint16_t* w, bool w_bf16, float* y, int rows
     rms_norm_kernel<<<rows, 256, 0, s>>>(x, w, w_bf16 ? 1 : 0, y, rows, dim, groups, bias, eps, order,
                                          round_half ? 1 : 0);
     check_cuda(cudaGetLastError(), "rms_norm");
+}
+void apply_and_rms_norm(float* streams, const float* post, const float* add_y,
+                        const uint16_t* w, bool w_bf16, float* y, int m, int H, int dim,
+                        float bias, float eps, cudaStream_t s) {
+    apply_and_rms_norm_kernel<<<m * H, 256, 0, s>>>(
+        streams, post, add_y, w, w_bf16 ? 1 : 0, y, H, dim, bias, eps);
+    check_cuda(cudaGetLastError(), "apply_and_rms_norm");
 }
 void gated_rms_norm_sigmoid(const float* x, const uint16_t* w_bf16, const float* gate, float* y,
                             int rows, int dim, float eps, cudaStream_t s) {

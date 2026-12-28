@@ -482,8 +482,10 @@ private:
     void ple_prefill(const float* ple_emb, int m, float* streams_batch,
                      float* normed_out = nullptr);
     void ple_prefill_exact(const float* ple_emb, int m, float* streams_batch, float* normed_out);
-    void hc_mix_verify(const HCWeights& hc, const float* streams_batch, int m, bool combine,
-                       float* post_batch, float* mixed_batch);
+    void hc_mix_verify(const HCWeights& hc, float* streams_batch, int m, bool combine,
+                       float* post_batch, float* mixed_batch,
+                       const float* apply_post = nullptr, const float* apply_y = nullptr,
+                       const float* pre_normed = nullptr);
     void gdn_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, float* out);
     void qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const float* x_half, int64_t pos,
                        float* out);

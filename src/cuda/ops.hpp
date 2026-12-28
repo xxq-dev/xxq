@@ -20,6 +20,12 @@ void matvec_raw(const uint16_t* w, bool bf16, const float* x, float* y, int n_ou
 // order 0: (x * (w + bias)) * rsqrt(mean+eps); order 1: (x * rsqrt) * (w + bias).
 void rms_norm(const float* x, const uint16_t* w, bool w_bf16, float* y, int rows, int dim, int groups,
               float bias, float eps, int order, bool round_half, cudaStream_t s = 0);
+// Fused apply_streams_batch + RMSNorm (order=1, bias, no round_half) for H=groups.
+// Updates streams[tok][h][d] = fmaf(post[tok][h], add_y[tok][d], streams[tok][h][d]) in place
+// and writes normed y with exact stride-256 reduction order matching rms_norm_kernel.
+void apply_and_rms_norm(float* streams, const float* post, const float* add_y,
+                        const uint16_t* w, bool w_bf16, float* y, int m, int H, int dim,
+                        float bias, float eps, cudaStream_t s = 0);
 
 // Sigmoid-gated RMSNorm over rows: y = half(((x * w) * rmf) * sigmoid(gate)).
 void gated_rms_norm_sigmoid(const float* x, const uint16_t* w_bf16, const float* gate, float* y,

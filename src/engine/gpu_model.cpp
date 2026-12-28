@@ -4132,33 +4132,46 @@ bool GpuModel::gemv_exl3_dense_rows_gated_norm(const Exl3Ref& r, const std::stri
         m, eps, round_out, exl3_ws_, exl3_preh_dev_, 0, core_bf16);
 }
 
-void GpuModel::hc_mix_verify(const HCWeights& hc, const float* streams_batch, int m, bool combine,
-                             float* post_batch, float* mixed_batch) {
+void GpuModel::hc_mix_verify(const HCWeights& hc, float* streams_batch, int m, bool combine,
+                             float* post_batch, float* mixed_batch,
+                             const float* apply_post, const float* apply_y,
+                             const float* pre_normed) {
     const int hc_dim = H_ * D_;
     const int rank = (int)hc.down.shape[0];
     if ((int)hc.down.shape[1] != hc_dim) throw std::runtime_error("hc down shape");
-    float* normed = alloc_f32(m * hc_dim);
-    cuda::rms_norm(streams_batch, tensor_dev_u16(hc.hc_norm), is_bf16(hc.hc_norm), normed, m * H_,
-                   D_, H_, 1.0f, (float)W_.cfg.rms_norm_eps, 1, false);
+    const float* normed_src = pre_normed;
+    float* normed = nullptr;
+    if (!normed_src) {
+        normed = alloc_f32(m * hc_dim);
+        if (apply_post && apply_y) {
+            cuda::apply_and_rms_norm(streams_batch, apply_post, apply_y,
+                                     tensor_dev_u16(hc.hc_norm), is_bf16(hc.hc_norm),
+                                     normed, m, H_, D_, 1.0f, (float)W_.cfg.rms_norm_eps, 0);
+        } else {
+            cuda::rms_norm(streams_batch, tensor_dev_u16(hc.hc_norm), is_bf16(hc.hc_norm), normed,
+                           m * H_, D_, H_, 1.0f, (float)W_.cfg.rms_norm_eps, 1, false);
+        }
+        normed_src = normed;
+    }
     float* dm = alloc_f32(m * rank);
     if (combine && !hc.inject.valid) throw std::runtime_error("hc inject missing");
     if (m <= 8 && (hc_dim & 7) == 0 && (rank & 7) == 0 && H_ == 4 && (size_t)m * rank <= 4096) {
         cuda::hc_down_inject_multi(tensor_dev_u16(hc.down), is_bf16(hc.down),
                                    combine ? tensor_dev_u16(hc.inject) : nullptr,
                                    combine ? is_bf16(hc.inject) : false,
-                                   normed, dm, post_batch, m, rank, H_, hc_dim, 0);
+                                   normed_src, dm, post_batch, m, rank, H_, hc_dim, 0);
         cuda::hc_up_mixed_multi(tensor_dev_u16(hc.up), is_bf16(hc.up),
-                                dm, normed, mixed_batch, m, rank, H_, D_, 0);
+                                dm, normed_src, mixed_batch, m, rank, H_, D_, 0);
         return;
     }
-    cuda::matvec_raw_rows(tensor_dev_u16(hc.down), is_bf16(hc.down), normed, m, hc_dim, dm, rank,
+    cuda::matvec_raw_rows(tensor_dev_u16(hc.down), is_bf16(hc.down), normed_src, m, hc_dim, dm, rank,
                           1, (float)H_);
     float* g = alloc_f32(m * hc_dim);
     cuda::matvec_raw_rows(tensor_dev_u16(hc.up), is_bf16(hc.up), dm, m, rank, g, hc_dim, 0, 0.0f);
-    cuda::hc_mixed_batch(normed, g, mixed_batch, m, H_, D_, 0);
+    cuda::hc_mixed_batch(normed_src, g, mixed_batch, m, H_, D_, 0);
     if (combine) {
         float* dinj = alloc_f32(m * H_);
-        cuda::matvec_raw_rows(tensor_dev_u16(hc.inject), is_bf16(hc.inject), normed, m, hc_dim,
+        cuda::matvec_raw_rows(tensor_dev_u16(hc.inject), is_bf16(hc.inject), normed_src, m, hc_dim,
                               dinj, H_, 0, 0.0f);
         cuda::hc_post_batch(dinj, post_batch, m, H_, 0);
     }
@@ -7538,6 +7551,9 @@ void GpuModel::forward_verify_greedy(const std::vector<int64_t>& tokens,
         cuda::expand_streams_batch(emb_dev, m, streams, H_, D_, 0);
     }
     { double t = vmark(); vt_embed += t - vtp; vtp = t; }
+    static const bool fuse_apply_norm = env_flag("XXQ_FUSE_APPLY_NORM", true);
+    float* carry_normed = fuse_apply_norm ? alloc_f32((size_t)m * hc) : nullptr;
+    bool have_carry_normed = false;
     const size_t persist_end = arena_used_;
     for (int i = 0; i < cfg.num_hidden_layers; ++i) {
         arena_used_ = persist_end;
@@ -7548,10 +7564,13 @@ void GpuModel::forward_verify_greedy(const std::vector<int64_t>& tokens,
             ple_prefill_exact(ple_emb, m, streams, verify_ple_normed_);
             { double t = vmark(); vt_ple += t - vtp; vtp = t; }
             arena_used_ = persist_end;
+            have_carry_normed = false;
         }
         float* post = alloc_f32((size_t)m * H_);
         float* mixed = alloc_f32((size_t)m * D_);
-        hc_mix_verify(lw.attn_hc, streams, m, true, post, mixed);
+        hc_mix_verify(lw.attn_hc, streams, m, true, post, mixed, nullptr, nullptr,
+                      have_carry_normed ? carry_normed : nullptr);
+        have_carry_normed = false;
         if (dflash2_.loaded()) {
             const int dslot = dflash2_tap_slot(i);
             if (dslot >= 0) {
@@ -7578,16 +7597,29 @@ void GpuModel::forward_verify_greedy(const std::vector<int64_t>& tokens,
             qsa_layer_verify(lw, state_dev_[(size_t)i], mixed, m, pos0, attn_out);
             { double t = vmark(); vt_qsa += t - vtp; vtp = t; }
         }
-        cuda::apply_streams_batch(streams, post, attn_out, m, H_, D_, 0);
-        { double t = vmark(); vt_apply += t - vtp; vtp = t; }
         float* post2 = alloc_f32((size_t)m * H_);
         float* mixed2 = alloc_f32((size_t)m * D_);
-        hc_mix_verify(lw.mlp_hc, streams, m, true, post2, mixed2);
+        if (fuse_apply_norm) {
+            hc_mix_verify(lw.mlp_hc, streams, m, true, post2, mixed2, post, attn_out);
+        } else {
+            cuda::apply_streams_batch(streams, post, attn_out, m, H_, D_, 0);
+            { double t = vmark(); vt_apply += t - vtp; vtp = t; }
+            hc_mix_verify(lw.mlp_hc, streams, m, true, post2, mixed2);
+        }
         { double t = vmark(); vt_hc += t - vtp; vtp = t; }
         float* mlp_out = alloc_f32((size_t)m * D_);
         moe_layer_verify(lw, i, mixed2, m, mlp_out);
         { double t = vmark(); vt_moe += t - vtp; vtp = t; }
-        cuda::apply_streams_batch(streams, post2, mlp_out, m, H_, D_, 0);
+        if (fuse_apply_norm && i + 1 < cfg.num_hidden_layers &&
+            !(W_.has_ple && cfg.ple_before_layer(i + 1))) {
+            const HCWeights& nhc = W_.layers[i + 1].attn_hc;
+            cuda::apply_and_rms_norm(streams, post2, mlp_out,
+                                     tensor_dev_u16(nhc.hc_norm), is_bf16(nhc.hc_norm),
+                                     carry_normed, m, H_, D_, 1.0f, (float)cfg.rms_norm_eps, 0);
+            have_carry_normed = true;
+        } else {
+            cuda::apply_streams_batch(streams, post2, mlp_out, m, H_, D_, 0);
+        }
         { double t = vmark(); vt_apply += t - vtp; vtp = t; }
     }
     cuda::round_half_f32(verify_hidden_dev_, streams, m * (int)hc, 0);
