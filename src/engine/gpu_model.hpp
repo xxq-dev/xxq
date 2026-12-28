@@ -256,10 +256,26 @@ private:
     uint64_t freq_accesses_ = 0;
     bool in_prefill_ = false;
     bool prefill_ram_fill_ = false;  // populate host RAM expert cache only on the last prefill pass
+    static constexpr int kRamSlabSlots = 256;
+    static constexpr int kRamSlabShift = 8;
+    static constexpr int kRamSlabMask = kRamSlabSlots - 1;
     int ram_slots_ = 0;
+    int ram_active_slots_ = 0;
+    int ram_max_slots_ = 0;
     size_t ram_bytes_ = 0;
-    uint8_t* ram_cache_ = nullptr;
+    size_t ram_os_reserve_bytes_ = 0;
+    size_t ram_init_kv_bytes_ = 0;
+    bool dynamic_ram_cache_ = false;
+    std::vector<uint8_t*> ram_slabs_;  // independent cudaHostAlloc slabs (kRamSlabSlots each)
+    uint8_t* ram_cache_ = nullptr;     // fallback non-pinned mmap allocation only
     bool ram_pinned_ = false;
+    inline uint8_t* ram_slot_ptr(int rslot) const {
+        if (ram_pinned_) {
+            return ram_slabs_[(size_t)(rslot >> kRamSlabShift)] +
+                   (size_t)(rslot & kRamSlabMask) * (size_t)exp_record_size_;
+        }
+        return ram_cache_ + (size_t)rslot * (size_t)exp_record_size_;
+    }
     std::vector<int> ram_map_;        // [layers*E] slot or -1
     std::vector<int> ram_slot_mapidx_;
     std::vector<int> ram_prev_, ram_next_;
@@ -419,6 +435,11 @@ private:
     void wait_pending_forecast_swaps();
     void init_expert_cache_meta();
     void init_ram_cache_meta();
+    size_t kv_registered_bytes() const;
+    void maybe_shrink_ram_cache_for_kv(size_t upcoming_kv_bytes);
+    bool shrink_ram_cache_one_slab(size_t min_slabs, size_t upcoming_kv_bytes);
+    void regrow_ram_cache();
+    int ram_find_victim_below(int limit_slots) const;
     void select_prefill_admit(int layer);
     void fill_hot_ram_from_prefetch(int layer, bool do_select);
     void gemv_exl3_ptrs(const uint16_t* tr, const uint16_t* suh, const uint16_t* svh, int kt, int nt,

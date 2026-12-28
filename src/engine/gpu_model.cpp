@@ -194,6 +194,221 @@ void GpuModel::ram_release_after_copy(int rslot, int key) {
     ram_released_.push_back(rslot);
 }
 
+size_t GpuModel::kv_registered_bytes() const {
+    size_t total = 0;
+    const size_t blk_b = (size_t)kv_.block_bytes();
+    for (int64_t rb : kv_reg_blocks_) {
+        if (rb > 0) total += (size_t)rb * blk_b;
+    }
+    if (mtp_kv_reg_blocks_ > 0 && mtp_kv_block_bytes_ > 0)
+        total += (size_t)mtp_kv_reg_blocks_ * (size_t)mtp_kv_block_bytes_;
+    return total;
+}
+
+int GpuModel::ram_find_victim_below(int limit_slots) const {
+    if (limit_slots <= 0) return -1;
+    int best_dup = -1;
+    uint32_t best_dup_f = UINT32_MAX;
+    for (int s = 0; s < limit_slots; ++s) {
+        if (ram_protected_[(size_t)s]) continue;
+        const int k = ram_slot_mapidx_[(size_t)s];
+        if (k < 0) continue;
+        if (exp_map_[(size_t)k] < 0) continue;
+        const uint32_t f = ram_freq_[(size_t)k];
+        if (best_dup < 0 || f < best_dup_f || (f == best_dup_f && s < best_dup)) {
+            best_dup = s; best_dup_f = f;
+        }
+    }
+    if (best_dup >= 0) return best_dup;
+    constexpr int kSample = 48;
+    int best = -1;
+    uint32_t best_f = UINT32_MAX;
+    int cur = ram_tail_;
+    int seen = 0;
+    while (cur >= 0 && seen < kSample) {
+        if (cur < limit_slots && !ram_protected_[(size_t)cur]) {
+            const int k = ram_slot_mapidx_[(size_t)cur];
+            if (k >= 0) {
+                const uint32_t f = ram_freq_[(size_t)k];
+                if (best < 0 || f < best_f) { best = cur; best_f = f; }
+                ++seen;
+            }
+        }
+        cur = ram_prev_[(size_t)cur];
+    }
+    if (best >= 0) return best;
+    for (int s = limit_slots - 1; s >= 0; --s) {
+        if (!(ram_protected_[(size_t)s] & 1u)) return s;
+    }
+    return -1;
+}
+
+bool GpuModel::shrink_ram_cache_one_slab(size_t min_slabs, size_t upcoming_kv_bytes) {
+    if (!dynamic_ram_cache_ || !ram_pinned_ || ram_slabs_.size() <= min_slabs) return false;
+    // Synchronize both streams once per slab shrink (~35K tokens) so zero-copy kernels and aux
+    // H2D/D2H copies referencing the tail slab are strictly complete before cudaFreeHost.
+    cuda_ok(cudaStreamSynchronize(0), "slab shrink sync 0");
+    if (aux_stream_) cuda_ok(cudaStreamSynchronize(aux_stream_), "slab shrink sync aux");
+    for (int s : zc_pin_slots_) {
+        if (s >= 0 && s < (int)ram_protected_.size()) ram_protected_[(size_t)s] &= (uint8_t)~2u;
+    }
+    zc_pin_slots_.clear();
+    for (int s : fc_pin_slots_) {
+        if (s >= 0 && s < (int)ram_protected_.size()) ram_protected_[(size_t)s] &= (uint8_t)~4u;
+    }
+    fc_pin_slots_.clear();
+    fc_swap_pending_ = false;
+    expert_copies_pending_ = false;
+    std::fill(pin_ring_busy_.begin(), pin_ring_busy_.end(), (uint8_t)0);
+
+    const int lo = (int)((ram_slabs_.size() - 1) * (size_t)kRamSlabSlots);
+    const int hi = ram_active_slots_;
+    const size_t rec = (size_t)exp_record_size_;
+
+    // After aux_stream_ sync, every slot in ram_released_ is idle; reclaim < lo, drop >= lo.
+    for (int s : ram_released_) {
+        if (s >= 0 && s < lo) ram_free_.push_back(s);
+    }
+    ram_released_.clear();
+
+    // Purge tail indices >= lo from ram_free_.
+    {
+        size_t w = 0;
+        for (size_t i = 0; i < ram_free_.size(); ++i) {
+            if (ram_free_[i] < lo) ram_free_[w++] = ram_free_[i];
+        }
+        ram_free_.resize(w);
+    }
+
+    auto unlink_if_linked = [&](int s) {
+        if (ram_prev_[(size_t)s] >= 0 || ram_next_[(size_t)s] >= 0 ||
+            ram_head_ == s || ram_tail_ == s) {
+            lru_unlink(s, ram_prev_, ram_next_, ram_head_, ram_tail_);
+        }
+    };
+
+    // Migrate layer-pinned experts from [lo, hi) into slots < lo so pinned layers stay resident.
+    for (int s = lo; s < hi; ++s) {
+        if (!(ram_protected_[(size_t)s] & 1u)) continue;
+        const int key = ram_slot_mapidx_[(size_t)s];
+        if (key < 0) continue;
+        int dst = -1;
+        if (!ram_free_.empty()) {
+            dst = ram_free_.back();
+            ram_free_.pop_back();
+        } else {
+            dst = ram_find_victim_below(lo);
+            if (dst >= 0) {
+                unlink_if_linked(dst);
+                const int old_dst = ram_slot_mapidx_[(size_t)dst];
+                if (old_dst >= 0 && old_dst < (int)ram_map_.size() && ram_map_[(size_t)old_dst] == dst)
+                    ram_map_[(size_t)old_dst] = -1;
+            }
+        }
+        if (dst >= 0) {
+            std::memcpy(ram_slot_ptr(dst), ram_slot_ptr(s), rec);
+            ram_slot_mapidx_[(size_t)dst] = key;
+            ram_map_[(size_t)key] = dst;
+            ram_protected_[(size_t)dst] = 1u;
+        } else {
+            if (key < (int)ram_map_.size() && ram_map_[(size_t)key] == s)
+                ram_map_[(size_t)key] = -1;
+        }
+        unlink_if_linked(s);
+        ram_slot_mapidx_[(size_t)s] = -1;
+        ram_protected_[(size_t)s] = 0;
+    }
+
+    // Evict all remaining slots in [lo, hi).
+    for (int s = lo; s < hi; ++s) {
+        unlink_if_linked(s);
+        const int old = ram_slot_mapidx_[(size_t)s];
+        if (old >= 0 && old < (int)ram_map_.size() && ram_map_[(size_t)old] == s)
+            ram_map_[(size_t)old] = -1;
+        ram_slot_mapidx_[(size_t)s] = -1;
+        ram_protected_[(size_t)s] = 0;
+        if (s < (int)ram_slot_ev_.size() && ram_slot_ev_[(size_t)s]) {
+            cudaEventDestroy(ram_slot_ev_[(size_t)s]);
+            ram_slot_ev_[(size_t)s] = nullptr;
+        }
+    }
+
+    ram_slot_mapidx_.resize((size_t)lo);
+    ram_prev_.resize((size_t)lo);
+    ram_next_.resize((size_t)lo);
+    ram_protected_.resize((size_t)lo);
+    ram_slot_ev_.resize((size_t)lo);
+
+    cudaFreeHost(ram_slabs_.back());
+    ram_slabs_.pop_back();
+    ram_active_slots_ = lo;
+    ram_slots_ = lo;
+    ram_bytes_ = (size_t)lo * rec;
+    const size_t avail_after = read_mem_available_bytes();
+    log_info("RAM slab shrink: slabs=%zu active_slots=%d (%.0f MiB) avail=%.0f MiB kv_reg=%.0f MiB upcoming=%.0f MiB",
+             ram_slabs_.size(), ram_active_slots_,
+             (double)ram_bytes_ / (1024.0 * 1024.0),
+             (double)avail_after / (1024.0 * 1024.0),
+             (double)kv_registered_bytes() / (1024.0 * 1024.0),
+             (double)upcoming_kv_bytes / (1024.0 * 1024.0));
+    return true;
+}
+
+void GpuModel::maybe_shrink_ram_cache_for_kv(size_t upcoming_kv_bytes) {
+    if (!dynamic_ram_cache_ || !ram_pinned_ || ram_slabs_.empty()) return;
+    static const size_t kMinSlabsNormal = []() {
+        const char* e = std::getenv("XXQ_RAM_MIN_SLABS");
+        return (e && *e) ? (size_t)std::max(0, std::atoi(e)) : (size_t)8;
+    }();
+    static const size_t kShrinkMargin = 256ull << 20;
+    const size_t target_floor = ram_os_reserve_bytes_ + upcoming_kv_bytes + kShrinkMargin;
+    const size_t emerg_floor = (1024ull << 20) + upcoming_kv_bytes;
+    while (true) {
+        const size_t live_avail = read_mem_available_bytes();
+        if (live_avail == 0 || live_avail >= target_floor) break;
+        const size_t min_slabs = (live_avail < emerg_floor) ? std::min<size_t>(2, kMinSlabsNormal)
+                                                            : kMinSlabsNormal;
+        if (!shrink_ram_cache_one_slab(min_slabs, upcoming_kv_bytes)) break;
+    }
+}
+
+void GpuModel::regrow_ram_cache() {
+    if (!dynamic_ram_cache_ || !ram_pinned_ || exp_record_size_ == 0) return;
+    const size_t rec = (size_t)exp_record_size_;
+    const size_t slab_bytes = (size_t)kRamSlabSlots * rec;
+    const size_t need_floor = ram_os_reserve_bytes_ + ram_init_kv_bytes_ + slab_bytes + (256ull << 20);
+    int added = 0;
+    while (ram_active_slots_ + kRamSlabSlots <= ram_max_slots_) {
+        const size_t live_avail = read_mem_available_bytes();
+        if (live_avail == 0 || live_avail < need_floor) break;
+        void* slab = nullptr;
+        cudaError_t he = cudaHostAlloc(&slab, slab_bytes, cudaHostAllocDefault);
+        if (he != cudaSuccess) {
+            cudaGetLastError();
+            break;
+        }
+        const int old_slots = ram_active_slots_;
+        const int new_slots = old_slots + kRamSlabSlots;
+        ram_slabs_.push_back(reinterpret_cast<uint8_t*>(slab));
+        ram_slot_mapidx_.resize((size_t)new_slots, -1);
+        ram_prev_.resize((size_t)new_slots, -1);
+        ram_next_.resize((size_t)new_slots, -1);
+        ram_protected_.resize((size_t)new_slots, 0);
+        ram_slot_ev_.resize((size_t)new_slots, nullptr);
+        for (int s = new_slots - 1; s >= old_slots; --s) ram_free_.push_back(s);
+        ram_active_slots_ = new_slots;
+        ram_slots_ = new_slots;
+        ram_bytes_ = (size_t)new_slots * rec;
+        ++added;
+    }
+    if (added > 0) {
+        log_info("RAM slab regrow: +%d slabs -> slabs=%zu active_slots=%d (%.0f MiB) avail=%.0f MiB",
+                 added, ram_slabs_.size(), ram_active_slots_,
+                 (double)ram_bytes_ / (1024.0 * 1024.0),
+                 (double)read_mem_available_bytes() / (1024.0 * 1024.0));
+    }
+}
+
 bool GpuModel::ensure_kv_registered(int slot, int64_t block_needed) {
     if (!kv_.host_ptr()) return false;
     if (slot < 0 || slot >= n_qsa_) return false;
@@ -201,7 +416,7 @@ bool GpuModel::ensure_kv_registered(int slot, int64_t block_needed) {
     const int64_t max_blocks = kv_.max_blocks();
     const int64_t want = std::min<int64_t>(max_blocks, block_needed + 1);
     if (want <= kv_reg_blocks_[(size_t)slot]) return true;
-    const int64_t chunk_blocks = 2048;  // 2048 * 8 KiB = 16 MiB
+    const int64_t chunk_blocks = 2048;  // 2048 * 8 KiB = 16 MiB (FP16) or ~8.5 MiB (INT8)
     uint8_t* map = reinterpret_cast<uint8_t*>(kv_.host_ptr());
     const int64_t block_bytes = kv_.block_bytes();
     while (kv_reg_blocks_[(size_t)slot] < want) {
@@ -209,6 +424,10 @@ bool GpuModel::ensure_kv_registered(int slot, int64_t block_needed) {
         const int64_t n = std::min<int64_t>(chunk_blocks, max_blocks - start);
         const size_t off = ((size_t)slot * (size_t)max_blocks + (size_t)start) * (size_t)block_bytes;
         const size_t bytes = (size_t)n * (size_t)block_bytes;
+        if (dynamic_ram_cache_ && start > 0) {
+            const size_t upcoming = (slot == 0) ? (bytes * (size_t)std::max(1, n_qsa_)) : bytes;
+            maybe_shrink_ram_cache_for_kv(upcoming);
+        }
         cudaError_t e = cudaHostRegister(map + off, bytes,
                                          cudaHostRegisterMapped | cudaHostRegisterPortable);
         if (e != cudaSuccess) {
@@ -275,7 +494,7 @@ void GpuModel::warm_vram_from_ram() {
         exp_map_[(size_t)key] = slot;
         lru_push_front(slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
         uint8_t* base = exp_cache_dev_ + (size_t)slot * rec;
-        const uint8_t* src = ram_cache_ + (size_t)rslot * rec;
+        const uint8_t* src = ram_slot_ptr(rslot);
         if (direct) {
             cuda_ok(cudaMemcpyAsync(base, src, rec, cudaMemcpyHostToDevice, aux_stream_),
                     "warm expert H2D");
@@ -595,7 +814,9 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     if (exp_slots_ <= 0) {
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo auto expert cache");
-        const size_t reserve = 128ull << 20;
+        // Reserve headroom for lazy MTP verify buffers (snap_gdn_, verify_gdn_mixed_,
+        // exl3_multi_ws_) so short prompts never OOM before prefill shrinks the expert cache.
+        const size_t reserve = mtp_spec_ ? (224ull << 20) : (128ull << 20);
         const char* vcache_env = std::getenv("XXQ_VISION_CACHE");
         const bool vcache_disabled = std::getenv("XXQ_NO_VISION") ||
             (vcache_env && std::atoi(vcache_env) == 0);
@@ -615,13 +836,14 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         auto_slots = std::max(256, std::min(auto_slots, max_keys));
         exp_slots_ = auto_slots;
         if (vision_reserve > 0)
-            log_info("auto expert cache slots=%d (free=%.0f MiB, reserve=128 MiB, "
+            log_info("auto expert cache slots=%d (free=%.0f MiB, reserve=%.0f MiB, "
                      "vision_reserve=%.0f MiB)",
                      exp_slots_, free_b / (1024.0 * 1024.0),
+                     reserve / (1024.0 * 1024.0),
                      vision_reserve / (1024.0 * 1024.0));
         else
-            log_info("auto expert cache slots=%d (free=%.0f MiB, reserve=128 MiB)",
-                     exp_slots_, free_b / (1024.0 * 1024.0));
+            log_info("auto expert cache slots=%d (free=%.0f MiB, reserve=%.0f MiB)",
+                     exp_slots_, free_b / (1024.0 * 1024.0), reserve / (1024.0 * 1024.0));
     }
     exp_slots_ = std::max(1, exp_slots_);
     if (exp_slots_ < (int)W_.cfg.num_experts) {
@@ -644,8 +866,57 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
     static const bool ram_disable = std::getenv("XXQ_RAM_CACHE_DISABLE") != nullptr;
     const char* ram_env = std::getenv("XXQ_RAM_EXPERTS");
     const bool ram_env_zero = ram_env && std::atoi(ram_env) == 0;
+    const bool dyn_env_on = []() {
+        const char* e = std::getenv("XXQ_DYNAMIC_RAM_CACHE");
+        return !(e && std::atoi(e) == 0);
+    }();
+    dynamic_ram_cache_ = (!ram_disable && !ram_env_zero && ram_slots_ <= 0 &&
+                          exp_record_size_ > 0 && dyn_env_on);
     if (ram_disable || ram_env_zero) {
         ram_slots_ = 0;
+    } else if (dynamic_ram_cache_) {
+        const size_t avail = read_mem_available_bytes();
+        const size_t total_ram = read_mem_total_bytes();
+        size_t os_reserve = 1792ull << 20;
+        if (const char* re = std::getenv("XXQ_RAM_RESERVE_MB")) {
+            const long v = std::atol(re);
+            if (v >= 0 && v <= 65536) os_reserve = (size_t)v << 20;
+        }
+        const size_t kv_total = kv_.memory_bytes();
+        const size_t init_kv = std::min<size_t>(kv_total, 512ull << 20) +
+                               (mtp_spec_ ? std::min<size_t>(mtp_kv_bytes_, 128ull << 20) : 0) +
+                               (dflash2_.loaded() ? dflash2_.host_bytes() : 0);
+        ram_os_reserve_bytes_ = os_reserve;
+        ram_init_kv_bytes_ = init_kv;
+        const size_t slab_bytes = (size_t)kRamSlabSlots * (size_t)exp_record_size_;
+        const size_t init_exp = (avail > os_reserve + init_kv) ? (avail - os_reserve - init_kv) : 0;
+        const int max_keys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
+        int max_slabs = max_keys / kRamSlabSlots;
+        int n_slabs = (int)std::min<size_t>(init_exp / slab_bytes, (size_t)max_slabs);
+        if (n_slabs < 0) n_slabs = 0;
+        ram_slabs_.reserve((size_t)n_slabs);
+        for (int si = 0; si < n_slabs; ++si) {
+            void* slab = nullptr;
+            cudaError_t he = cudaHostAlloc(&slab, slab_bytes, cudaHostAllocDefault);
+            if (he != cudaSuccess) {
+                cudaGetLastError();
+                log_warn("dynamic RAM slab %d/%d cudaHostAlloc failed (%s); stopping growth",
+                         si, n_slabs, cudaGetErrorString(he));
+                break;
+            }
+            ram_slabs_.push_back(reinterpret_cast<uint8_t*>(slab));
+        }
+        ram_pinned_ = !ram_slabs_.empty();
+        ram_active_slots_ = (int)ram_slabs_.size() * kRamSlabSlots;
+        ram_max_slots_ = ram_active_slots_;
+        ram_slots_ = ram_active_slots_;
+        ram_bytes_ = (size_t)ram_active_slots_ * (size_t)exp_record_size_;
+        log_info("dynamic RAM slabs=%zu slots=%d (%.0f MiB; os_reserve=%.0f MiB, init_kv=%.0f MiB, "
+                 "avail=%.0f MiB, total=%.0f MiB)",
+                 ram_slabs_.size(), ram_active_slots_, (double)ram_bytes_ / (1024.0 * 1024.0),
+                 (double)os_reserve / (1024.0 * 1024.0), (double)init_kv / (1024.0 * 1024.0),
+                 (double)avail / (1024.0 * 1024.0), (double)total_ram / (1024.0 * 1024.0));
+        if (ram_slots_ > 0) init_ram_cache_meta();
     } else if (ram_slots_ <= 0 && exp_record_size_ > 0) {
         const size_t avail = read_mem_available_bytes();
         const size_t total_ram = read_mem_total_bytes();
@@ -678,16 +949,32 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
                      (double)total_ram / (1024.0 * 1024.0));
         }
     }
-    if (ram_slots_ > 0) {
+    if (!dynamic_ram_cache_ && ram_slots_ > 0) {
         ram_bytes_ = (size_t)ram_slots_ * (size_t)exp_record_size_;
-        void* pinned = nullptr;
-        cudaError_t he = cudaHostAlloc(&pinned, ram_bytes_, cudaHostAllocDefault);
-        if (he == cudaSuccess) {
-            ram_cache_ = reinterpret_cast<uint8_t*>(pinned);
+        const size_t rec = (size_t)exp_record_size_;
+        int rem = ram_slots_;
+        bool all_pinned = true;
+        while (rem > 0) {
+            const int take = std::min(rem, kRamSlabSlots);
+            void* slab = nullptr;
+            cudaError_t he = cudaHostAlloc(&slab, (size_t)take * rec, cudaHostAllocDefault);
+            if (he != cudaSuccess) {
+                cudaGetLastError();
+                all_pinned = false;
+                break;
+            }
+            ram_slabs_.push_back(reinterpret_cast<uint8_t*>(slab));
+            rem -= take;
+        }
+        if (all_pinned) {
             ram_pinned_ = true;
-            log_info("RAM expert cache pinned %.0f MiB", (double)ram_bytes_ / (1024.0 * 1024.0));
+            ram_active_slots_ = ram_slots_;
+            ram_max_slots_ = ram_slots_;
+            log_info("RAM expert cache pinned %.0f MiB (%zu slabs)",
+                     (double)ram_bytes_ / (1024.0 * 1024.0), ram_slabs_.size());
         } else {
-            cudaGetLastError();  // clear the host allocation error
+            for (auto* p : ram_slabs_) cudaFreeHost(p);
+            ram_slabs_.clear();
             ram_cache_ = (uint8_t*)mmap(nullptr, ram_bytes_, PROT_READ | PROT_WRITE,
                                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             if (ram_cache_ == MAP_FAILED) {
@@ -696,6 +983,8 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
             }
             madvise(ram_cache_, ram_bytes_, MADV_HUGEPAGE);
             ram_pinned_ = false;
+            ram_active_slots_ = ram_slots_;
+            ram_max_slots_ = ram_slots_;
         }
         init_ram_cache_meta();
     }
@@ -877,9 +1166,13 @@ GpuModel::~GpuModel() {
         kv_gpu_mapped_ = false;
         kv_map_dev_ = nullptr;
     }
+    for (auto* slab : ram_slabs_) {
+        if (slab) cudaFreeHost(slab);
+    }
+    ram_slabs_.clear();
     if (ram_cache_) {
-        if (ram_pinned_) cudaFreeHost(ram_cache_);
-        else munmap(ram_cache_, ram_bytes_);
+        munmap(ram_cache_, ram_bytes_);
+        ram_cache_ = nullptr;
     }
     for (auto ev : ram_slot_ev_) if (ev) cudaEventDestroy(ev);
     if (exp_stage_buf_) {
@@ -1021,8 +1314,10 @@ bool GpuModel::ensure_mtp_kv_registered(int64_t block_needed) {
     while (mtp_kv_reg_blocks_ < want) {
         const int64_t start = mtp_kv_reg_blocks_;
         const int64_t n = std::min<int64_t>(chunk_blocks, mtp_kv_max_blocks_ - start);
+        const size_t bytes = (size_t)n * (size_t)mtp_kv_block_bytes_;
+        if (dynamic_ram_cache_ && start > 0) maybe_shrink_ram_cache_for_kv(bytes);
         cudaError_t e = cudaHostRegister(mtp_kv_host_ + (size_t)start * (size_t)mtp_kv_block_bytes_,
-                                         (size_t)n * (size_t)mtp_kv_block_bytes_,
+                                         bytes,
                                          cudaHostRegisterMapped | cudaHostRegisterPortable);
         if (e != cudaSuccess) {
             cudaGetLastError();
@@ -1493,8 +1788,63 @@ void GpuModel::reset() {
     cache_len_ = 0;
     trace_new_req_ = true;
     fc_swap_pending_ = false;
-    for (int s : fc_pin_slots_) ram_protected_[(size_t)s] &= (uint8_t)~4u;
+    for (int s : fc_pin_slots_) {
+        if (s >= 0 && s < (int)ram_protected_.size()) ram_protected_[(size_t)s] &= (uint8_t)~4u;
+    }
     fc_pin_slots_.clear();
+    if (dynamic_ram_cache_ && ram_pinned_) {
+        const int64_t chunk_blocks = 2048;
+        bool need_unreg = false;
+        for (int slot = 0; slot < n_qsa_ && slot < (int)kv_reg_blocks_.size(); ++slot) {
+            if (kv_reg_blocks_[(size_t)slot] > chunk_blocks) { need_unreg = true; break; }
+        }
+        if (mtp_kv_host_ && mtp_kv_uva_ok_ && mtp_kv_reg_blocks_ > mtp_kv_chunk_blocks_)
+            need_unreg = true;
+        if (need_unreg) {
+            cuda_ok(cudaStreamSynchronize(0), "reset kv sync 0");
+            if (aux_stream_) cuda_ok(cudaStreamSynchronize(aux_stream_), "reset kv sync aux");
+            for (int s : zc_pin_slots_) {
+                if (s >= 0 && s < (int)ram_protected_.size()) ram_protected_[(size_t)s] &= (uint8_t)~2u;
+            }
+            zc_pin_slots_.clear();
+            if (kv_.host_ptr()) {
+                uint8_t* map = reinterpret_cast<uint8_t*>(kv_.host_ptr());
+                const int64_t max_blocks = kv_.max_blocks();
+                const int64_t block_bytes = kv_.block_bytes();
+                for (int slot = 0; slot < n_qsa_ && slot < (int)kv_reg_blocks_.size(); ++slot) {
+                    if (kv_reg_blocks_[(size_t)slot] <= chunk_blocks) continue;
+                    int64_t start = chunk_blocks;
+                    while (start < kv_reg_blocks_[(size_t)slot]) {
+                        const int64_t n = std::min<int64_t>(chunk_blocks, max_blocks - start);
+                        const size_t off = ((size_t)slot * (size_t)max_blocks + (size_t)start) * (size_t)block_bytes;
+                        cudaHostUnregister(map + off);
+                        start += n;
+                    }
+                    const size_t c0_off = (size_t)slot * (size_t)max_blocks * (size_t)block_bytes +
+                                          (size_t)chunk_blocks * (size_t)block_bytes;
+                    const size_t rel_bytes = (size_t)(kv_reg_blocks_[(size_t)slot] - chunk_blocks) *
+                                             (size_t)block_bytes;
+                    ::madvise(map + c0_off, rel_bytes, MADV_DONTNEED);
+                    kv_reg_blocks_[(size_t)slot] = std::min<int64_t>(chunk_blocks, max_blocks);
+                }
+            }
+            if (mtp_kv_host_ && mtp_kv_uva_ok_ && mtp_kv_reg_blocks_ > mtp_kv_chunk_blocks_) {
+                int64_t start = mtp_kv_chunk_blocks_;
+                while (start < mtp_kv_reg_blocks_) {
+                    const int64_t n = std::min<int64_t>(mtp_kv_chunk_blocks_, mtp_kv_max_blocks_ - start);
+                    cudaHostUnregister(mtp_kv_host_ + (size_t)start * (size_t)mtp_kv_block_bytes_);
+                    start += n;
+                }
+                const size_t c0_b = (size_t)mtp_kv_chunk_blocks_ * (size_t)mtp_kv_block_bytes_;
+                const size_t rel_b = (size_t)(mtp_kv_reg_blocks_ - mtp_kv_chunk_blocks_) *
+                                     (size_t)mtp_kv_block_bytes_;
+                ::madvise(mtp_kv_host_ + c0_b, rel_b, MADV_DONTNEED);
+                mtp_kv_reg_blocks_ = std::min<int64_t>(mtp_kv_chunk_blocks_, mtp_kv_max_blocks_);
+            }
+            kv_hwm_tokens_ = std::min<int64_t>(kv_hwm_tokens_, 8192);
+        }
+        if (ram_active_slots_ < ram_max_slots_) regrow_ram_cache();
+    }
     if (forecaster_.loaded()) forecaster_.mark_new_request();
     if (dflash2_.loaded()) dflash2_.reset();
 }
@@ -1505,8 +1855,13 @@ void GpuModel::note_kv_hwm(int64_t tokens) {
 
 bool GpuModel::check_ram_headroom(int64_t needed_tokens, std::string& err_out) const {
     if (cache_len_ > kv_hwm_tokens_) kv_hwm_tokens_ = cache_len_;
-    const size_t avail = read_mem_available_bytes();
-    if (avail == 0) return true;  // unavailable /proc/meminfo
+    const size_t avail_raw = read_mem_available_bytes();
+    if (avail_raw == 0) return true;  // unavailable /proc/meminfo
+    size_t reclaim_bytes = 0;
+    if (dynamic_ram_cache_ && ram_pinned_ && ram_slabs_.size() > 2) {
+        reclaim_bytes = (ram_slabs_.size() - 2) * (size_t)kRamSlabSlots * (size_t)exp_record_size_;
+    }
+    const size_t avail = avail_raw + reclaim_bytes;
     constexpr size_t kRuntimeReserve = 512ull << 20;  // 512 MiB anti-swap floor
     constexpr size_t kWarnFloor = 1024ull << 20;      // 1 GiB early warning
     constexpr size_t kCriticalFloor = 256ull << 20;   // refuse even without KV growth
@@ -1877,7 +2232,7 @@ void GpuModel::fill_hot_ram_from_prefetch(int layer, bool do_select) {
         ram_map_[key] = rslot;
         ram_protected_[(size_t)rslot] = 0;
         lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-        std::memcpy(ram_cache_ + (size_t)rslot * rec, base_buf + (size_t)e * rec, rec);
+        std::memcpy(ram_slot_ptr(rslot), base_buf + (size_t)e * rec, rec);
     }
 }
 
@@ -1951,7 +2306,7 @@ uint8_t* GpuModel::promote_expert_demote(int layer, int expert) {
     bool release_k = false;
     if (k_rslot >= 0) {
         ram_hits_++;
-        src = ram_cache_ + (size_t)k_rslot * rec;
+        src = ram_slot_ptr(k_rslot);
         // Exclusive mode drops the RAM copy after the H2D source is queued (unless pinned).
         if (ram_exclusive_mode() && !ram_protected_[(size_t)k_rslot]) release_k = true;
     } else {
@@ -2037,7 +2392,7 @@ uint8_t* GpuModel::promote_expert_demote(int layer, int expert) {
                 // stream ordering wait at finish_expert_copies) has completed.
                 ram_protected_[(size_t)wslot] = 2;
                 zc_pin_slots_.push_back(wslot);
-                cuda_ok(cudaMemcpyAsync(ram_cache_ + (size_t)wslot * rec, base, rec,
+                cuda_ok(cudaMemcpyAsync(ram_slot_ptr(wslot), base, rec,
                                         cudaMemcpyDeviceToHost, aux_stream_),
                          "async demote victim to ram");
             }
@@ -2221,7 +2576,7 @@ void GpuModel::forecast_swap_step() {
             lru_push_front(wslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
             ram_protected_[(size_t)wslot] |= 4u;
             fc_pin_slots_.push_back(wslot);
-            cuda_ok(cudaMemcpyAsync(ram_cache_ + (size_t)wslot * rec, vbase, rec,
+            cuda_ok(cudaMemcpyAsync(ram_slot_ptr(wslot), vbase, rec,
                                     cudaMemcpyDeviceToHost, aux_stream_), "fc swap d2h");
         }
         exp_map_[(size_t)vk] = -1;
@@ -2230,7 +2585,7 @@ void GpuModel::forecast_swap_step() {
         lru_touch(v_slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
         ram_protected_[(size_t)k_rslot] |= 4u;
         fc_pin_slots_.push_back(k_rslot);
-        cuda_ok(cudaMemcpyAsync(vbase, ram_cache_ + (size_t)k_rslot * rec, rec,
+        cuda_ok(cudaMemcpyAsync(vbase, ram_slot_ptr(k_rslot), rec,
                                 cudaMemcpyHostToDevice, aux_stream_), "fc swap h2d");
         swapped++;
     }
@@ -2263,7 +2618,6 @@ uint8_t* GpuModel::decode_expert_ptr(int layer, int expert) {
     exp_misses_++;
     if (ram_slots_ <= 0 || !ram_pinned_ || midx < 0 || midx >= (int)ram_map_.size())
         return expert_slot_base(layer, expert);
-    const size_t rec = (size_t)exp_record_size_;
     int rslot = ram_map_[(size_t)midx];
     if (rslot >= 0) {
         ram_hits_++;
@@ -2273,7 +2627,7 @@ uint8_t* GpuModel::decode_expert_ptr(int layer, int expert) {
             ram_protected_[(size_t)rslot] |= 2;
             zc_pin_slots_.push_back(rslot);
         }
-        return ram_cache_ + (size_t)rslot * rec;
+        return ram_slot_ptr(rslot);
     }
     ram_misses_++;
     auto tl0 = std::chrono::steady_clock::now();
@@ -2323,7 +2677,7 @@ uint8_t* GpuModel::decode_expert_ptr(int layer, int expert) {
     } else {
         lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
     }
-    uint8_t* rbuf = ram_cache_ + (size_t)rslot * rec;
+    uint8_t* rbuf = ram_slot_ptr(rslot);
     load_expert_record(rbuf, layer, expert, using_odirect());
     if (!using_odirect() && !keep_decode_page_cache()) {
         const ExpertBlock& blk = W_.source.expert_block(layer, expert);
@@ -2386,7 +2740,7 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
             ram_hits_++;
             if (!ram_protected_[(size_t)rslot])
                 lru_touch(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
-            src = ram_cache_ + (size_t)rslot * rec;
+            src = ram_slot_ptr(rslot);
             ram_hit_rslot = rslot;
         } else if (want_ram) {
             ram_misses_++;
@@ -2452,7 +2806,7 @@ uint8_t* GpuModel::expert_slot_base(int layer, int expert) {
                 } else {
                     lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
                 }
-                uint8_t* rbuf = ram_cache_ + (size_t)rslot * rec;
+                uint8_t* rbuf = ram_slot_ptr(rslot);
                 if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) {
                     std::memcpy(rbuf, exp_prefetch_ready_buf_ + (size_t)expert * rec, rec);
                 } else {
@@ -5268,6 +5622,10 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     prefill_defer_fill_ = layer_prefetch;
     if (layer_prefetch && !exp_prefetch_buf_) {
         const size_t pbytes = (size_t)cfg.num_experts * (size_t)exp_record_size_;
+        if (dynamic_ram_cache_) {
+            const size_t extra = pbytes * (prefetch_double_on ? 2u : 1u) + (256ull << 20);
+            maybe_shrink_ram_cache_for_kv(extra);
+        }
         void* pbuf = nullptr;
         if (cudaHostAlloc(&pbuf, pbytes, cudaHostAllocDefault) == cudaSuccess) {
             exp_prefetch_buf_ = reinterpret_cast<uint8_t*>(pbuf);
@@ -5771,7 +6129,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                             const int rslot = (key >= 0 && key < (int)ram_map_.size())
                                 ? ram_map_[(size_t)key] : -1;
                             const uint8_t* src = (rslot >= 0 && ram_pinned_)
-                                ? (ram_cache_ + (size_t)rslot * rec)
+                                ? ram_slot_ptr(rslot)
                                 : (exp_prefetch_ready_buf_ + (size_t)e * rec);
                             cuda_ok(cudaMemcpyAsync(exp_cache_dev_ + (size_t)e * rec, src, rec,
                                                     cudaMemcpyHostToDevice, aux_stream_),
