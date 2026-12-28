@@ -781,13 +781,16 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         gather_cap_tokens_ = W_.cfg.indexer_sparse_threshold + 16;
     {
         if (kv_q8_) {
+            gather_dev_cap_tokens_ = gather_cap_tokens_ * 4;
             const size_t gbytes = (size_t)gather_cap_tokens_ * (size_t)kv_dim_;
             const size_t gsc = (size_t)gather_cap_tokens_ * (size_t)kv_scale_count_ * sizeof(uint16_t);
-            // Device gather buffers hold 2x gather_cap_tokens_ to allow deduplicated m=2 MTP verify.
-            cuda_ok(cudaMalloc(&gather_kq_dev_, gbytes * 2), "cudaMalloc gather kq");
-            cuda_ok(cudaMalloc(&gather_vq_dev_, gbytes * 2), "cudaMalloc gather vq");
-            cuda_ok(cudaMalloc(&gather_ks_dev_, gsc * 2), "cudaMalloc gather ks");
-            cuda_ok(cudaMalloc(&gather_vs_dev_, gsc * 2), "cudaMalloc gather vs");
+            const size_t dgbytes = (size_t)gather_dev_cap_tokens_ * (size_t)kv_dim_;
+            const size_t dgsc = (size_t)gather_dev_cap_tokens_ * (size_t)kv_scale_count_ * sizeof(uint16_t);
+            // Device gather buffers hold 4x gather_cap_tokens_ for m=2..4 union-gather verify.
+            cuda_ok(cudaMalloc(&gather_kq_dev_, dgbytes), "cudaMalloc gather kq");
+            cuda_ok(cudaMalloc(&gather_vq_dev_, dgbytes), "cudaMalloc gather vq");
+            cuda_ok(cudaMalloc(&gather_ks_dev_, dgsc), "cudaMalloc gather ks");
+            cuda_ok(cudaMalloc(&gather_vs_dev_, dgsc), "cudaMalloc gather vs");
             cuda_ok(cudaHostAlloc(&gather_kq_pin_, gbytes, cudaHostAllocDefault),
                      "cudaHostAlloc gather kq");
             cuda_ok(cudaHostAlloc(&gather_vq_pin_, gbytes, cudaHostAllocDefault),
@@ -796,7 +799,7 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
                      "cudaHostAlloc gather ks");
             cuda_ok(cudaHostAlloc(&gather_vs_pin_, gsc, cudaHostAllocDefault),
                      "cudaHostAlloc gather vs");
-            vram_bytes_ += gbytes * 4 + gsc * 4;
+            vram_bytes_ += dgbytes * 2 + dgsc * 2;
         } else {
             size_t gbytes = (size_t)gather_cap_tokens_ * kv_dim_ * sizeof(uint16_t);
             cuda_ok(cudaMalloc(&gather_k_dev_, gbytes), "cudaMalloc gather k");
@@ -809,6 +812,13 @@ GpuModel::GpuModel(const ModelWeights& w, int expert_cache_slots, int64_t max_co
         }
         cuda_ok(cudaHostAlloc(&indices_pin_, (size_t)gather_cap_tokens_ * sizeof(int32_t),
                               cudaHostAllocDefault), "cudaHostAlloc indices");
+        if (kv_q8_) {
+            const size_t map_bytes = (size_t)max_context_tokens_ * sizeof(uint32_t);
+            const size_t bmp_bytes = ((size_t)max_context_tokens_ + 31) / 32 * sizeof(uint32_t);
+            cuda_ok(cudaMalloc(&qsa_union_map_, map_bytes), "cudaMalloc qsa union map");
+            cuda_ok(cudaMalloc(&qsa_union_bitmap_, bmp_bytes), "cudaMalloc qsa union bitmap");
+            vram_bytes_ += map_bytes + bmp_bytes;
+        }
     }
 
     exp_record_size_ = W_.source.expert_record_size;
@@ -1202,6 +1212,8 @@ GpuModel::~GpuModel() {
     if (gather_k_pin_) cudaFreeHost(gather_k_pin_);
     if (gather_v_pin_) cudaFreeHost(gather_v_pin_);
     if (gather_kq_dev_) cudaFree(gather_kq_dev_);
+    if (qsa_union_map_) cudaFree(qsa_union_map_);
+    if (qsa_union_bitmap_) cudaFree(qsa_union_bitmap_);
     if (gather_vq_dev_) cudaFree(gather_vq_dev_);
     if (gather_ks_dev_) cudaFree(gather_ks_dev_);
     if (gather_vs_dev_) cudaFree(gather_vs_dev_);
@@ -7467,6 +7479,88 @@ void GpuModel::qsa_layer_verify(const LayerWeights& lw, LayerStateDev& ls,
             gemv_exl3_dense_rows(lw.qsa.o_proj, "dense", o_pre_all, m, out_batch, false);
             return;
         }
+    }
+
+    // Deduplicated union-gather for m=3..4 sparse Q8 mapped verify (MTP w=2/3, DFlash2 w=2/3).
+    static const bool qsa_union_gather_on = env_flag("XXQ_QSA_UNION_GATHER", true);
+    const bool qsa_union_on = qsa_union_gather_on && kv_q8_ && m >= 3 && m <= 4 &&
+                              kv_gpu_mapped_ && (pos0 + 1) > cfg.indexer_sparse_threshold &&
+                              !(ls.kq_cache != nullptr && (pos0 + m) <= gpu_kv_cap_) &&
+                              qsa_union_map_ != nullptr && gather_dev_cap_tokens_ >= m * gather_cap_tokens_;
+    if (qsa_union_on) {
+        const int row_stride = gather_cap_tokens_;
+        int32_t* idx_rows = reinterpret_cast<int32_t*>(alloc_f32((size_t)m * (size_t)row_stride));
+        int32_t* union_list = reinterpret_cast<int32_t*>(alloc_f32((size_t)m * (size_t)row_stride));
+        int32_t* union_count = reinterpret_cast<int32_t*>(alloc_f32(1));
+        int32_t* sel_dev = reinterpret_cast<int32_t*>(alloc_f32(512));
+        float* bsc0 = alloc_f32(max_nb);
+        float* bsc1 = alloc_f32(max_nb);
+        const float qidx_scale = 1.0f / std::sqrt((float)id);
+        int row_ntok[4] = {0, 0, 0, 0};
+        for (int r = 0; r < m; r += 2) {
+            if (r + 1 < m) {
+                const int64_t vis0 = pos0 + r + 1, vis1 = pos0 + r + 2;
+                const int64_t nb0 = vis0 / cr, nb1 = vis1 / cr;
+                if ((uint64_t)nb1 > pooled_blocks_cap_)
+                    throw std::runtime_error("verify QSA pooled nb capacity");
+                cuda::qsa_block_scores_m2(qidx_all + (size_t)r * ih * id,
+                                          qidx_all + (size_t)(r + 1) * ih * id,
+                                          ls.pooled, (int)nb0, (int)nb1, ih, id,
+                                          qidx_scale, bsc0, bsc1, 0);
+                for (int j = 0; j < 2; ++j) {
+                    const int64_t vis = pos0 + r + j + 1;
+                    const int64_t nb = vis / cr;
+                    const int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
+                    const int n_tok = (int)((int64_t)ksel * cr + (vis - nb * cr));
+                    if (n_tok > row_stride) throw std::runtime_error("verify QSA union row cap");
+                    cuda::qsa_topk_blocks(j == 0 ? bsc0 : bsc1, (int)nb, ksel, sel_dev, 0);
+                    cuda::qsa_expand_indices(sel_dev, ksel, (int)nb, (int)vis, cr,
+                                             idx_rows + (size_t)(r + j) * row_stride, n_tok, 0);
+                    row_ntok[r + j] = n_tok;
+                }
+            } else {
+                const int64_t vis = pos0 + r + 1;
+                const int64_t nb = vis / cr;
+                if ((uint64_t)nb > pooled_blocks_cap_)
+                    throw std::runtime_error("verify QSA pooled nb capacity");
+                cuda::qsa_block_scores(qidx_all + (size_t)r * ih * id, ls.pooled, (int)nb, ih, id,
+                                       qidx_scale, bsc0, 0);
+                const int ksel = (int)std::min<int64_t>(cfg.indexer_block_topk, nb);
+                const int n_tok = (int)((int64_t)ksel * cr + (vis - nb * cr));
+                if (n_tok > row_stride) throw std::runtime_error("verify QSA union row cap");
+                cuda::qsa_topk_blocks(bsc0, (int)nb, ksel, sel_dev, 0);
+                cuda::qsa_expand_indices(sel_dev, ksel, (int)nb, (int)vis, cr,
+                                         idx_rows + (size_t)r * row_stride, n_tok, 0);
+                row_ntok[r] = n_tok;
+            }
+        }
+        const int max_visible = (int)(pos0 + m);
+        const int bmp_words = (max_visible + 31) / 32;
+        cuda_ok(cudaMemsetAsync(qsa_union_bitmap_, 0, (size_t)bmp_words * sizeof(uint32_t), 0),
+                "qsa union bitmap clear");
+        cuda::qsa_union_set_bits(idx_rows, row_stride, m, pos0, cr, cfg.indexer_block_topk,
+                                 qsa_union_bitmap_, 0);
+        cuda::qsa_union_compact(qsa_union_bitmap_, bmp_words, union_list, qsa_union_map_,
+                                union_count, 0);
+        cuda::qsa_union_remap(idx_rows, row_stride, m, pos0, cr, cfg.indexer_block_topk,
+                              qsa_union_map_, 0);
+        cuda::kv_gather_planar_q8_indirect(kv_map_dev_, slot_base_blocks, union_list, union_count,
+                                           m * row_stride, gather_kq_dev_, gather_vq_dev_,
+                                           gather_ks_dev_, gather_vs_dev_, kvdim, kvh, 0);
+        for (int r = 0; r < m; ++r) {
+            const int n_tokens = row_ntok[r];
+            float* asc = alloc_f32((size_t)qh * n_tokens);
+            float* aprobs = alloc_f32((size_t)qh * n_tokens);
+            const int32_t* ridx = idx_rows + (size_t)r * row_stride;
+            cuda::attn_scores_q8(qrope_all + (size_t)r * qdim, gather_kq_dev_, gather_ks_dev_,
+                                 ridx, n_tokens, kvdim, qh, kvh, hd, scale, asc, 0);
+            cuda::attn_softmax(asc, aprobs, n_tokens, qh, 0);
+            cuda::attn_pv_q8(aprobs, gather_vq_dev_, gather_vs_dev_, ridx, n_tokens, kvdim, qh,
+                             kvh, hd, o_pre_all + (size_t)r * qdim, 0);
+        }
+        cuda::sigmoid_gate_mul_half(o_pre_all, gg_all, m * qdim, 0);
+        gemv_exl3_dense_rows(lw.qsa.o_proj, "dense", o_pre_all, m, out_batch, false);
+        return;
     }
 
     float* bscores = alloc_f32(max_nb);

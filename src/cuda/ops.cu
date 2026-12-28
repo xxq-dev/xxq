@@ -971,6 +971,82 @@ void qsa_plan_gather_m2_kernel(const int32_t* __restrict__ sel0,
     if (tid == 0) *new_cnt_out = (int32_t)sh_new;
 }
 
+__global__ void qsa_union_set_bits_kernel(const int32_t* __restrict__ idx_rows, int nmax, int m,
+                                          int64_t pos0, int cr, int block_topk,
+                                          uint32_t* __restrict__ bitmap) {
+    const int r = (int)blockIdx.y;
+    if (r >= m) return;
+    const int visible = (int)(pos0 + r + 1);
+    const int nb = visible / cr;
+    const int ksel = block_topk < nb ? block_topk : nb;
+    const int n = ksel * cr + (visible - nb * cr);
+    const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= n) return;
+    const int t = idx_rows[(size_t)r * (size_t)nmax + i];
+    atomicOr(&bitmap[t >> 5], 1u << (t & 31));
+}
+
+__global__ __launch_bounds__(512)
+void qsa_union_compact_kernel(const uint32_t* __restrict__ bitmap, int words,
+                              int32_t* __restrict__ union_list, uint32_t* __restrict__ map,
+                              int32_t* __restrict__ count) {
+    constexpr int NT = 512;
+    __shared__ uint32_t sh_warp[NT / 32];
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int per = (words + NT - 1) / NT;
+    const int w0 = tid * per;
+    const int w1 = (w0 + per < words) ? (w0 + per) : words;
+    uint32_t local = 0;
+    for (int i = w0; i < w1; ++i) local += (uint32_t)__popc(bitmap[i]);
+    uint32_t val = local;
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t n = __shfl_up_sync(0xffffffffu, val, off);
+        if (lane >= off) val += n;
+    }
+    if (lane == 31) sh_warp[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t wv = (lane < NT / 32) ? sh_warp[lane] : 0u;
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t n = __shfl_up_sync(0xffffffffu, wv, off);
+            if (lane >= off) wv += n;
+        }
+        if (lane < NT / 32) sh_warp[lane] = wv;
+    }
+    __syncthreads();
+    const uint32_t total = sh_warp[NT / 32 - 1];
+    const uint32_t warp_off = (warp > 0) ? sh_warp[warp - 1] : 0u;
+    uint32_t pos = warp_off + (val - local);
+    for (int i = w0; i < w1; ++i) {
+        uint32_t w = bitmap[i];
+        while (w) {
+            const int bit = __ffs((int)w) - 1;
+            const int t = (i << 5) + bit;
+            union_list[pos] = t;
+            map[t] = pos;
+            ++pos;
+            w &= w - 1;
+        }
+    }
+    if (tid == 0) *count = (int32_t)total;
+}
+
+__global__ void qsa_union_remap_kernel(int32_t* __restrict__ idx_rows, int nmax, int m,
+                                       int64_t pos0, int cr, int block_topk,
+                                       const uint32_t* __restrict__ map) {
+    const int r = (int)blockIdx.y;
+    if (r >= m) return;
+    const int visible = (int)(pos0 + r + 1);
+    const int nb = visible / cr;
+    const int ksel = block_topk < nb ? block_topk : nb;
+    const int n = ksel * cr + (visible - nb * cr);
+    const int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= n) return;
+    const int t = idx_rows[(size_t)r * (size_t)nmax + i];
+    idx_rows[(size_t)r * (size_t)nmax + i] = (int32_t)map[t];
+}
+
 // Fast multi-token GQA Q8 attention scores (qwen4 QSA shape: 16 q heads, 2 kv heads, head_dim 256).
 // Each CTA processes TPB=16 tokens for one kv-head; 8 warps own the 8 q-heads and keep q[8] in
 // registers across all TPB tokens, with zero shared memory and zero __syncthreads().
@@ -2147,7 +2223,7 @@ void kv_gather_planar_q8_indirect(const void* kv_map, int64_t slot_block_base,
     if (max_tokens <= 0) return;
     if (kv_dim != kv_heads * 256)
         throw std::runtime_error("kv_gather_planar_q8_indirect: bad kv shape");
-    const int blocks = (max_tokens < 64) ? max_tokens : 64;
+    const int blocks = (max_tokens < 256) ? max_tokens : 256;
     kv_gather_planar_q8_indirect_kernel<<<blocks, 64, 0, s>>>(
         reinterpret_cast<const uint8_t*>(kv_map), slot_block_base, indices, n_tokens_dev,
         k_out, v_out, k_scale_out, v_scale_out, kv_dim, kv_heads);
@@ -2163,6 +2239,27 @@ void qsa_plan_gather_m2(const int32_t* sel0, const int32_t* sel1, int ksel,
     qsa_plan_gather_m2_kernel<<<1, 512, 0, s>>>(
         sel0, sel1, ksel, nb0, tail0, nb1, tail1, cr, new_toks_out, new_cnt_out, r1_remap_out);
     check_cuda(cudaGetLastError(), "qsa_plan_gather_m2");
+}
+
+void qsa_union_set_bits(const int32_t* idx_rows, int nmax, int m, int64_t pos0, int cr,
+                        int block_topk, uint32_t* bitmap, cudaStream_t s) {
+    dim3 grid((unsigned)((nmax + 255) / 256), (unsigned)m);
+    qsa_union_set_bits_kernel<<<grid, 256, 0, s>>>(idx_rows, nmax, m, pos0, cr, block_topk,
+                                                   bitmap);
+    check_cuda(cudaGetLastError(), "qsa_union_set_bits");
+}
+
+void qsa_union_compact(const uint32_t* bitmap, int words, int32_t* union_list, uint32_t* map,
+                       int32_t* count, cudaStream_t s) {
+    qsa_union_compact_kernel<<<1, 512, 0, s>>>(bitmap, words, union_list, map, count);
+    check_cuda(cudaGetLastError(), "qsa_union_compact");
+}
+
+void qsa_union_remap(int32_t* idx_rows, int nmax, int m, int64_t pos0, int cr, int block_topk,
+                     const uint32_t* map, cudaStream_t s) {
+    dim3 grid((unsigned)((nmax + 255) / 256), (unsigned)m);
+    qsa_union_remap_kernel<<<grid, 256, 0, s>>>(idx_rows, nmax, m, pos0, cr, block_topk, map);
+    check_cuda(cudaGetLastError(), "qsa_union_remap");
 }
 
 void attn_scores_q8(const float* q, const int8_t* kq_cache, const uint16_t* k_scale,

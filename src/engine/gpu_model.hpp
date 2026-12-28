@@ -361,6 +361,9 @@ private:
     std::vector<int64_t> pooled_pending_block_;
     int64_t kv_deferred_pos_ = -1;         // GPU-cached token whose disk append is deferred to flush
     int gather_cap_tokens_ = 0;
+    int gather_dev_cap_tokens_ = 0;
+    uint32_t* qsa_union_map_ = nullptr;
+    uint32_t* qsa_union_bitmap_ = nullptr;
     uint16_t* gather_k_dev_ = nullptr;
     uint16_t* gather_v_dev_ = nullptr;
     uint16_t* gather_k_pin_ = nullptr;

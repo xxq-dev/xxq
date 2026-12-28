@@ -125,6 +125,12 @@ void qsa_plan_gather_m2(const int32_t* sel0, const int32_t* sel1, int ksel,
                         int nb0, int tail0, int nb1, int tail1, int cr,
                         int32_t* new_toks_out, int32_t* new_cnt_out, int32_t* r1_remap_out,
                         cudaStream_t s = 0);
+void qsa_union_set_bits(const int32_t* idx_rows, int nmax, int m, int64_t pos0, int cr,
+                        int block_topk, uint32_t* bitmap, cudaStream_t s = 0);
+void qsa_union_compact(const uint32_t* bitmap, int words, int32_t* union_list, uint32_t* map,
+                       int32_t* count, cudaStream_t s = 0);
+void qsa_union_remap(int32_t* idx_rows, int nmax, int m, int64_t pos0, int cr, int block_topk,
+                     const uint32_t* map, cudaStream_t s = 0);
 void attn_scores_q8(const float* q, const int8_t* kq_cache, const uint16_t* k_scale,
                     const int32_t* indices, int n_tokens, int kv_dim, int n_q_heads,
                     int n_kv_heads, int head_dim, float scale, float* scores, cudaStream_t s = 0);
