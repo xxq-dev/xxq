@@ -19,6 +19,7 @@
 #include "../ggml/ggml_quant.hpp"
 
 #include <cuda_fp16.h>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -761,13 +762,33 @@ __global__ void f32_to_f16_bits_kernel(const float* __restrict__ src, uint16_t* 
                                        int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
-    for (int64_t j = i; j < n; j += stride) dst[j] = f32_to_f16_bits(src[j]);
+    const bool aligned = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
+    if (aligned) {
+        const int64_t n4 = n >> 2;
+        for (int64_t q = i; q < n4; q += stride) {
+            const float4 v = *reinterpret_cast<const float4*>(src + 4 * q);
+            const __half2 h0 = __floats2half2_rn(v.x, v.y);
+            const __half2 h1 = __floats2half2_rn(v.z, v.w);
+            uint2 out;
+            std::memcpy(&out.x, &h0, 4);
+            std::memcpy(&out.y, &h1, 4);
+            *reinterpret_cast<uint2*>(dst + 4 * q) = out;
+        }
+        const int64_t tail_start = n4 << 2;
+        if (i < n - tail_start) dst[tail_start + i] = f32_to_f16_bits(src[tail_start + i]);
+    } else {
+        for (int64_t j = i; j < n; j += stride) dst[j] = f32_to_f16_bits(src[j]);
+    }
 }
 }  // namespace
 
 void f32_to_f16_bits(const float* src, uint16_t* dst, int64_t n_elems, cudaStream_t s) {
     if (n_elems <= 0) return;
-    const int64_t blocks = (n_elems + 255) / 256;
+    const bool aligned = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
+    const int64_t work = aligned ? ((n_elems >> 2) + 1) : n_elems;
+    const int64_t blocks = (work + 255) / 256;
     const int grid = (int)(blocks > 65535 ? 65535 : blocks);
     f32_to_f16_bits_kernel<<<grid, 256, 0, s>>>(src, dst, n_elems);
     cudaError_t err = cudaGetLastError();
