@@ -19,6 +19,8 @@
 #include "../loader/safetensors.hpp"
 #include "../util/json.hpp"
 #include "../model/config.hpp"
+#include "../ggml/gguf.hpp"
+#include "../ggml/ggml_quant.hpp"
 
 namespace xxq {
 
@@ -39,6 +41,17 @@ struct TensorMeta {
     uint64_t size = 0;
     int src_file = -1;
     uint64_t src_offset = 0;
+    int ggml_type = -1;       // >= 0: quantized bytes copied directly from source
+    bool host_blob = false;   // data held in ModelSource::raw_blobs[section + "/" + name]
+};
+
+struct GgufExpertLayout {
+    int file = -1;
+    int gate_type = 0, up_type = 0, down_type = 0;
+    uint64_t gate_tensor = 0, up_tensor = 0, down_tensor = 0;  // abs offset of expert 0
+    uint64_t gate_bytes = 0, up_bytes = 0, down_bytes = 0;     // per expert
+    uint32_t gate_off = 0, up_off = 0, down_off = 0;           // inside cache record
+    uint64_t record_bytes = 0;
 };
 
 struct SectionMeta {
@@ -68,6 +81,8 @@ struct ExpertPiece {
 
 class ModelSource {
 public:
+    enum class Format { Exl3, Gguf };
+    Format format = Format::Exl3;
     std::string model_dir;
     std::vector<std::string> file_paths;
     std::vector<uint64_t> file_sizes;
@@ -90,6 +105,14 @@ public:
     uint64_t ple_bytes = 0;
 
     uint64_t total_source_bytes = 0;
+
+    // GGUF state (empty for EXL3 checkpoints)
+    bool ple_q8 = false;
+    ggml::GgufFile gguf_main;
+    ggml::GgufFile gguf_ngram;
+    std::vector<GgufExpertLayout> gguf_expert;
+    GgufExpertLayout gguf_mtp_expert;  // virtual offsets inside the "mtp" section
+    std::map<std::string, std::vector<uint8_t>> raw_blobs;
 
     ModelSource() = default;
     ~ModelSource() { close(); }
@@ -115,6 +138,10 @@ public:
             ple_shard_offsets = std::move(o.ple_shard_offsets);
             ple_bytes = o.ple_bytes;
             total_source_bytes = o.total_source_bytes;
+            format = o.format; ple_q8 = o.ple_q8;
+            gguf_main = std::move(o.gguf_main); gguf_ngram = std::move(o.gguf_ngram);
+            gguf_expert = std::move(o.gguf_expert); gguf_mtp_expert = o.gguf_mtp_expert;
+            raw_blobs = std::move(o.raw_blobs);
             for (auto& fd : o.fds_) fd = -1;
             o.file_paths.clear(); o.file_sizes.clear();
         }
@@ -159,6 +186,19 @@ public:
         model_dir = dir;
         namespace fs = std::filesystem;
         if (!fs::is_directory(model_dir)) throw std::runtime_error("model directory not found: " + model_dir);
+        format = Format::Exl3;
+        bool has_exl3 = fs::exists(fs::path(model_dir) / "model.safetensors.index.json") ||
+                        fs::exists(fs::path(model_dir) / "model.safetensors");
+        if (!has_exl3) {
+            for (auto& ent : fs::directory_iterator(model_dir)) {
+                if (ent.is_regular_file() && ent.path().extension() == ".safetensors" &&
+                    ent.path().filename() != "ngram_embedding.safetensors") { has_exl3 = true; break; }
+            }
+        }
+        if (!has_exl3) {
+            open_gguf(model_dir);
+            return;
+        }
 
         // config.json
         Json cfg_json = parse_json_file((fs::path(model_dir) / "config.json").string());
@@ -522,6 +562,8 @@ public:
         if (token_id >= (uint64_t)e.shape[0]) throw std::runtime_error("token id out of range");
         return e.src_offset + (uint64_t)token_id * (uint64_t)e.shape[1] * 2;
     }
+
+    void open_gguf(const std::string& dir);
 
 private:
     std::vector<int> fds_;

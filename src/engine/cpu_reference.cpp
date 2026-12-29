@@ -1,6 +1,7 @@
 #include "cpu_reference.hpp"
 
 #include "../model/ngram.hpp"
+#include "../ggml/ggml_quant.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -296,6 +297,61 @@ std::vector<float> linear_exl3(const ModelWeights& W, const Exl3Ref& r, const st
     return exl3_gemv_rows(W, r, x, nullptr, out_half, threads);
 }
 
+std::vector<uint8_t> tensor_bytes(const ModelWeights& W, const TensorRef& t) {
+    if (!t.valid) throw std::runtime_error("missing tensor " + t.name);
+    if (t.host_blob) {
+        auto it = W.source.raw_blobs.find(t.section + "/" + t.name);
+        if (it == W.source.raw_blobs.end()) throw std::runtime_error("missing host blob " + t.name);
+        return it->second;
+    }
+    return W.source.read_at(t.src_file, t.src_offset, (size_t)t.size);
+}
+
+// Matrix-vector product for any LinearWeight (EXL3, raw F16/BF16/F32, or GGML-quantized bytes).
+std::vector<float> linear_matvec(const ModelWeights& W, const LinearWeight& w,
+                                 const std::vector<float>& x, bool out_half, int threads) {
+    if (w.is_exl3()) return exl3_gemv_rows(W, w.exl3, x, nullptr, out_half, threads);
+    if ((int)x.size() != w.n_in) throw std::runtime_error("linear matvec input size mismatch: " + w.t.name);
+    std::vector<float> y((size_t)w.n_out, 0.0f);
+    auto raw = tensor_bytes(W, w.t);
+    if (w.is_raw()) {
+        if ((int)raw.size() != w.n_in * w.n_out * (w.t.dtype == "F32" ? 4 : 2))
+            throw std::runtime_error("raw linear size mismatch: " + w.t.name);
+        if (w.t.dtype == "F32") {
+            const float* wf = reinterpret_cast<const float*>(raw.data());
+            parallel_for(w.n_out, threads, [&](int o) {
+                float a = dot_f32(wf + (size_t)o * w.n_in, x.data(), w.n_in);
+                y[(size_t)o] = out_half ? hval(a) : a;
+            });
+        } else {
+            const uint16_t* wh = reinterpret_cast<const uint16_t*>(raw.data());
+            const bool bf = w.t.dtype == "BF16";
+            parallel_for(w.n_out, threads, [&](int o) {
+                float a = bf ? dot_bf16(wh + (size_t)o * w.n_in, x.data(), w.n_in)
+                             : dot_f16(wh + (size_t)o * w.n_in, x.data(), w.n_in);
+                y[(size_t)o] = out_half ? hval(a) : a;
+            });
+        }
+        return y;
+    }
+    if (w.is_ggml()) {
+        const int type = w.t.ggml_type;
+        const int be = ggml::type_block_elems(type);
+        if (be <= 0 || raw.size() < (size_t)w.n_out * ggml::row_bytes(type, (uint64_t)w.n_in))
+            throw std::runtime_error("ggml linear size mismatch: " + w.t.name);
+        const size_t rowb = (size_t)ggml::row_bytes(type, (uint64_t)w.n_in);
+        parallel_for(w.n_out, threads, [&](int o) {
+            std::vector<float> wr((size_t)w.n_in);
+            ggml::dequant_row(type, raw.data() + (size_t)o * rowb, (size_t)w.n_in, wr.data());
+            float a = 0.0f;
+            for (int i = 0; i < w.n_in; ++i) a = std::fma(wr[(size_t)i], x[(size_t)i], a);
+            y[(size_t)o] = out_half ? hval(a) : a;
+        });
+        return y;
+    }
+    throw std::runtime_error("unsupported linear weight kind");
+}
+
 // Standard grouped RMSNorm (norm.cu order): y = (x * (weight_row + bias)) * rsqrt(mean(x^2)+eps).
 // Weight rows are cycled by row % groups. Output is fp32 or half-rounded values as floats.
 void rms_norm_rows(const float* x, int rows, int dim, const std::vector<float>& w, int groups,
@@ -401,7 +457,7 @@ void gated_residual_mix(const ModelWeights& W, const HCWeights& hc,
     }
 
     // down: [rank, H*D] F16 -> fp32
-    auto dm = tensor_matvec2d(W, hc.down, normed, false, threads);
+    auto dm = linear_matvec(W, hc.down, normed, false, threads);
     const int rank = (int)dm.size();
     std::vector<float> t(rank);
     for (int i = 0; i < rank; ++i) {
@@ -409,7 +465,7 @@ void gated_residual_mix(const ModelWeights& W, const HCWeights& hc,
         t[i] = silu_f(v);
     }
     // up: [H*D, rank] F16 -> fp32
-    auto g = tensor_matvec2d(W, hc.up, t, false, threads);
+    auto g = linear_matvec(W, hc.up, t, false, threads);
     std::vector<float> wgate(hc_dim);
     for (int i = 0; i < hc_dim; ++i) wgate[i] = sigmoid_f(g[i]);
 
@@ -423,7 +479,7 @@ void gated_residual_mix(const ModelWeights& W, const HCWeights& hc,
     for (int d = 0; d < D; ++d) mixed[d] = hval(mf[d] / (float)H);
 
     if (hc.use_combine) {
-        auto dinj = tensor_matvec2d(W, hc.inject, normed, false, threads);
+        auto dinj = linear_matvec(W, hc.inject, normed, false, threads);
         post.resize(H);
         for (int h = 0; h < H; ++h) post[h] = 2.0f * sigmoid_f(dinj[h] / (float)H);
     } else {
@@ -557,9 +613,9 @@ void gdn_forward(const ModelWeights& W, const LayerWeights& lw, CpuRefLayerState
 
     // Projections. The decode path consumes the fp32 qkv projection directly in the causal conv
     // (the conv state stores bf16-rounded inputs and the conv output is bf16); z, b, a are fp32.
-    auto qkv = linear_exl3(W, lw.gdn.in_qkv, x_half, false, threads);
+    auto qkv = linear_matvec(W, lw.gdn.in_qkv, x_half, false, threads);
 
-    auto z = linear_exl3(W, lw.gdn.in_z, x_half, false, threads);
+    auto z = linear_matvec(W, lw.gdn.in_z, x_half, false, threads);
     auto b = tensor_matvec2d(W, lw.gdn.in_b, x_half, false, threads);
     auto a = tensor_matvec2d(W, lw.gdn.in_a, x_half, false, threads);
 
@@ -674,7 +730,7 @@ void gdn_forward(const ModelWeights& W, const LayerWeights& lw, CpuRefLayerState
     std::vector<float> norm_f((size_t)nv * vd);
     for (size_t i = 0; i < norm_f.size(); ++i) norm_f[i] = fh(norm_bits[i]);
 
-    out = linear_exl3(W, lw.gdn.out_proj, norm_f, false, threads);
+    out = linear_matvec(W, lw.gdn.out_proj, norm_f, false, threads);
     (void)H;
 }
 
@@ -704,7 +760,7 @@ void qsa_forward(const ModelWeights& W, const LayerWeights& lw, CpuRefLayerState
     auto k_ln_w = load_half_vec(W, lw.qsa.k_layernorm, id);
 
     // --- indexer planes ----------------------------------------------------------------
-    auto qk = linear_exl3(W, lw.qsa.index_qk, x_half, true, threads);  // [5*128] half
+    auto qk = linear_matvec(W, lw.qsa.index_qk, x_half, true, threads);  // [5*128] half
     std::vector<uint16_t> raw_k_bits(id);
     for (int d = 0; d < id; ++d) raw_k_bits[d] = hbits(qk[(size_t)ih * id + d]);
 
@@ -738,9 +794,9 @@ void qsa_forward(const ModelWeights& W, const LayerWeights& lw, CpuRefLayerState
     }
 
     // --- main projections --------------------------------------------------------------
-    auto qg = linear_exl3(W, lw.qsa.q_proj, x_half, true, threads);  // interleaved q/g
-    auto kp = linear_exl3(W, lw.qsa.k_proj, x_half, true, threads);
-    auto vp = linear_exl3(W, lw.qsa.v_proj, x_half, true, threads);
+    auto qg = linear_matvec(W, lw.qsa.q_proj, x_half, true, threads);  // interleaved q/g
+    auto kp = linear_matvec(W, lw.qsa.k_proj, x_half, true, threads);
+    auto vp = linear_matvec(W, lw.qsa.v_proj, x_half, true, threads);
 
     std::vector<uint16_t> qbits((size_t)qdim), gbits((size_t)qdim);
     for (int h = 0; h < q_heads; ++h) {
@@ -820,7 +876,7 @@ void qsa_forward(const ModelWeights& W, const LayerWeights& lw, CpuRefLayerState
     std::vector<float> of((size_t)qdim);
     for (size_t i = 0; i < of.size(); ++i) of[i] = fh(o_bits[i]);
 
-    out = linear_exl3(W, lw.qsa.o_proj, of, false, threads);
+    out = linear_matvec(W, lw.qsa.o_proj, of, false, threads);
     (void)H;
 }
 
@@ -880,11 +936,11 @@ void moe_forward(const ModelWeights& W, int layer_idx, const LayerWeights& lw,
     // Shared expert gate (F16 raw weight [1,H]) and GatedMLP.
     auto sg_logit = tensor_matvec2d(W, lw.moe.shared_gate, x_half, false, threads);
     float sg = sigmoid_f(sg_logit[0]);
-    auto sgy = linear_exl3(W, lw.moe.shared.gate, x_half, true, threads);
-    auto suy = linear_exl3(W, lw.moe.shared.up, x_half, true, threads);
+    auto sgy = linear_matvec(W, lw.moe.shared.gate, x_half, true, threads);
+    auto suy = linear_matvec(W, lw.moe.shared.up, x_half, true, threads);
     std::vector<float> sact;
     silu_mul_half(sgy, suy, sact);
-    auto sdown = linear_exl3(W, lw.moe.shared.down, sact, false, threads);
+    auto sdown = linear_matvec(W, lw.moe.shared.down, sact, false, threads);
 
     out.resize(H);
     for (int d = 0; d < H; ++d) out[d] = routed[d] + sdown[d] * sg;
@@ -1132,11 +1188,28 @@ CpuRefResult CpuReference::forward(CpuRefSession& st, int64_t token, const CpuRe
     if (opt.trace) res.trace.final_mixed = final_mixed;
 
     if (opt.compute_logits) {
-        if (opt.logits_subset.empty()) {
-            res.logits = linear_exl3(W_, W_.lm_head, final_mixed, true, threads_);
+        if (W_.lm_head.is_exl3()) {
+            if (opt.logits_subset.empty()) {
+                res.logits = linear_exl3(W_, W_.lm_head.exl3, final_mixed, true, threads_);
+            } else {
+                res.logits = exl3_gemv_rows(W_, W_.lm_head.exl3, final_mixed, &opt.logits_subset, true,
+                                            threads_);
+                res.logits_rows = opt.logits_subset;
+            }
         } else {
-            res.logits = exl3_gemv_rows(W_, W_.lm_head, final_mixed, &opt.logits_subset, true, threads_);
-            res.logits_rows = opt.logits_subset;
+            auto full = linear_matvec(W_, W_.lm_head, final_mixed, true, threads_);
+            if (opt.logits_subset.empty()) {
+                res.logits = std::move(full);
+            } else {
+                res.logits.resize(opt.logits_subset.size());
+                for (size_t i = 0; i < opt.logits_subset.size(); ++i) {
+                    const int64_t id = opt.logits_subset[i];
+                    if (id < 0 || id >= (int64_t)full.size())
+                        throw std::runtime_error("logits subset row out of range");
+                    res.logits[i] = full[(size_t)id];
+                }
+                res.logits_rows = opt.logits_subset;
+            }
         }
     }
     st.cache_len++;

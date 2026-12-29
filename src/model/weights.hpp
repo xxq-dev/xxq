@@ -27,6 +27,8 @@ struct TensorRef {
     uint64_t size = 0;
     int src_file = -1;         // source shard index
     uint64_t src_offset = 0;   // absolute offset in the source shard
+    int ggml_type = -1;        // >=0: GGML-quantized tensor bytes (dtype == "GGML")
+    bool host_blob = false;    // data materialized in ModelSource::raw_blobs
     uint64_t numel() const {
         uint64_t n = 1;
         for (auto d : shape) n *= (uint64_t)d;
@@ -46,25 +48,43 @@ struct Exl3Ref {
     size_t svh_bytes() const { return (size_t)n_out * 2; }
 };
 
+// Generic matrix used by every projection (EXL3 trellis, GGML-quantized bytes, or raw
+// F16/BF16/F32 rows). All variants store W as row-major [n_out][n_in].
+struct LinearWeight {
+    enum class Kind : uint8_t { kNone, kExl3, kGgml, kRaw };
+    Kind kind = Kind::kNone;
+    int n_in = 0, n_out = 0;
+    std::string section;
+    Exl3Ref exl3;
+    TensorRef t;  // kRaw (dtype F16/BF16/F32) or kGgml (dtype "GGML", ggml_type set)
+    bool valid() const { return kind != Kind::kNone; }
+    bool is_exl3() const { return kind == Kind::kExl3; }
+    bool is_ggml() const { return kind == Kind::kGgml; }
+    bool is_raw() const { return kind == Kind::kRaw; }
+};
+
 struct HCWeights {
-    TensorRef hc_norm, down, up, inject;
+    TensorRef hc_norm;
+    LinearWeight down, up, inject;
     bool use_combine = true;
 };
 
 struct GdnWeights {
-    Exl3Ref in_qkv, in_z, out_proj;
+    LinearWeight in_qkv, in_z, out_proj;
     TensorRef in_b, in_a, a_log, dt_bias, conv1d, norm;
+    bool a_is_ssm_neg = false;  // GGUF stores ssm_a = -exp(A_log) in F32
+    bool vhead_interleaved = false; // GGUF maps v-head h -> k-head h % nk
 };
 
 struct QsaWeights {
-    Exl3Ref q_proj, k_proj, v_proj, o_proj;
+    LinearWeight q_proj, k_proj, v_proj, o_proj;
     TensorRef q_norm, k_norm;
-    Exl3Ref index_qk;
+    LinearWeight index_qk;
     TensorRef q_layernorm, k_layernorm;
 };
 
 struct SharedMlpWeights {
-    Exl3Ref gate, up, down;
+    LinearWeight gate, up, down;
 };
 
 struct MoeWeights {
@@ -104,8 +124,8 @@ struct PleWeights {
 struct MtpWeights {
     TensorRef pre_fc_norm_hidden;    // [H*hc] F16
     TensorRef pre_fc_norm_embedding; // [H] BF16
-    Exl3Ref fc_hidden;               // [H*hc] -> [H]
-    Exl3Ref fc_embedding;            // [H] -> [H]
+    LinearWeight fc_hidden;          // [H*hc] -> [H]
+    LinearWeight fc_embedding;       // [H] -> [H]
     HCWeights mixer;                 // use_combine = false
     LayerWeights layer;
     bool present = false;
@@ -117,7 +137,8 @@ public:
     ModelConfig cfg;
     TensorRef embed;
     HCWeights mixer;
-    Exl3Ref lm_head;
+    LinearWeight lm_head;
+    bool is_gguf = false;
     std::vector<LayerWeights> layers;
     bool has_ple = false;
     PleWeights ple;
@@ -128,7 +149,8 @@ public:
         cfg = ModelConfig::from_manifest(source.manifest);
         embed = resolve("embed", "model.language_model.embed_tokens.weight");
         mixer = load_hc("model.language_model.hyper_connection_mixer", false);
-        lm_head = load_exl3("lm_head", "lm_head");
+        is_gguf = source.format == ModelSource::Format::Gguf;
+        lm_head = load_linear("lm_head", "lm_head");
         layers.resize(cfg.num_hidden_layers);
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {
             std::string prefix = "model.language_model.layers." + std::to_string(i);
@@ -155,8 +177,8 @@ public:
             mtp.present = true;
             mtp.pre_fc_norm_hidden = resolve("mtp", "mtp.pre_fc_norm_hidden.weight");
             mtp.pre_fc_norm_embedding = resolve("mtp", "mtp.pre_fc_norm_embedding.weight");
-            mtp.fc_hidden = load_exl3("mtp", "mtp.fc_hidden");
-            mtp.fc_embedding = load_exl3("mtp", "mtp.fc_embedding");
+            mtp.fc_hidden = load_linear("mtp", "mtp.fc_hidden");
+            mtp.fc_embedding = load_linear("mtp", "mtp.fc_embedding");
             mtp.mixer = load_hc("mtp.hyper_connection_mixer", false);
             mtp.layer = load_layer("mtp.layers.0", "mtp", 0, true, true);
         }
@@ -171,6 +193,7 @@ public:
         r.valid = true; r.section = section; r.name = name; r.dtype = it->second.dtype;
         r.shape = it->second.shape; r.offset = it->second.offset; r.size = it->second.size;
         r.src_file = it->second.src_file; r.src_offset = it->second.src_offset;
+        r.ggml_type = it->second.ggml_type; r.host_blob = it->second.host_blob;
         return r;
     }
 
@@ -192,6 +215,32 @@ public:
         r.src_trellis_off = tr.src_offset; r.src_suh_off = su.src_offset; r.src_svh_off = sv.src_offset;
         r.valid = true;
         return r;
+    }
+
+    LinearWeight load_linear(const std::string& section, const std::string& prefix) const {
+        LinearWeight w;
+        Exl3Ref r = load_exl3(section, prefix);
+        if (r.valid) {
+            w.kind = LinearWeight::Kind::kExl3;
+            w.n_in = r.n_in; w.n_out = r.n_out;
+            w.section = section;
+            w.exl3 = r;
+            return w;
+        }
+        TensorRef t = resolve(section, prefix + ".weight");
+        if (t.valid) {
+            if (t.ggml_type >= 0) {
+                if (t.shape.size() != 2) throw std::runtime_error("GGML linear must be 2D: " + t.name);
+                w.kind = LinearWeight::Kind::kGgml;
+                w.n_out = (int)t.shape[0]; w.n_in = (int)t.shape[1]; w.t = t;
+            } else {
+                if (t.shape.size() != 2) throw std::runtime_error("raw linear must be 2D: " + t.name);
+                w.kind = LinearWeight::Kind::kRaw;
+                w.n_out = (int)t.shape[0]; w.n_in = (int)t.shape[1]; w.t = t;
+            }
+            return w;
+        }
+        return w;
     }
 
     Exl3Ref expert_exl3(int layer, int expert, const std::string& proj) const {
@@ -236,23 +285,39 @@ public:
         return load_exl3("mtp", pre);
     }
 
+    const std::vector<uint8_t>& host_blob(const TensorRef& t) const {
+        if (!t.host_blob) throw std::runtime_error("not a host blob: " + t.name);
+        auto it = source.raw_blobs.find(t.section + "/" + t.name);
+        if (it == source.raw_blobs.end()) throw std::runtime_error("missing host blob: " + t.name);
+        return it->second;
+    }
+    void read_raw(const TensorRef& t, void* dst, size_t n, uint64_t off = 0) const {
+        if (t.host_blob) {
+            const auto& b = host_blob(t);
+            if (off + n > b.size()) throw std::runtime_error("host blob read past end: " + t.name);
+            std::memcpy(dst, b.data() + off, n);
+        } else {
+            if (t.src_file < 0) throw std::runtime_error("missing tensor for raw read: " + t.name);
+            source.read_at(t.src_file, dst, n, t.src_offset + off);
+        }
+    }
     void read_bytes_into(const TensorRef& t, std::vector<uint8_t>& out) const {
-        if (!t.valid || t.src_file < 0) throw std::runtime_error("missing tensor for raw read");
+        if (!t.valid) throw std::runtime_error("missing tensor for raw read");
         out.resize(t.size);
-        source.read_at(t.src_file, out.data(), out.size(), t.src_offset);
+        read_raw(t, out.data(), out.size());
     }
     void read_i64(const TensorRef& t, std::vector<int64_t>& out) const {
         if (!t.valid) throw std::runtime_error("missing i64 tensor");
         if (t.size % 8) throw std::runtime_error("bad i64 tensor size");
         out.resize(t.size / 8);
-        source.read_at(t.src_file, out.data(), t.size, t.src_offset);
+        read_raw(t, out.data(), t.size);
     }
     std::vector<uint16_t> read_u16(const TensorRef& t, uint64_t count = 0) const {
         if (!t.valid) throw std::runtime_error("missing u16 tensor");
         uint64_t n = count ? count : t.size / 2;
         if (n * 2 > t.size) throw std::runtime_error("u16 read past tensor");
         std::vector<uint16_t> v(n);
-        source.read_at(t.src_file, v.data(), n * 2, t.src_offset);
+        read_raw(t, v.data(), n * 2);
         return v;
     }
     std::vector<float> read_f16_f32(const TensorRef& t, uint64_t count = 0) const {
@@ -266,7 +331,7 @@ public:
         if (!t.valid) throw std::runtime_error("missing half tensor");
         uint64_t n = count ? count : t.size / 2;
         std::vector<uint16_t> u(n);
-        source.read_at(t.src_file, u.data(), n * 2, t.src_offset);
+        read_raw(t, u.data(), n * 2);
         std::vector<float> v(n);
         if (t.dtype == "BF16") for (size_t i = 0; i < n; ++i) v[i] = bf16_to_f32(u[i]);
         else for (size_t i = 0; i < n; ++i) v[i] = f16_to_f32(u[i]);
@@ -275,10 +340,12 @@ public:
     std::vector<float> read_f32(const TensorRef& t) const {
         if (!t.valid) throw std::runtime_error("missing f32 tensor");
         std::vector<float> v(t.size / 4);
-        source.read_at(t.src_file, v.data(), t.size, t.src_offset);
+        read_raw(t, v.data(), t.size);
         return v;
     }
 
+    // Decode a LinearWeight (EXL3 path) to original-basis fp32 Wt[n_out][n_in].
+    std::vector<float> dequant(const LinearWeight& w) const { return dequant(w.exl3); }
     // Decode an EXL3 matrix to original-basis fp32 weights Wt[n_out][n_in].
     std::vector<float> dequant(const Exl3Ref& r) const {
         if (!r.valid || r.src_file < 0) throw std::runtime_error("invalid exl3 ref");
@@ -295,8 +362,7 @@ public:
         if (!embed.valid) throw std::runtime_error("missing embed tensor");
         if (token < 0 || token >= embed.shape[0]) throw std::runtime_error("token id out of range");
         std::vector<uint16_t> raw(cfg.hidden_size);
-        source.read_at(embed.src_file, raw.data(), raw.size() * 2,
-                       embed.src_offset + (uint64_t)token * raw.size() * 2);
+        read_raw(embed, raw.data(), raw.size() * 2, (uint64_t)token * raw.size() * 2);
         std::vector<float> out(cfg.hidden_size);
         // embed is BF16 in this checkpoint; fall back to fp16 if a variant stores F16
         if (embed.dtype == "BF16") for (int i = 0; i < cfg.hidden_size; ++i) out[i] = bf16_to_f32(raw[i]);
@@ -305,20 +371,36 @@ public:
     }
 
 private:
+    static TensorRef find_section(const ModelSource& src, const std::string& name) {
+        for (const char* sec : {"dense", "mtp"}) {
+            if (!src.has_section(sec)) continue;
+            auto it = src.section(sec).tensors.find(name);
+            if (it != src.section(sec).tensors.end()) {
+                TensorRef r;
+                r.valid = true; r.section = sec; r.name = name; r.dtype = it->second.dtype;
+                r.shape = it->second.shape; r.offset = it->second.offset; r.size = it->second.size;
+                r.src_file = it->second.src_file; r.src_offset = it->second.src_offset;
+                r.ggml_type = it->second.ggml_type; r.host_blob = it->second.host_blob;
+                return r;
+            }
+        }
+        return {};
+    }
+    LinearWeight make_linear(const TensorRef& t) const {
+        LinearWeight w;
+        if (!t.valid || t.shape.size() != 2) return w;
+        w.kind = t.ggml_type >= 0 ? LinearWeight::Kind::kGgml : LinearWeight::Kind::kRaw;
+        w.n_out = (int)t.shape[0]; w.n_in = (int)t.shape[1]; w.section = t.section; w.t = t;
+        return w;
+    }
     HCWeights load_hc(const std::string& prefix, bool combine) const {
         HCWeights h;
         h.use_combine = combine;
-        h.hc_norm = resolve("dense", prefix + ".hc_norm.weight");
-        if (!h.hc_norm.valid) h.hc_norm = resolve("mtp", prefix + ".hc_norm.weight");
-        h.down = resolve("dense", prefix + ".input_mix_weight_down.weight");
-        if (!h.down.valid) h.down = resolve("mtp", prefix + ".input_mix_weight_down.weight");
-        h.up = resolve("dense", prefix + ".input_mix_weight_up.weight");
-        if (!h.up.valid) h.up = resolve("mtp", prefix + ".input_mix_weight_up.weight");
-        if (combine) {
-            h.inject = resolve("dense", prefix + ".block_inject_weight.weight");
-            if (!h.inject.valid) h.inject = resolve("mtp", prefix + ".block_inject_weight.weight");
-        }
-        if (!h.hc_norm.valid || !h.down.valid || !h.up.valid || (combine && !h.inject.valid))
+        h.hc_norm = find_section(source, prefix + ".hc_norm.weight");
+        h.down = make_linear(find_section(source, prefix + ".input_mix_weight_down.weight"));
+        h.up = make_linear(find_section(source, prefix + ".input_mix_weight_up.weight"));
+        if (combine) h.inject = make_linear(find_section(source, prefix + ".block_inject_weight.weight"));
+        if (!h.hc_norm.valid || !h.down.valid() || !h.up.valid() || (combine && !h.inject.valid()))
             throw std::runtime_error("missing GatedResidual weights: " + prefix);
         return h;
     }
@@ -334,32 +416,34 @@ private:
         lw.mlp_hc = load_hc(prefix + ".mlp_hyper_connection", true);
         if (!lw.is_full) {
             std::string p = prefix + ".linear_attn";
-            lw.gdn.in_qkv = load_exl3(section, p + ".in_proj_qkv");
-            lw.gdn.in_z = load_exl3(section, p + ".in_proj_z");
-            lw.gdn.out_proj = load_exl3(section, p + ".out_proj");
+            lw.gdn.in_qkv = load_linear(section, p + ".in_proj_qkv");
+            lw.gdn.in_z = load_linear(section, p + ".in_proj_z");
+            lw.gdn.out_proj = load_linear(section, p + ".out_proj");
             lw.gdn.in_b = resolve(section, p + ".in_proj_b.weight");
             lw.gdn.in_a = resolve(section, p + ".in_proj_a.weight");
             lw.gdn.a_log = resolve(section, p + ".A_log");
             lw.gdn.dt_bias = resolve(section, p + ".dt_bias");
             lw.gdn.conv1d = resolve(section, p + ".conv1d.weight");
             lw.gdn.norm = resolve(section, p + ".norm.weight");
+            lw.gdn.a_is_ssm_neg = mtp ? false : (source.format == ModelSource::Format::Gguf);
+            lw.gdn.vhead_interleaved = (source.format == ModelSource::Format::Gguf);
         } else {
             std::string p = prefix + ".self_attn";
-            lw.qsa.q_proj = load_exl3(section, p + ".q_proj");
-            lw.qsa.k_proj = load_exl3(section, p + ".k_proj");
-            lw.qsa.v_proj = load_exl3(section, p + ".v_proj");
-            lw.qsa.o_proj = load_exl3(section, p + ".o_proj");
+            lw.qsa.q_proj = load_linear(section, p + ".q_proj");
+            lw.qsa.k_proj = load_linear(section, p + ".k_proj");
+            lw.qsa.v_proj = load_linear(section, p + ".v_proj");
+            lw.qsa.o_proj = load_linear(section, p + ".o_proj");
             lw.qsa.q_norm = resolve(section, p + ".q_norm.weight");
             lw.qsa.k_norm = resolve(section, p + ".k_norm.weight");
-            lw.qsa.index_qk = load_exl3(section, p + ".indexer.index_qk_proj");
+            lw.qsa.index_qk = load_linear(section, p + ".indexer.index_qk_proj");
             lw.qsa.q_layernorm = resolve(section, p + ".indexer.q_layernorm.weight");
             lw.qsa.k_layernorm = resolve(section, p + ".indexer.k_layernorm.weight");
         }
         lw.moe.gate = resolve(section, prefix + ".mlp.gate.weight");
         lw.moe.shared_gate = resolve(section, prefix + ".mlp.shared_expert_gate.weight");
-        lw.moe.shared.gate = load_exl3(section, prefix + ".mlp.shared_expert.gate_proj");
-        lw.moe.shared.up = load_exl3(section, prefix + ".mlp.shared_expert.up_proj");
-        lw.moe.shared.down = load_exl3(section, prefix + ".mlp.shared_expert.down_proj");
+        lw.moe.shared.gate = load_linear(section, prefix + ".mlp.shared_expert.gate_proj");
+        lw.moe.shared.up = load_linear(section, prefix + ".mlp.shared_expert.up_proj");
+        lw.moe.shared.down = load_linear(section, prefix + ".mlp.shared_expert.down_proj");
         return lw;
     }
 };
