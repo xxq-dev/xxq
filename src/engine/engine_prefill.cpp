@@ -802,7 +802,7 @@ void GpuModel::ensure_prefill_kv(int64_t tokens) {
         size_t free_b = 0, total_b = 0;
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill kv");
         const size_t need = total > old_total ? total - old_total : 0;
-        if (need + (100ull << 20) > free_b) {
+        if (need + (16ull << 20) > free_b) {
             char msg[256];
             std::snprintf(msg, sizeof(msg),
                           "prefill KV staging needs %.0f MiB but only %.0f MiB VRAM is free; "
@@ -2136,13 +2136,25 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         note_proj(lw.moe.shared.up, moe_proj_we, moe_proj_nin);
         note_proj(lw.moe.shared.down, moe_proj_we, moe_proj_nin);
     }
+    const size_t gdn_lin_floats =
+        [&]() {
+            const ModelConfig& c = W_.cfg;
+            const size_t nk = (size_t)c.linear_num_key_heads, nv = (size_t)c.linear_num_value_heads;
+            const size_t kd = (size_t)c.linear_key_head_dim, vd = (size_t)c.linear_value_head_dim;
+            const size_t zn = nv * vd;
+            const size_t channels = 2 * nk * kd + zn;
+            return 2 * channels + zn;
+        }();
     auto prefill_stage_need = [&](size_t chunk_s, size_t& attn_out, size_t& moe_out) {
         const ModelConfig& c = W_.cfg;
         const size_t D = (size_t)c.hidden_size, I = (size_t)c.moe_intermediate_size;
         const size_t E = (size_t)c.num_experts, K = (size_t)c.num_experts_per_tok;
         const size_t tile = std::min<size_t>(chunk_s, 1024u);
         const size_t layer_base = chunk_s * (2u * D + (size_t)H_);
-        attn_out = layer_base * 2u + tile * 40000u;
+        // GDN attention-phase scratch: per-token qkv/z/conv/core buffers for the 1024-token
+        // sub-tile plus the larger F16 dense projection scratch added below for GGUF.
+        const size_t gdn_tile_floats = tile * (gdn_lin_floats * 9u / 8u + 1024u);
+        attn_out = layer_base * 2u + gdn_tile_floats;
         moe_out = layer_base + chunk_s * (K * D + D + 2u * I + E);
         if (gguf_dense) {
             if (attn_proj_we > 0)
@@ -2282,7 +2294,10 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     if (cross_mirror) {
         size_t free_b = 0, total_b = 0;
         const size_t max_pos = (size_t)(cache_len_ + (int64_t)total_new);
-        const size_t pref_bytes = max_pos * kv_token_bytes();
+        // ensure_prefill_kv grows in 16k-token steps; reserve the exact rounded capacity so the
+        // arena planner never overcommits VRAM against a later KV staging growth.
+        const size_t pref_cap_toks = ((max_pos + 16383) / 16384) * 16384;
+        const size_t pref_bytes = pref_cap_toks * kv_token_bytes();
         auto arena_bytes_for = [&](size_t S) -> size_t {
             return (S * (size_t)H_ * (size_t)D_ + prefill_temp_need(S)) * sizeof(float);
         };
@@ -2299,7 +2314,9 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             shrunk_experts = true;
             cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill plan 2");
         }
-        const size_t margin = 200ull << 20;
+        // GGUF dense projections scratch lives inside the activation arena; legacy EXL3 keeps
+        // its lazy GEMM workspaces outside it, so only EXL3 needs the larger external margin.
+        const size_t margin = W_.is_gguf ? (32ull << 20) : (200ull << 20);
         const size_t budget = (free_b > pref_bytes + margin) ? free_b - pref_bytes - margin : 0;
         size_t lo = 1, hi = total_new, s_fit = 1;
         if (budget > 0) {
