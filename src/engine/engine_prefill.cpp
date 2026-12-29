@@ -1427,17 +1427,65 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     const int shared_aux_mark = (int)arena_used_;
     if (W_.is_gguf) {
         // Shared expert in bounded token tiles: gate/up scratch, activation, and down scratch
-        // stay fixed per tile instead of scaling with the full superchunk.
+        // stay fixed per tile instead of scaling with the full superchunk. When several tiles
+        // run, dequantize the three shared projections once and share the gate/up input F16.
         constexpr int kSharedTile = 4096;
+        const LinearWeight& swg = lw.moe.shared.gate;
+        const LinearWeight& swu = lw.moe.shared.up;
+        const LinearWeight& swd = lw.moe.shared.down;
+        const bool shared_ggml_ok = [&]() {
+            const LinearWeight* ws[3] = {&swg, &swu, &swd};
+            for (const LinearWeight* w : ws) {
+                if (!w->valid() || !w->is_ggml() || (w->n_in % 64) != 0 || (w->n_out % 2) != 0)
+                    return false;
+            }
+            return true;
+        }();
+        const bool cache_shared_w = m > kSharedTile && shared_ggml_ok;
+        uint16_t* swg16 = nullptr;
+        uint16_t* swu16 = nullptr;
+        uint16_t* swd16 = nullptr;
+        size_t shared_work_end = (size_t)shared_aux_mark;
+        if (cache_shared_w) {
+            arena_used_ = (size_t)shared_aux_mark;
+            auto cache_one = [&](const LinearWeight& w) -> uint16_t* {
+                const size_t we = (size_t)w.n_out * (size_t)w.n_in;
+                uint16_t* dst = reinterpret_cast<uint16_t*>(alloc_f32((int)((we + 1) / 2)));
+                cuda::ggml_dequant_to_f16(tensor_dev_ptr(w.t), w.t.ggml_type, (int)we, dst, 0);
+                return dst;
+            };
+            swg16 = cache_one(swg);
+            swu16 = cache_one(swu);
+            swd16 = cache_one(swd);
+            shared_work_end = arena_used_;
+        }
+        const int shared_nin = swg.valid() ? swg.n_in : 0;
+        const bool share_shared_x =
+            shared_ggml_ok && swu.n_in == shared_nin &&
+            swu.n_out % 2 == 0;
         for (int off = 0; off < m; off += kSharedTile) {
             const int mm = std::min(kSharedTile, m - off);
-            arena_used_ = (size_t)shared_aux_mark;
+            arena_used_ = shared_work_end;
             float* sgy = alloc_f32((size_t)mm * I);
             float* suy = alloc_f32((size_t)mm * I);
-            dense_gemv_rows(lw.moe.shared.gate, x_batch + (size_t)off * D_, mm, sgy, true);
-            dense_gemv_rows(lw.moe.shared.up, x_batch + (size_t)off * D_, mm, suy, true);
+            const size_t tile_mark = arena_used_;
+            uint16_t* xh = nullptr;
+            if (share_shared_x && mm >= 16 && shared_nin > 16 && (shared_nin % 32) == 0) {
+                xh = reinterpret_cast<uint16_t*>(
+                    alloc_f32((int)(((size_t)mm * shared_nin + 1) / 2)));
+                cuda::f32_to_f16_bits(x_batch + (size_t)off * D_, xh,
+                                      (int64_t)mm * shared_nin, 0);
+            }
+            const size_t tile_tail = arena_used_;
+            const float* xoff = x_batch + (size_t)off * D_;
+            arena_used_ = tile_tail;
+            dense_gemv_rows_pre(swg, xoff, xh, shared_nin, swg16, mm, sgy, true);
+            arena_used_ = tile_tail;
+            dense_gemv_rows_pre(swu, xoff, xh, shared_nin, swu16, mm, suy, true);
             cuda::silu_mul_f32(sgy, suy, sgy, mm * I, 0);
-            dense_gemv_rows(lw.moe.shared.down, sgy, mm, sdown + (size_t)off * H, false);
+            arena_used_ = tile_mark;  // xh no longer needed
+            dense_gemv_rows_pre(swd, sgy, nullptr, 0, swd16, mm, sdown + (size_t)off * H,
+                                false);
         }
         arena_used_ = (size_t)shared_aux_mark;
     } else {
@@ -2549,6 +2597,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     const bool gguf_dense = W_.is_gguf;
     size_t attn_proj_we = 0, attn_proj_nin = 0, moe_proj_we = 0, moe_proj_nin = 0;
     size_t qsa_out_we = 0, qsa_out_nin = 0, gdn_cache_floats = 0;
+    size_t shared_cache_floats = 0;
     auto note_proj = [&](const LinearWeight& lw, size_t& we, size_t& nin) {
         if (!lw.valid() || !lw.is_ggml()) return;
         const size_t w = (size_t)lw.n_out * (size_t)lw.n_in;
@@ -2578,6 +2627,21 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         note_proj(lw.moe.shared.gate, moe_proj_we, moe_proj_nin);
         note_proj(lw.moe.shared.up, moe_proj_we, moe_proj_nin);
         note_proj(lw.moe.shared.down, moe_proj_we, moe_proj_nin);
+        {
+            const LinearWeight* sws[3] = {&lw.moe.shared.gate, &lw.moe.shared.up,
+                                          &lw.moe.shared.down};
+            size_t sum = 0;
+            bool ok = true;
+            for (const LinearWeight* w : sws) {
+                if (!w->valid() || !w->is_ggml() || (w->n_in % 64) != 0 ||
+                    (w->n_out % 2) != 0) {
+                    ok = false;
+                    break;
+                }
+                sum += ((size_t)w->n_out * (size_t)w->n_in + 1) / 2;
+            }
+            if (ok && sum > shared_cache_floats) shared_cache_floats = sum;
+        }
     }
     const bool gguf_attn_layout = W_.is_gguf;
     const size_t gdn_channels = [&]() {
@@ -2672,8 +2736,12 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             const size_t moe_tile = std::min<size_t>(chunk_s, 4096u);
             const size_t moe_kd = gguf_stream_moe ? 0u : K * D;
             moe_out = layer_base + chunk_s * (moe_kd + D + 4u * K + E) + moe_tile * 2u * I;
-            if (moe_proj_we > 0)
-                moe_out += (moe_proj_we + moe_tile * moe_proj_nin + 1u) / 2u;
+            if (moe_proj_we > 0) {
+                const bool shared_cache = chunk_s > 4096u && shared_cache_floats > 0;
+                moe_out += shared_cache ? (shared_cache_floats +
+                                           (moe_tile * moe_proj_nin + 1u) / 2u)
+                                        : (moe_proj_we + moe_tile * moe_proj_nin + 1u) / 2u;
+            }
         } else {
             // GDN attention-phase scratch: per-token qkv/z/conv/core buffers for the 1024-token
             // sub-tile plus the larger F16 dense projection scratch added below for GGUF.
