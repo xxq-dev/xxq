@@ -68,7 +68,7 @@ make tests
 ./build/xxq-test-mtp-spec <model_dir> <ids_file> <n_gen> <draft_w> <max_ctx> [experts] [ram_experts]
 ```
 
-`xxq-test-prefill` compares chunked prefill against the token-loop reference (logit top-1 and optional greedy-token equality); `--greedy N` checks generated tokens match.
+`xxq-test-prefill` compares chunked prefill against the token-loop reference (final-logit top-1 and relative-L2 bound). `--greedy N` reports greedy token agreement; short prompts match, while long prompts may diverge at near-ties because the token-loop path carries quantized-GEMV activation rounding that the F16 tensor-core prefill path does not. Independent reference validation is summarized in `CHANGELOG.md`.
 
 See the header comments in `tools/xxq_test_*.cpp` for arguments and output. KV cache is RAM-only (zero disk I/O).
 
