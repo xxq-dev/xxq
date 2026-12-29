@@ -1880,8 +1880,8 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     cuda::f16_gemm_tc_tasks(task_dev, (int)tv.size(), blocks, 0);
                 }
             };
-            auto launch_quant_tasks = [&](const std::vector<cuda::F16QuantGemmTask>& tv, int blocks,
-                                          int wtype, int bm) {
+            auto launch_quant_tasks = [&](const std::vector<cuda::F16QuantGemmTask>& tv,
+                                          int blocks, int wtype) {
                 if (gguf_task_pin_ && gguf_task_ev_[0]) {
                     const int slot = gguf_task_next_++ & 15;
                     if (gguf_task_used_[slot]) {
@@ -1895,7 +1895,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     std::memcpy(pin, tv.data(), bytes);
                     cuda_ok(cudaMemcpyAsync(dev, pin, bytes, cudaMemcpyHostToDevice, 0),
                             "gguf quant tasks h2d");
-                    cuda::f16_quant_gemm_tasks(dev, (int)tv.size(), blocks, wtype, bm, 0);
+                    cuda::f16_quant_gemm_tasks_dyn(dev, (int)tv.size(), blocks, wtype, 0);
                     cuda_ok(cudaEventRecord(gguf_task_ev_[slot], 0), "gguf quant task ev");
                     gguf_task_used_[slot] = true;
                 } else {
@@ -1903,7 +1903,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     const size_t bytes = tv.size() * sizeof(cuda::F16QuantGemmTask);
                     cuda_ok(cudaMemcpy(dev, tv.data(), bytes, cudaMemcpyHostToDevice),
                             "gguf quant tasks h2d");
-                    cuda::f16_quant_gemm_tasks(dev, (int)tv.size(), blocks, wtype, bm, 0);
+                    cuda::f16_quant_gemm_tasks_dyn(dev, (int)tv.size(), blocks, wtype, 0);
                 }
             };
             auto is_host_ptr = [&](const uint8_t* p) -> bool {
@@ -2241,16 +2241,10 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     cuda::gather_group_f32_to_f16(x_batch, H, tid_dev, Abuf, gg, 0);
                 }
                 if (use_fused_quant) {
-                    std::vector<cuda::F16QuantGemmTask> gu128, gu256, gu_alt128, gu_alt256,
-                        dn128, dn256;
-                    gu128.reserve((size_t)gmax * 2 + 2);
-                    gu256.reserve((size_t)gmax * 2 + 2);
-                    gu_alt128.reserve((size_t)gmax + 2);
-                    gu_alt256.reserve((size_t)gmax + 2);
-                    dn128.reserve((size_t)gmax + 2);
-                    dn256.reserve((size_t)gmax + 2);
-                    int gu128_blocks = 0, gu256_blocks = 0, alt128_blocks = 0,
-                        alt256_blocks = 0, dn128_blocks = 0, dn256_blocks = 0;
+                    std::vector<cuda::F16QuantGemmTask> gu, gu_alt, dn;
+                    gu.reserve((size_t)gmax * 2 + 2);
+                    gu_alt.reserve((size_t)gmax + 2);
+                    dn.reserve((size_t)gmax + 2);
                     const bool same_gu = (el.gate_type == el.up_type);
                     const int n_tiles_g = (I + 63) / 64;
                     const int n_tiles_d = (H + 63) / 64;
@@ -2265,16 +2259,22 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                    ? 256
                                    : 128;
                     };
-                    auto push_gu = [&](const cuda::F16QuantGemmTask& t, int bm, bool alt) {
-                        std::vector<cuda::F16QuantGemmTask>* v =
-                            alt ? (bm == 256 ? &gu_alt256 : &gu_alt128)
-                                : (bm == 256 ? &gu256 : &gu128);
-                        int& blocks = alt ? (bm == 256 ? alt256_blocks : alt128_blocks)
-                                          : (bm == 256 ? gu256_blocks : gu128_blocks);
-                        cuda::F16QuantGemmTask tw = t;
-                        tw.block_start = blocks;
-                        v->push_back(tw);
-                        blocks += t.m_tiles * n_tiles_g;
+                    // Mixed BM128/256 tasks run in one kernel launch with the larger tiles first
+                    // (longest-processing-time order) so both tile sizes share full waves.
+                    auto finalize_list = [](std::vector<cuda::F16QuantGemmTask>& v) -> int {
+                        std::stable_sort(v.begin(), v.end(),
+                                         [](const cuda::F16QuantGemmTask& a,
+                                            const cuda::F16QuantGemmTask& b) {
+                                             const bool a256 = a.m_tiles * 128 < a.m;
+                                             const bool b256 = b.m_tiles * 128 < b.m;
+                                             return a256 > b256;
+                                         });
+                        int blocks = 0;
+                        for (auto& t : v) {
+                            t.block_start = blocks;
+                            blocks += t.m_tiles * ((t.n + 63) / 64);
+                        }
+                        return blocks;
                     };
                     for (int gi = 0; gi < ne; ++gi) {
                         const auto& en = grp.entries[(size_t)gi];
@@ -2292,19 +2292,20 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                         gt.k = H;
                         gt.m_tiles = m_tiles;
                         gt.n_tiles = n_tiles_g;
-                        push_gu(gt, bm, false);
+                        gu.push_back(gt);
                         gt.b = base + el.up_off;
                         gt.y = Uout + (size_t)r_off * I;
-                        push_gu(gt, bm, !same_gu);
+                        if (same_gu)
+                            gu.push_back(gt);
+                        else
+                            gu_alt.push_back(gt);
                     }
-                    if (!gu128.empty())
-                        launch_quant_tasks(gu128, gu128_blocks, el.gate_type, 128);
-                    if (!gu256.empty())
-                        launch_quant_tasks(gu256, gu256_blocks, el.gate_type, 256);
-                    if (!gu_alt128.empty())
-                        launch_quant_tasks(gu_alt128, alt128_blocks, el.up_type, 128);
-                    if (!gu_alt256.empty())
-                        launch_quant_tasks(gu_alt256, alt256_blocks, el.up_type, 256);
+                    const int gu_blocks = finalize_list(gu);
+                    const int alt_blocks = finalize_list(gu_alt);
+                    if (!gu.empty())
+                        launch_quant_tasks(gu, gu_blocks, el.gate_type);
+                    if (!gu_alt.empty())
+                        launch_quant_tasks(gu_alt, alt_blocks, el.up_type);
                     cuda::silu_mul_f32_to_f16(Gout, Uout, Abuf, (int64_t)rows * I, 0);
                     for (int gi = 0; gi < ne; ++gi) {
                         const auto& en = grp.entries[(size_t)gi];
@@ -2323,20 +2324,11 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                         dt.k = I;
                         dt.m_tiles = m_tiles;
                         dt.n_tiles = n_tiles_d;
-                        if (bm == 256) {
-                            dt.block_start = dn256_blocks;
-                            dn256.push_back(dt);
-                            dn256_blocks += m_tiles * n_tiles_d;
-                        } else {
-                            dt.block_start = dn128_blocks;
-                            dn128.push_back(dt);
-                            dn128_blocks += m_tiles * n_tiles_d;
-                        }
+                        dn.push_back(dt);
                     }
-                    if (!dn128.empty())
-                        launch_quant_tasks(dn128, dn128_blocks, el.down_type, 128);
-                    if (!dn256.empty())
-                        launch_quant_tasks(dn256, dn256_blocks, el.down_type, 256);
+                    const int dn_blocks = finalize_list(dn);
+                    if (!dn.empty())
+                        launch_quant_tasks(dn, dn_blocks, el.down_type);
                     if (gguf_stage_ev_[2 + buf]) {
                         cuda_ok(cudaEventRecord(gguf_stage_ev_[2 + buf], 0),
                                 "gguf stage done ev");

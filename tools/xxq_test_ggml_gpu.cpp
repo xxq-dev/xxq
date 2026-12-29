@@ -1152,6 +1152,50 @@ void test_quant_gemm_fused() {
                   fmt("fused quant GEMM bm=%d bit-identical (%s, %d tasks, max_abs=%.3g)",
                       qbm, type_name(type), n_tasks, max_abs));
         }
+        {
+            // Mixed BM128/256 task list through the unified dynamic-height kernel.
+            int dyn_blocks = 0;
+            for (int i = 0; i < n_tasks; ++i) {
+                const int c = shapes[i].m;
+                const int n128 = (c + 127) / 128, n256 = (c + 255) / 256;
+                const int bm = (n256 * 304 < n128 * 176) ? 256 : 128;
+                const int qmt = (c + bm - 1) / bm, qnt = (shapes[i].n + 63) / 64;
+                qt[i].m_tiles = qmt; qt[i].n_tiles = qnt; qt[i].block_start = dyn_blocks;
+                dyn_blocks += qmt * qnt;
+            }
+            if (ok) {
+                CudaBuf qt_dev(qt.size() * sizeof(qt[0])), rt_dev(rt.size() * sizeof(rt[0]));
+                ok = qt_dev.alloc(qt.size() * sizeof(qt[0])) &&
+                     rt_dev.alloc(rt.size() * sizeof(rt[0])) &&
+                     qt_dev.upload(qt.data(), qt.size() * sizeof(qt[0])) &&
+                     rt_dev.upload(rt.data(), rt.size() * sizeof(rt[0]));
+                if (ok) {
+                    xxq::cuda::f16_gemm_tc_tasks(static_cast<const xxq::cuda::F16GemmTask*>(rt_dev.p),
+                                                 n_tasks, r_blocks, 0);
+                    xxq::cuda::f16_quant_gemm_tasks_dyn(
+                        static_cast<const xxq::cuda::F16QuantGemmTask*>(qt_dev.p), n_tasks,
+                        dyn_blocks, type, 0);
+                }
+            }
+            ok = ok && cuda_sync_ok("quant_gemm_fused_dyn");
+            bool exact = ok;
+            double max_abs = 0.0;
+            for (int i = 0; i < n_tasks && ok; ++i) {
+                const size_t ne = (size_t)shapes[i].m * shapes[i].n;
+                std::vector<float> yo(ne), yr(ne);
+                ok = y[i].download(yo.data(), ne * 4) && yref[i].download(yr.data(), ne * 4);
+                if (ok) {
+                    for (size_t j = 0; j < ne; ++j) {
+                        if (std::isnan(yo[j]) || std::isnan(yr[j])) exact = false;
+                        max_abs = std::max(max_abs, (double)std::fabs(yo[j] - yr[j]));
+                        if (std::memcmp(&yo[j], &yr[j], 4) != 0) exact = false;
+                    }
+                }
+            }
+            check(ok && exact,
+                  fmt("fused quant GEMM mixed-BM dyn bit-identical (%s, %d tasks, max_abs=%.3g)",
+                      type_name(type), n_tasks, max_abs));
+        }
 
     }
     check(!xxq::cuda::quant_gemm_type_supported(kQ8_0),

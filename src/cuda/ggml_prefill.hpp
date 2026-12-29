@@ -59,5 +59,9 @@ struct F16QuantGemmTask {
 bool quant_gemm_type_supported(int ggml_type);
 void f16_quant_gemm_tasks(const F16QuantGemmTask* tasks_dev, int n_tasks, int total_blocks,
                           int ggml_type, int bm = 128, cudaStream_t s = 0);
+// Mixed BM=128/256 task list in one launch (BM inferred per task from m_tiles/m; requires
+// N % 64 == 0 and K % 256 == 0). Tasks should be ordered with BM256 first for best tail fill.
+void f16_quant_gemm_tasks_dyn(const F16QuantGemmTask* tasks_dev, int n_tasks, int total_blocks,
+                              int ggml_type, cudaStream_t s = 0);
 
 }  // namespace xxq::cuda
