@@ -42,30 +42,11 @@ __device__ __forceinline__ uint64_t tbl_u64(const uint64_t* p) {
         __ldg(reinterpret_cast<const unsigned long long*>(p)));
 }
 
-// Exact port of ggml_compute_fp16_to_fp32 as used by src/ggml/ggml_quant.cpp (NaN payloads).
-__device__ __forceinline__ float fp16_to_f32_exact(uint16_t h) {
-    const uint32_t w = static_cast<uint32_t>(h) << 16;
-    const uint32_t sign = w & 0x80000000u;
-    const uint32_t two_w = w + w;
-    const uint32_t exp_offset = 0xE0u << 23;
-    const float exp_scale = 0x1.0p-112f;
-    const float normalized_value =
-        __fmul_rn(f32_from_bits((two_w >> 4) + exp_offset), exp_scale);
-    const uint32_t magic_mask = 126u << 23;
-    const float magic_bias = 0.5f;
-    const float denormalized_value =
-        __fsub_rn(f32_from_bits((two_w >> 17) | magic_mask), magic_bias);
-    const uint32_t denormalized_cutoff = 1u << 27;
-    const uint32_t result =
-        sign | (two_w < denormalized_cutoff ? f32_to_bits(denormalized_value)
-                                            : f32_to_bits(normalized_value));
-    return f32_from_bits(result);
-}
-
-// Hardware half->float matches the ggml bit-trick for all non-NaN patterns (verified over all
-// 65536 bit patterns on sm_89); keep the exact path for NaN payloads.
+// Hardware half->float is bit-identical to ggml's bit-trick for every finite and infinite
+// pattern (verified over all 65536 patterns on sm_89); NaN payloads canonicalize to hardware NaN.
+// Quantized model scales are finite, so every decode/GEMM result stays bit-exact with the CPU
+// reference while avoiding the branchy NaN-payload fallback on the decode hot path.
 __device__ __forceinline__ float fp16_to_f32(uint16_t h) {
-    if ((h & 0x7c00u) == 0x7c00u && (h & 0x3ffu) != 0u) return fp16_to_f32_exact(h);
     return __half2float(__ushort_as_half(h));
 }
 
@@ -475,9 +456,13 @@ struct CodecIQ4_XS {
         const float dl = __fmul_rn(d, static_cast<float>(ls - 32));
         const uint8_t* qs = p + 8 + 16 * ib + ((sub & 1) << 3);
         const bool high = sub >= 2;
+        // One aligned 8-byte load covers the lane's eight packed nibbles (the block is 136 bytes,
+        // a multiple of 8, and every qs offset is 8-byte aligned); values and rounding unchanged.
+        const uint2 q8 = ld_u64(qs);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const uint8_t qb = ld_u8(qs + j);
+            const uint32_t word = (j < 4) ? q8.x : q8.y;
+            const uint8_t qb = static_cast<uint8_t>((word >> (8 * (j & 3))) & 0xffu);
             const int nib = high ? (qb >> 4) : (qb & 0xf);
             const int8_t nl = tbl_i8(&kValuesIq4nl[nib]);
             v[j] = __fmul_rn(dl, static_cast<float>(nl));

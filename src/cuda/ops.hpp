@@ -116,6 +116,15 @@ void store_q8_planar_token(const int8_t* k_row, const int8_t* v_row, const uint1
 void kv_gather_planar_q8(const void* kv_map, int64_t slot_block_base, const int32_t* indices,
                          int n_tokens, int8_t* k_out, int8_t* v_out, uint16_t* k_scale_out,
                          uint16_t* v_scale_out, int kv_dim, int kv_heads, cudaStream_t s = 0);
+// Reuse rows from the previous selection's VRAM slab, fetching only new tokens from host-mapped KV.
+void kv_gather_planar_q8_cached(const void* kv_map, int64_t slot_block_base,
+                                const int32_t* indices, int n_tokens,
+                                const int32_t* prev_idx, int prev_n,
+                                const int8_t* prev_k, const int8_t* prev_v,
+                                const uint16_t* prev_ks, const uint16_t* prev_vs,
+                                int8_t* k_out, int8_t* v_out, uint16_t* k_scale_out,
+                                uint16_t* v_scale_out, int32_t* out_idx, int kv_dim,
+                                int kv_heads, cudaStream_t s = 0);
 void kv_gather_planar_q8_indirect(const void* kv_map, int64_t slot_block_base,
                                   const int32_t* indices, const int32_t* n_tokens_dev,
                                   int max_tokens, int8_t* k_out, int8_t* v_out,

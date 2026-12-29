@@ -263,31 +263,66 @@ __device__ __forceinline__ float dot_row_partial_block(const uint8_t* row, const
     constexpr int kPL = BlockCodec<TYPE>::kPerLane;
     const int n_blocks = n_in / kBE;
     float acc = 0.0f;
-#pragma unroll 4
-    for (int b = 0; b < n_blocks; ++b) {
-        float v[kPL];
-        BlockCodec<TYPE>::decode(row + static_cast<size_t>(b) * kBB, lane, v);
-        const int block_elem = b * kBE;
-        if constexpr (BlockCodec<TYPE>::kContigPerLane && kPL == 8) {
-            const bool vec = is_x16_aligned(x);
-            const float* xb =
-                x + static_cast<size_t>(block_elem) + BlockCodec<TYPE>::offset(lane, 0);
+    if constexpr (TYPE == kQ8_0) {
+        // Load eight 32-element Q8_0 blocks ahead before the strictly ordered FMA chain. Keeping
+        // the per-block FMAs in sequence preserves bit-exact results while giving each warp eight
+        // outstanding weight/x loads instead of one (the low-occupancy HC decode kernels were
+        // memory-latency bound at ~45 GB/s).
+        int b = 0;
+        for (; b + 8 <= n_blocks; b += 8) {
+            uint16_t sc[8];
+            uint32_t qv[8];
             float xv[8];
-            load_x8(xb, vec, xv);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) acc = __fmaf_rn(v[j], xv[j], acc);
-        } else if constexpr (kPL == 1) {
-            const int idx = block_elem + lane;
-            acc = __fmaf_rn(v[0], __ldg(x + idx), acc);
-        } else {
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t* bp = row + static_cast<size_t>(b + j) * 34u;
+                sc[j] = ld_u16(bp);
+                qv[j] = static_cast<uint32_t>(
+                    static_cast<int8_t>(ld_u8(bp + 2 + (uint32_t)lane)));
+                xv[j] = __ldg(x + (b + j) * 32 + lane);
+            }
 #pragma unroll
-            for (int j = 0; j < kPL; ++j) {
-                const int idx = block_elem + BlockCodec<TYPE>::offset(lane, j);
-                acc = __fmaf_rn(v[j], __ldg(x + idx), acc);
+            for (int j = 0; j < 8; ++j) {
+                const float d = fp16_to_f32(sc[j]);
+                const float v = __fmul_rn(static_cast<float>(static_cast<int8_t>(qv[j])), d);
+                acc = __fmaf_rn(v, xv[j], acc);
             }
         }
+        for (; b < n_blocks; ++b) {
+            const uint8_t* bp = row + static_cast<size_t>(b) * 34u;
+            const float d = fp16_to_f32(ld_u16(bp));
+            const float v = __fmul_rn(
+                static_cast<float>(static_cast<int8_t>(ld_u8(bp + 2 + (uint32_t)lane))), d);
+            acc = __fmaf_rn(v, __ldg(x + b * 32 + lane), acc);
+        }
+        return acc;
+    } else {
+#pragma unroll 4
+        for (int b = 0; b < n_blocks; ++b) {
+            float v[kPL];
+            BlockCodec<TYPE>::decode(row + static_cast<size_t>(b) * kBB, lane, v);
+            const int block_elem = b * kBE;
+            if constexpr (BlockCodec<TYPE>::kContigPerLane && kPL == 8) {
+                const bool vec = is_x16_aligned(x);
+                const float* xb =
+                    x + static_cast<size_t>(block_elem) + BlockCodec<TYPE>::offset(lane, 0);
+                float xv[8];
+                load_x8(xb, vec, xv);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc = __fmaf_rn(v[j], xv[j], acc);
+            } else if constexpr (kPL == 1) {
+                const int idx = block_elem + lane;
+                acc = __fmaf_rn(v[0], __ldg(x + idx), acc);
+            } else {
+#pragma unroll
+                for (int j = 0; j < kPL; ++j) {
+                    const int idx = block_elem + BlockCodec<TYPE>::offset(lane, j);
+                    acc = __fmaf_rn(v[j], __ldg(x + idx), acc);
+                }
+            }
+        }
+        return acc;
     }
-    return acc;
 }
 
 template <int TYPE>
@@ -599,7 +634,6 @@ template <int TYPE>
 inline bool launch_dequant_multi(const GgmlDequantMat* mats, int n_mats, int n_elems,
                                  cudaStream_t s) {
     constexpr int kBE = BlockCodec<TYPE>::kBlockElems;
-    constexpr int kBB = BlockCodec<TYPE>::kBlockBytes;
     if constexpr (!is_block_type_v<TYPE>) {
         (void)mats; (void)n_mats; (void)n_elems; (void)s;
         return false;

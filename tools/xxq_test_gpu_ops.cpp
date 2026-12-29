@@ -189,6 +189,81 @@ static void run_attention_case(int T, const std::vector<int32_t>* indices, const
     if (didx) cudaFree(didx);
 }
 
+// Cached QSA q8 KV gather reuses rows from a previous selection buffer and fetches only new
+// tokens from the host-mapped planar KV store. Verify every mode is bit-identical to the
+// uncached gather over the same token indices.
+static void test_cached_q8_gather() {
+    const int kv_heads = 2, kv_dim = 512, sc = kv_heads * 8;
+    const int max_blocks = 512;
+    const size_t block_bytes = (size_t)8 * kv_dim + (size_t)16 * sc;
+    const size_t map_bytes = (size_t)max_blocks * block_bytes;
+    std::vector<uint8_t> hmap(map_bytes);
+    uint32_t st = 0x9e3779b9u;
+    for (auto& b : hmap) { st = st * 1664525u + 1013904223u; b = (uint8_t)(st >> 24); }
+    void* dmap = nullptr;
+    CHECK(cudaMalloc(&dmap, map_bytes) == cudaSuccess, "cached gather map alloc");
+    CHECK(cudaMemcpy(dmap, hmap.data(), map_bytes, cudaMemcpyHostToDevice) == cudaSuccess,
+          "cached gather map upload");
+
+    std::vector<int32_t> cur;
+    for (int i = 0; i < 300; ++i) cur.push_back((i * 97 + 13) % 2048);
+    std::sort(cur.begin(), cur.end());
+    cur.erase(std::unique(cur.begin(), cur.end()), cur.end());
+    std::vector<int32_t> prev;
+    for (size_t i = 0; i < cur.size(); ++i)
+        if (i % 4 != 0) prev.push_back(cur[i]);
+    const std::vector<int32_t> empty;
+
+    auto run = [&](const char* name, const std::vector<int32_t>& p) {
+        const int np = (int)p.size(), nc = (int)cur.size(), cap = std::max(np, nc);
+        int8_t *pk, *pv, *ek, *ev, *ck, *cv;
+        uint16_t *pks, *pvs, *eks, *evs, *cks, *cvs;
+        int32_t *pidx, *oidx, *cidx;
+        auto alloc = [&](auto** ptr, size_t bytes) {
+            CHECK(cudaMalloc((void**)ptr, bytes) == cudaSuccess, "cached gather alloc");
+        };
+        alloc(&pk, (size_t)cap * kv_dim); alloc(&pv, (size_t)cap * kv_dim);
+        alloc(&ek, (size_t)cap * kv_dim); alloc(&ev, (size_t)cap * kv_dim);
+        alloc(&ck, (size_t)nc * kv_dim); alloc(&cv, (size_t)nc * kv_dim);
+        alloc(&pks, (size_t)cap * sc * 2); alloc(&pvs, (size_t)cap * sc * 2);
+        alloc(&eks, (size_t)cap * sc * 2); alloc(&evs, (size_t)cap * sc * 2);
+        alloc(&cks, (size_t)nc * sc * 2); alloc(&cvs, (size_t)nc * sc * 2);
+        alloc(&pidx, (size_t)std::max(1, np) * 4); alloc(&oidx, (size_t)nc * 4);
+        alloc(&cidx, (size_t)nc * 4);
+        h2d(cidx, cur);
+        h2d(oidx, cur);
+        if (np > 0) {
+            h2d(pidx, p);
+            cuda::kv_gather_planar_q8(dmap, 0, pidx, np, pk, pv, pks, pvs, kv_dim, kv_heads, 0);
+        }
+        cuda::kv_gather_planar_q8(dmap, 0, cidx, nc, ek, ev, eks, evs, kv_dim, kv_heads, 0);
+        cuda::kv_gather_planar_q8_cached(dmap, 0, cidx, nc, np ? pidx : nullptr, np,
+                                         np ? pk : nullptr, np ? pv : nullptr,
+                                         np ? pks : nullptr, np ? pvs : nullptr, ck, cv, cks, cvs,
+                                         oidx, kv_dim, kv_heads, 0);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess, "cached gather sync");
+        auto k0 = d2h(ek, (size_t)nc * kv_dim), k1 = d2h(ck, (size_t)nc * kv_dim);
+        auto v0 = d2h(ev, (size_t)nc * kv_dim), v1 = d2h(cv, (size_t)nc * kv_dim);
+        auto ks0 = d2h(eks, (size_t)nc * sc), ks1 = d2h(cks, (size_t)nc * sc);
+        auto vs0 = d2h(evs, (size_t)nc * sc), vs1 = d2h(cvs, (size_t)nc * sc);
+        auto idx = d2h(oidx, (size_t)nc);
+        CHECK(std::memcmp(k0.data(), k1.data(), k0.size()) == 0 &&
+                  std::memcmp(v0.data(), v1.data(), v0.size()) == 0 &&
+                  std::memcmp(ks0.data(), ks1.data(), ks0.size() * 2) == 0 &&
+                  std::memcmp(vs0.data(), vs1.data(), vs0.size() * 2) == 0 &&
+                  std::memcmp(idx.data(), cur.data(), cur.size() * 4) == 0,
+              "cached gather %s bit-identical to uncached gather", name);
+        cudaFree(pk); cudaFree(pv); cudaFree(ek); cudaFree(ev); cudaFree(ck); cudaFree(cv);
+        cudaFree(pks); cudaFree(pvs); cudaFree(eks); cudaFree(evs); cudaFree(cks); cudaFree(cvs);
+        cudaFree(pidx); cudaFree(oidx); cudaFree(cidx);
+    };
+    run("all-miss", empty);
+    run("partial-hit", prev);
+    run("all-hit", cur);
+    cudaFree(dmap);
+    std::printf("cached q8 gather all-miss/partial-hit/all-hit bit-exact\n");
+}
+
 int main() {
     const int T = 17;
     run_attention_case(T, nullptr, "dense");
@@ -196,6 +271,7 @@ int main() {
     run_attention_case(T, &sparse_idx, "sparse");
     test_selection_large();
     test_selection_tie();
+    test_cached_q8_gather();
     if (g_fail) { std::printf("%d GPU op test(s) FAILED\n", g_fail); return 1; }
     std::printf("GPU op tests passed\n");
     return 0;
