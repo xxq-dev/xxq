@@ -61,10 +61,14 @@ make tests
 `xxq-test-gpu-ops` is a self-contained GPU kernel test and needs a GPU. Model-backed validation tools are development binaries:
 
 ```bash
-./build/xxq-test-prefill <model_dir> 4 --seed 7
-./build/xxq-test-gpu-parity <model_dir> <cpu_trace.bin> [--experts N]
+./build/xxq-test-ggml                 # GGUF quant codecs + dequant round-trip (CPU)
+./build/xxq-test-ggml-gpu             # GGML GEMV, grouped MoE, fused HC, multi-dequant parity
+./build/xxq-test-gpu-ops              # EXL3 / attention / GDN / QSA kernel tests
+./build/xxq-test-prefill <model_dir> 64 --ids-file ids.txt --experts 0 --ram-experts 0 --greedy 16
 ./build/xxq-test-mtp-spec <model_dir> <ids_file> <n_gen> <draft_w> <max_ctx> [experts] [ram_experts]
 ```
+
+`xxq-test-prefill` compares chunked prefill against the token-loop reference (logit top-1 and optional greedy-token equality); `--greedy N` checks generated tokens match.
 
 See the header comments in `tools/xxq_test_*.cpp` for arguments and output. KV cache is RAM-only (zero disk I/O).
 

@@ -2,64 +2,59 @@
   <img src="assets/xxq-logo-thin.svg" alt="xxq" width="320">
 </p>
 
-Native C++/CUDA inference engine for Poor people.
+Native C++/CUDA inference engine for running Qwen4-35B-A3B on a 6 GB laptop GPU and 16 GB RAM.
 
 ## Supported models
 
 | Model | Architecture | Modalities | Quantization | Checkpoint |
 |---|---|---|---|---|
-| [Qwen4-35B-A3B](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB) | 35B total / 3B active MoE, 40 layers | Text + image | EXL3 v3 | `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` (~29 GiB) |
+| [Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 35B total / 3B active MoE, 40 layers | Text | IQ3_XXS GGUF (GSQ-RCO, RCO allocation) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*.gguf` (~15 GiB) |
+| [Qwen4-35B-A3B-EXL3-v3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB) | 35B total / 3B active MoE, 40 layers | Text + image (BF16 vision tower) | EXL3 v3 | `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` (~29 GiB) |
 
-<sub>Many more to come.</sub>
+<sub>See [MODELS.md](MODELS.md) for download and directory requirements.</sub>
 
 ## Features
 
-- **A 29 GiB model on a 6 GB GPU.** Experts live in VRAM when hot, spill to pinned RAM, and stream from disk when needed—so Qwen4-35B-A3B runs on a laptop RTX 4050 without converting or re-quantizing the checkpoint.
-- **Long context that fits your machine.** 200K context is the default and 512K runs in RAM KV on a 16 GB laptop. INT8 KV uses roughly half the memory of FP16; opt into FP16 when you need exact greedy parity.
-- **Use your existing clients.** OpenAI-compatible `/v1/chat/completions` and `/v1/responses`, Anthropic-compatible `/v1/messages`, streaming, tool calls and prompt-prefix reuse. A minimal chat page is served at `/`.
-- **Images without extra downloads.** Send URLs, local paths, base64 data URLs or Anthropic image blocks; xxq runs the checkpoint's built-in BF16 vision tower—no mmproj or separate encoder. Repeated images and prompt prefixes are cached.
-- **Faster greedy decoding, exact output.** Enabled by default (`--mtp 1`; disable with `--mtp 0`): speculative decoding uses the checkpoint's MTP layer, so accepted tokens are identical to normal greedy decoding and speculation pauses automatically when acceptance is low.
-- **Original safetensors, untouched.** Loads EXL3 v3 shards in place with no repacking, conversion, or extra weight quantization.
+- **Runs a 35B MoE model on 6 GB VRAM + 16 GB RAM.** Experts are tiered across VRAM and pinned host RAM with per-layer packed caches; both the original EXL3 safetensors and GGUF-quantized files are read in place without conversion or re-quantization.
+- **Two native backends.** GGUF direct GGML quantized GEMV for decode, grouped tensor-core prefill, and EXL3 v3 GEMV/trellis prefill share one engine; models are described by a loader/config layer instead of architecture-specific switches in the kernel code.
+- **Adaptive prefill planner.** Prefill tile/superchunk sizes are derived from actual VRAM after KV/arena reservations (no context-length special cases); smaller contexts naturally get larger chunks and higher throughput.
+- **Learned expert forecaster.** Optional XXQF1 model predicts future MoE expert use to guide cache admission and proactive VRAM/RAM placement. It only changes placement: outputs are identical with or without it.
+- **Exact optional speculation.** Checkpoint MTP drafting (`--mtp 1`, off by default) is verified against the target model, so accepted greedy output is identical to normal greedy decoding.
+- **OpenAI and Anthropic compatible server.** `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, streaming, tool calls and prompt-prefix reuse, plus a built-in chat page at `/`.
 
 ## Requirements
 
 - Linux x86_64 with AVX2.
 - NVIDIA GPU, Ampere or newer (compute capability 8.0+; RTX 30/40/50 series laptop and desktop GPUs). Release builds target `sm_86`, `sm_89`, `sm_120` with a `compute_120` PTX fallback; NVIDIA driver 575+.
 - 16 GB system RAM recommended.
-- Python 3.10+ for the `xxq` launcher and HTTP server (no pip packages required; Jinja2/MarkupSafe are vendored, and release archives also bundle optional `Pillow`, `psutil`, `jsonschema`, and `referencing` for Python 3.10–3.14).
+- Python 3.10+ for the `xxq` launcher and HTTP server (no pip packages required; Jinja2/MarkupSafe are vendored).
 - Building from source: CUDA toolkit 12.9+ or 13.x, `g++` with C++20, GNU make, `liburing` development files.
 
 ## Quick start
 
-Install the latest release binary (Linux x86_64; verifies Python 3.10+ and adds `~/.local/bin` to your shell `PATH`):
+Install the latest release binary (Linux x86_64):
 
 ```bash
 curl -fsSL --connect-timeout 15 --max-time 120 \
   https://github.com/xxq-dev/xxq/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-To check for or install updates later, run `xxq upgrade --check` or `xxq upgrade` (`--yes` skips the prompt).
-
-Download the supported checkpoint:
+Download a supported checkpoint (see [MODELS.md](MODELS.md) for the GGUF layout), then start the server:
 
 ```bash
-pip install -U "huggingface_hub[cli]"
-hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB --local-dir ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
-```
-
-Start the server with 200K context (default):
-
-```bash
+xxq serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF --max-context 200000
+# or
 xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --max-context 200000
 ```
 
-Or with 512K context:
+Recommended forecaster placement (download `Qwen4-35B-A3B-EXL3-v3-24GB-FORECASTER` and pass `--forecaster PATH/…-forecaster.xxqf1`; see the model card for usage):
 
 ```bash
-xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --max-context 524288
+xxq serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+  --forecaster ~/models/Qwen4-35B-A3B-EXL3-v3-24GB-FORECASTER/qwen4-35b-a3b-exl3-v3-24gb-forecaster.xxqf1
 ```
 
-From a source checkout, use `./xxq` in place of `xxq`. The server listens on `http://127.0.0.1:8097` (API base `http://127.0.0.1:8097/v1`, chat page at `/`). If the checkpoint is in `~/models/Qwen4-35B-A3B-EXL3-v3-24GB`, the current directory, or one of the default locations, `--model` can be omitted.
+From a source checkout, use `./xxq` in place of `xxq`. The server listens on `http://127.0.0.1:8097` (API base `http://127.0.0.1:8097/v1`, chat page at `/`). `--model` can be omitted when `XXQ_MODEL` is set or a known model directory is found (see [docs/USAGE.md](docs/USAGE.md)).
 
 ```bash
 curl -s http://127.0.0.1:8097/v1/chat/completions \
@@ -73,25 +68,27 @@ curl -s http://127.0.0.1:8097/v1/chat/completions \
 sudo apt install build-essential liburing-dev   # Debian/Ubuntu; see docs/BUILD.md for other distros
 export CUDA_HOME=/usr/local/cuda                # /opt/cuda on Arch/CachyOS; auto-detected from nvcc otherwise
 make -j"$(nproc)"
+make tests -j"$(nproc)"
 ```
 
 `CUDA_ARCH` defaults to `native` (the build machine's GPU); for a portable build covering RTX 30/40/50 series laptop and desktop GPUs, pass `make CUDA_ARCH="86 89 120" CUDA_PTX=1`. See [docs/BUILD.md](docs/BUILD.md) for requirements, tests and packaging.
 
 ## Documentation
 
-- [MODELS.md](MODELS.md) — supported models and download links.
-- [BENCHMARK.md](BENCHMARK.md) — release benchmarks.
-- [docs/USAGE.md](docs/USAGE.md) — options, API, memory, env vars.
-- [docs/BUILD.md](docs/BUILD.md) — build, tests, packaging.
+- [MODELS.md](MODELS.md) — supported models, downloads and checkpoint layout.
+- [BENCHMARK.md](BENCHMARK.md) — reproducible benchmark results and method.
+- [docs/USAGE.md](docs/USAGE.md) — options, API, memory, forecaster and direct engine mode.
+- [docs/BUILD.md](docs/BUILD.md) — build, tests and packaging.
 
 ## Acknowledgements
 
 xxq builds on the work of these projects; they are not affiliated with xxq.
 
 - **Qwen / Qwen4-35B-A3B** by the Qwen team — base model.
+- **ISTA-DASLab** — GSQ-RCO GGUF quantization (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`).
 - **Mia-AiLab** — EXL3 v3 quantization (`Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB`).
 - **ExLlamaV3** by turboderp and contributors (MIT) — EXL3 format and math reference.
-- **llama.cpp** (MIT) — QSA sparse KV semantics and tokenizer pre-tokenizer rules reference.
+- **llama.cpp** (MIT) — GGUF/GGML quantization formats and QSA sparse KV semantics reference.
 - **basalt** (MIT) — disk KV and ring/doorbell design ideas; Qwen4 vision preprocessing and tower layout reference.
 - **stb_image** (public domain) — image decoding in `src/vision/stb_image.h`.
 - **Strata** by Niko1221 and contributors (MIT) — the Python HTTP/API server layer, tokenizer helper and chat template, adapted and vendored under `server/` (`server/LICENSE.strata` and `server/NOTICE`).
