@@ -534,6 +534,13 @@ private:
                         int words16, const float* x, float* y, int round_half_out);
     void dense_gemv(const LinearWeight& w, const float* x, float* y, bool round_half_out);
     void dense_gemv_rows(const LinearWeight& w, const float* x, int m, float* y, bool round_out);
+    // Prefill helper: same math as dense_gemv_rows, optionally reusing a pre-converted F16 input
+    // buffer (xh, xh_nin matching w.n_in) and/or a pre-dequantized F16 weight buffer (w16). Falls
+    // back to dense_gemv_rows when shapes/pointers are not compatible.
+    void dense_gemv_rows_pre(const LinearWeight& w, const float* x, const uint16_t* xh, int xh_nin,
+                             const uint16_t* w16, int m, float* y, bool round_out);
+    void dense_gemv_rows_tensor_pre(const TensorRef& t, const float* x, const uint16_t* xh,
+                                    int xh_nin, int m, float* y, bool round_out);
     bool dense_gemv_rows_gated_norm(const LinearWeight& w, const float* core, const float* gate,
                                     const void* norm_w, bool norm_bf16, int m, float* y,
                                     float eps, bool round_out, bool core_bf16 = false);
@@ -552,7 +559,7 @@ private:
     void apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch, const float* post_in,
                               const float* y_in, int m, float* post_out, float* mixed_out);
     void gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
-                           int m, float* out_batch);
+                           const uint16_t* in_qkv_w16, int m, float* out_batch);
     void qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,
                            int m, int64_t pos0, float* out_batch, bool load_prior_kv,
                            bool force_long = false);

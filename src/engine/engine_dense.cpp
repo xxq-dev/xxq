@@ -185,6 +185,66 @@ void GpuModel::dense_gemv_rows_tensor(const TensorRef& t, const float* x, int m,
     dense_gemv_rows(w, x, m, y, round_out);
 }
 
+void GpuModel::dense_gemv_rows_pre(const LinearWeight& w, const float* x, const uint16_t* xh,
+                                   int xh_nin, const uint16_t* w16, int m, float* y,
+                                   bool round_out) {
+    if (!w.valid()) throw std::runtime_error("invalid linear weight");
+    if (m < 16 || (xh == nullptr && w16 == nullptr)) {
+        dense_gemv_rows(w, x, m, y, round_out);
+        return;
+    }
+    const bool ggml = w.is_ggml();
+    const bool raw16 = w.is_raw() && (w.t.dtype == "F16" || w.t.dtype == "BF16");
+    const bool align_ok = ggml ? ((w.n_in % 64) == 0 && (w.n_out % 2) == 0)
+                               : ((w.n_in % 32) == 0 && (w.n_out % 2) == 0);
+    if ((!ggml && !raw16) || !align_ok || (w16 != nullptr && !ggml)) {
+        dense_gemv_rows(w, x, m, y, round_out);
+        return;
+    }
+    const bool use_xh = xh != nullptr && xh_nin == w.n_in;
+    const size_t we = (size_t)w.n_out * (size_t)w.n_in;
+    const size_t xe = (size_t)m * (size_t)w.n_in;
+    const size_t mark = arena_used_;
+    uint16_t* wh = nullptr;
+    if (w16 != nullptr) {
+        wh = const_cast<uint16_t*>(w16);
+    } else {
+        float* sc = alloc_f32((int)((we + 1) / 2));
+        wh = reinterpret_cast<uint16_t*>(sc);
+        const void* ptr = tensor_dev_ptr(w.t);
+        if (ggml)
+            cuda::ggml_dequant_to_f16(ptr, w.t.ggml_type, (int)we, wh, 0);
+        else if (w.t.dtype == "BF16")
+            cuda::bf16_to_f16(ptr, wh, (int64_t)we, 0);
+        else
+            cuda_ok(cudaMemcpyAsync(wh, ptr, we * 2, cudaMemcpyDeviceToDevice, 0),
+                     "f16 raw weight copy");
+    }
+    const uint16_t* xptr = use_xh ? xh : nullptr;
+    if (!use_xh) {
+        float* xs = alloc_f32((int)((xe + 1) / 2));
+        uint16_t* xt = reinterpret_cast<uint16_t*>(xs);
+        cuda::f32_to_f16_bits(x, xt, (int64_t)xe, 0);
+        xptr = xt;
+    }
+    if (m < 192)
+        cuda::f16_gemm_tc_small(xptr, wh, y, m, w.n_out, w.n_in, 0);
+    else
+        cuda::f16_gemm_tc(xptr, wh, y, m, w.n_out, w.n_in, 0);
+    arena_used_ = mark;
+}
+
+void GpuModel::dense_gemv_rows_tensor_pre(const TensorRef& t, const float* x, const uint16_t* xh,
+                                          int xh_nin, int m, float* y, bool round_out) {
+    LinearWeight w;
+    w.kind = LinearWeight::Kind::kRaw;
+    w.n_out = (int)t.shape[0];
+    w.n_in = (int)t.shape[1];
+    w.section = t.section;
+    w.t = t;
+    dense_gemv_rows_pre(w, x, xh, xh_nin, nullptr, m, y, round_out);
+}
+
 bool GpuModel::dense_gemv_rows_gated_norm(const LinearWeight& w, const float* core,
                                           const float* gate, const void* norm_w, bool norm_bf16,
                                           int m, float* y, float eps, bool round_out,

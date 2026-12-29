@@ -282,7 +282,8 @@ void GpuModel::apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch,
 }
 
 void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
-                                 const float* mixed_batch, int m, float* out_batch) {
+                                 const float* mixed_batch, const uint16_t* in_qkv_w16, int m,
+                                 float* out_batch) {
     static const bool gprof = opts_.profile;
     auto gnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double gt0 = gnow();
@@ -311,20 +312,45 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         float* z = alloc_f32((int)zn_f);
         const size_t scratch_pos = arena_used_;
         float* scratch = alloc_f32((int)std::max(scratch_f, ch_f));
+        float* b = alloc_f32(m * nv);
+        float* a = alloc_f32(m * nv);
+        float* beta = alloc_f32(m * nv);
+        float* gv = alloc_f32(m * nv);
+        // Convert the shared GDN projection input once and reuse it across in_qkv/in_z/in_b/in_a.
+        // The F16 weights (dequantized or BF16-converted per call) are allocated after this block
+        // inside the same dense scratch region, so the peak stays within scratch_floats_for().
+        const size_t dense_saved = arena_used_;
+        uint16_t* xh_mixed = nullptr;
+        size_t dense_tail = scratch_pos;
+        const int shared_nin = lw.gdn.in_qkv.valid() ? lw.gdn.in_qkv.n_in : 0;
+        if (m >= 16 && shared_nin > 16 && (shared_nin % 32) == 0 && lw.gdn.in_qkv.is_ggml() &&
+            (shared_nin % 64) == 0 && (lw.gdn.in_qkv.n_out % 2) == 0) {
+            arena_used_ = scratch_pos;
+            xh_mixed = reinterpret_cast<uint16_t*>(alloc_f32((int)(((size_t)m * shared_nin + 1) / 2)));
+            cuda::f32_to_f16_bits(mixed_batch, xh_mixed, (int64_t)m * shared_nin, 0);
+            dense_tail = arena_used_;
+        }
+        auto run_proj = [&](const LinearWeight& w, float* y, const uint16_t* w16) {
+            arena_used_ = dense_tail;
+            dense_gemv_rows_pre(w, mixed_batch, xh_mixed, shared_nin, w16, m, y, false);
+            arena_used_ = dense_saved;
+        };
+        auto run_proj_t = [&](const TensorRef& t, float* y) {
+            arena_used_ = dense_tail;
+            dense_gemv_rows_tensor_pre(t, mixed_batch, xh_mixed, shared_nin, m, y, false);
+            arena_used_ = dense_saved;
+        };
+        run_proj(lw.gdn.in_qkv, qkv, m >= 16 ? in_qkv_w16 : nullptr);
+        run_proj(lw.gdn.in_z, z, nullptr);
+        run_proj_t(lw.gdn.in_b, b);
+        run_proj_t(lw.gdn.in_a, a);
+        arena_used_ = dense_saved;
         auto with_dense_scratch = [&](const std::function<void()>& fn) {
             const size_t saved = arena_used_;
             arena_used_ = scratch_pos;
             fn();
             arena_used_ = saved;
         };
-        with_dense_scratch([&] { dense_gemv_rows(lw.gdn.in_qkv, mixed_batch, m, qkv, false); });
-        with_dense_scratch([&] { dense_gemv_rows(lw.gdn.in_z, mixed_batch, m, z, false); });
-        float* b = alloc_f32(m * nv);
-        dense_gemv_rows_tensor(lw.gdn.in_b, mixed_batch, m, b, false);
-        float* a = alloc_f32(m * nv);
-        dense_gemv_rows_tensor(lw.gdn.in_a, mixed_batch, m, a, false);
-        float* beta = alloc_f32(m * nv);
-        float* gv = alloc_f32(m * nv);
         if (lw.gdn.a_is_ssm_neg) {
             cuda::gdn_beta_g_batch_f32a(b, a, tensor_dev_u16(lw.gdn.dt_bias),
                                         reinterpret_cast<const float*>(tensor_dev_ptr(lw.gdn.a_log)),
@@ -1062,13 +1088,29 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     if (qprof) cudaStreamSynchronize(0);
 
     float* qk_all = alloc_f32(m * (ih + 1) * id);
-    dense_gemv_rows(lw.qsa.index_qk, mixed_batch, m, qk_all, true);
     float* qg_all = alloc_f32(m * qh * 2 * hd);
-    dense_gemv_rows(lw.qsa.q_proj, mixed_batch, m, qg_all, true);
     float* kp_all = alloc_f32(m * kvdim);
-    dense_gemv_rows(lw.qsa.k_proj, mixed_batch, m, kp_all, true);
     float* vp_all = alloc_f32(m * kvdim);
-    dense_gemv_rows(lw.qsa.v_proj, mixed_batch, m, vp_all, true);
+    {
+        const size_t proj_mark = arena_used_;
+        uint16_t* xh = nullptr;
+        const int nin = lw.qsa.q_proj.valid() ? lw.qsa.q_proj.n_in : 0;
+        if (m >= 16 && nin > 16 && (nin % 32) == 0 && lw.qsa.q_proj.is_ggml() &&
+            (nin % 64) == 0 && (lw.qsa.q_proj.n_out % 2) == 0) {
+            xh = reinterpret_cast<uint16_t*>(alloc_f32((int)(((size_t)m * nin + 1) / 2)));
+            cuda::f32_to_f16_bits(mixed_batch, xh, (int64_t)m * nin, 0);
+        }
+        const size_t proj_tail = arena_used_;
+        auto qproj = [&](const LinearWeight& w, float* y) {
+            arena_used_ = proj_tail;
+            dense_gemv_rows_pre(w, mixed_batch, xh, nin, nullptr, m, y, true);
+        };
+        qproj(lw.qsa.index_qk, qk_all);
+        qproj(lw.qsa.q_proj, qg_all);
+        qproj(lw.qsa.k_proj, kp_all);
+        qproj(lw.qsa.v_proj, vp_all);
+        arena_used_ = proj_mark;
+    }
     if (qprof) { cudaStreamSynchronize(0); qt_proj = qnow() - qt0; }
     double ql0 = qnow();
     float* o_pre_all = alloc_f32(m * qdim);
@@ -2506,7 +2548,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     // the attention phase (GDN/QSA projections) and the MoE phase (gate/shared expert).
     const bool gguf_dense = W_.is_gguf;
     size_t attn_proj_we = 0, attn_proj_nin = 0, moe_proj_we = 0, moe_proj_nin = 0;
-    size_t qsa_out_we = 0, qsa_out_nin = 0;
+    size_t qsa_out_we = 0, qsa_out_nin = 0, gdn_cache_floats = 0;
     auto note_proj = [&](const LinearWeight& lw, size_t& we, size_t& nin) {
         if (!lw.valid() || !lw.is_ggml()) return;
         const size_t w = (size_t)lw.n_out * (size_t)lw.n_in;
@@ -2518,6 +2560,13 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             note_proj(lw.gdn.in_qkv, attn_proj_we, attn_proj_nin);
             note_proj(lw.gdn.in_z, attn_proj_we, attn_proj_nin);
             note_proj(lw.gdn.out_proj, attn_proj_we, attn_proj_nin);
+            // Multi-subtile GDN reuses the dequantized in_qkv weights across 1024-token tiles.
+            if (lw.gdn.in_qkv.is_ggml() && (lw.gdn.in_qkv.n_in % 64) == 0 &&
+                (lw.gdn.in_qkv.n_out % 2) == 0) {
+                const size_t wf =
+                    ((size_t)lw.gdn.in_qkv.n_out * (size_t)lw.gdn.in_qkv.n_in + 1) / 2;
+                if (wf > gdn_cache_floats) gdn_cache_floats = wf;
+            }
         } else {
             note_proj(lw.qsa.q_proj, attn_proj_we, attn_proj_nin);
             note_proj(lw.qsa.k_proj, attn_proj_we, attn_proj_nin);
@@ -2595,7 +2644,8 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 tile * (gdn_channels + gdn_zn + gdn_extra +
                         4u * (size_t)c.linear_num_value_heads + 32u);
             const size_t gdn_region = std::max(tile * gdn_channels, gdn_dense_scratch);
-            const size_t gdn_inner = gdn_live + gdn_region;
+            const size_t gdn_cache = chunk_s > 1024u ? gdn_cache_floats : 0u;
+            const size_t gdn_inner = gdn_live + gdn_cache + gdn_region;
             // QSA: per-sub-tile persistent buffers plus bounded selection / out-proj scratch.
             size_t qsa_live = tile * qsa_per_token_floats;
             const size_t attn_f = std::min<size_t>(tile, 128u) * (size_t)c.num_attention_heads * 2060u;
@@ -3360,11 +3410,25 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 if (!lw.is_full) {
                     double tatt0 = pnow();
                     constexpr int kGdnSub = 1024;
+                    uint16_t* in_qkv_w16 = nullptr;
+                    size_t gdn_work_end = attn_work_end;
+                    if (batch_tokens > kGdnSub && lw.gdn.in_qkv.is_ggml() &&
+                        (lw.gdn.in_qkv.n_in % 64) == 0 && (lw.gdn.in_qkv.n_out % 2) == 0) {
+                        arena_used_ = attn_work_end;
+                        const size_t we =
+                            (size_t)lw.gdn.in_qkv.n_out * (size_t)lw.gdn.in_qkv.n_in;
+                        in_qkv_w16 = reinterpret_cast<uint16_t*>(
+                            alloc_f32((int)((we + 1) / 2)));
+                        cuda::ggml_dequant_to_f16(tensor_dev_ptr(lw.gdn.in_qkv.t),
+                                                  lw.gdn.in_qkv.t.ggml_type, (int)we, in_qkv_w16,
+                                                  0);
+                        gdn_work_end = arena_used_;
+                    }
                     for (int local = 0; local < batch_tokens; local += kGdnSub) {
                         const int m = std::min(kGdnSub, batch_tokens - local);
-                        arena_used_ = attn_work_end;
-                        gdn_layer_prefill(lw, state_dev_[i], mixed_all + (size_t)local * D_, m,
-                                          attn_out_batch + (size_t)local * D_);
+                        arena_used_ = gdn_work_end;
+                        gdn_layer_prefill(lw, state_dev_[i], mixed_all + (size_t)local * D_,
+                                          in_qkv_w16, m, attn_out_batch + (size_t)local * D_);
                     }
                     psync(); tp_gdn += pnow() - tatt0;
                 } else {
