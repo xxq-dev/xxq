@@ -564,7 +564,8 @@ private:
                     float* mixed_dev);
 
     void hc_mix_prefill(const HCWeights& hc, const float* streams_batch, bool combine,
-                        float* post_batch, float* mixed_batch, int m);
+                        float* post_batch, float* mixed_batch, int m,
+                        const float* apply_post = nullptr, const float* apply_y = nullptr);
     void apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch, const float* post_in,
                               const float* y_in, int m, float* post_out, float* mixed_out);
     void gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls, const float* mixed_batch,

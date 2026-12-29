@@ -41,7 +41,8 @@
 namespace xxq {
 
 void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, bool combine,
-                              float* post_batch, float* mixed_batch, int m) {
+                              float* post_batch, float* mixed_batch, int m,
+                              const float* apply_post, const float* apply_y) {
     const int hc_dim = H_ * D_;
     const int rank = hc.down.n_out;
     if (hc.down.n_in != hc_dim) throw std::runtime_error("hc down shape");
@@ -128,9 +129,19 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
             const int m_sub = std::min(kMaxSubM, m - off);
             const float* ssub = streams_batch + (size_t)off * H_ * D_;
             float* dinj_sub = combine ? (dinj_fused + (size_t)off * H_) : nullptr;
-            cuda::hc_tc_rmsnorm_inject_half(ssub, m_sub, tensor_dev_u16(hc.hc_norm),
-                                            is_bf16(hc.hc_norm), inj16, false, hc_normed16_,
-                                            dinj_sub, (float)W_.cfg.rms_norm_eps, 0);
+            if (apply_post != nullptr && apply_y != nullptr) {
+                // Deferred MoE residual: fold the stream update into this RMSNorm pass (same
+                // float4 fma + reduction order as moe_apply_streams followed by rmsnorm).
+                cuda::hc_tc_apply_rmsnorm_inject_half(
+                    const_cast<float*>(ssub), apply_post + (size_t)off * H_,
+                    apply_y + (size_t)off * D_, m_sub, tensor_dev_u16(hc.hc_norm),
+                    is_bf16(hc.hc_norm), inj16, false, hc_normed16_, dinj_sub,
+                    (float)W_.cfg.rms_norm_eps, 0);
+            } else {
+                cuda::hc_tc_rmsnorm_inject_half(ssub, m_sub, tensor_dev_u16(hc.hc_norm),
+                                                is_bf16(hc.hc_norm), inj16, false, hc_normed16_,
+                                                dinj_sub, (float)W_.cfg.rms_norm_eps, 0);
+            }
             cuda::hc_tc_down_silu(hc_normed16_, hc_down16_, hc_dm16_, m_sub, hc_fp16_acc, 0);
             cuda::hc_tc_up_mixed(hc_dm16_, hc_up16_, hc_normed16_,
                                  mixed_batch + (size_t)off * D_, m_sub, hc_fp16_acc, 0);
@@ -3053,6 +3064,9 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         start_ple_prefetch_chunk(tokens.data() + o, len, id0, id1);
     };
     bool ple_pf_started = false;
+    bool pf_moe_pending = false;
+    float* pf_pending_post = nullptr;
+    float* pf_pending_y = nullptr;
     if (W_.has_ple && ple_raw_pf && !chunk_plan.empty()) {
         start_chunk_ple_pf(0);
         ple_pf_started = true;
@@ -3414,6 +3428,10 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 std::fprintf(stderr, "[pf] batch_tokens=%d temp=%.0fMiB\n", kMoeBatchTokens,
                              temp_floats * sizeof(float) / (1024.0 * 1024.0));
             }
+            // Single-bsub chunks can defer the MoE residual stream update into the next layer's
+            // HC RMSNorm (one stream read-modify-write pass instead of two).
+            const bool can_defer_moe = (kMoeBatchTokens == S) && S >= 16 && gguf_stream_moe &&
+                                       W_.is_gguf && H_ == 4 && D_ == 2048;
             for (int bsub = 0; bsub < S; bsub += kMoeBatchTokens) {
                 const int batch_tokens = std::min(kMoeBatchTokens, S - bsub);
                 trace_pf_bsub_ = bsub;
@@ -3462,7 +3480,11 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 const int attn_keep_end = keep_end;
                 arena_used_ = attn_keep_end;
                 psync(); double th0p = pnow();
-                hc_mix_prefill(lw.attn_hc, batch_streams, true, post_all, mixed_all, batch_tokens);
+                const float* apply_post = pf_moe_pending ? pf_pending_post : nullptr;
+                const float* apply_y = pf_moe_pending ? pf_pending_y : nullptr;
+                hc_mix_prefill(lw.attn_hc, batch_streams, true, post_all, mixed_all, batch_tokens,
+                               apply_post, apply_y);
+                pf_moe_pending = false;
                 if (df_cap_n > 0) {
                     const int dslot = dflash2_tap_slot(i);
                     if (dslot >= 0) {
@@ -3529,8 +3551,17 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 arena_used_ = keep_end;
                 psync(); double tm0p = pnow();
                 arena_used_ = (size_t)keep_end;
-                moe_layer_prefill(lw, i, mixed2_all, batch_tokens, mlp_out_all, batch_streams,
-                                  post2_all);
+                const bool defer_moe =
+                    can_defer_moe && (i + 1 < cfg.num_hidden_layers) &&
+                    !(W_.has_ple && cfg.ple_before_layer(i + 1));
+                moe_layer_prefill(lw, i, mixed2_all, batch_tokens, mlp_out_all,
+                                  defer_moe ? nullptr : batch_streams,
+                                  defer_moe ? nullptr : post2_all);
+                if (defer_moe) {
+                    pf_moe_pending = true;
+                    pf_pending_post = post2_all;
+                    pf_pending_y = mlp_out_all;
+                }
                 psync(); tp_moe += pnow() - tm0p;
 
                 arena_used_ = keep_end;
