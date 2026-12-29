@@ -31,4 +31,20 @@ void f16_gemm_tc_tasks(const F16GemmTask* tasks_dev, int n_tasks, int total_bloc
 void gather_rows_f32_to_f16(const float* src, int dim, const int32_t* idx, void* dst16,
                             int n_rows, cudaStream_t s = 0);
 
+// Fused quantized-weight prefill GEMM: Y[M][N] = A(F16)[M][K] * W(quantized)[N][K]^T.
+// W is read directly in its GGML IQ block layout (256-element blocks, contiguous 8 values per
+// lane) and dequantized into shared memory per tile, so expert weights are never materialized as
+// F16 in VRAM. Supported for the 256-element IQ types used by routed experts (IQ2/IQ3/IQ4).
+struct F16QuantGemmTask {
+    const void* a;  // F16 A [M][K], row-major
+    const void* b;  // quantized W [N][K], row-major blocks along K
+    void* y;        // F32 Y [M][N], row-major
+    int m, n, k;
+    int m_tiles, n_tiles;
+    int block_start;
+};
+bool quant_gemm_type_supported(int ggml_type);
+void f16_quant_gemm_tasks(const F16QuantGemmTask* tasks_dev, int n_tasks, int total_blocks,
+                          int ggml_type, cudaStream_t s = 0);
+
 }  // namespace xxq::cuda

@@ -127,8 +127,8 @@ $(B)/xxq-test-mtp-spec: tools/xxq_test_mtp_spec.cpp $(CORE_OBJS) | $(B)
 $(B)/xxq-test-ggml: tools/xxq_test_ggml.cpp $(B)/ggml_quant.o $(B)/gguf.o | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/ggml_quant.o $(B)/gguf.o -o $@
 
-$(B)/xxq-test-ggml-gpu: tools/xxq_test_ggml_gpu.cpp $(B)/ggml_gemv.o $(B)/ggml_quant.o | $(B)
-	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/ggml_gemv.o $(B)/ggml_quant.o -o $@ -L$(CUDA_HOME)/lib64 -lcudart_static -ldl -lrt -lpthread
+$(B)/xxq-test-ggml-gpu: tools/xxq_test_ggml_gpu.cpp $(B)/ggml_gemv.o $(B)/ggml_prefill.o $(B)/ggml_quant.o | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(B)/ggml_gemv.o $(B)/ggml_prefill.o $(B)/ggml_quant.o -o $@ -L$(CUDA_HOME)/lib64 -lcudart_static -ldl -lrt -lpthread
 
 tests: $(B)/xxq-test-ggml $(B)/xxq-test-ggml-gpu $(B)/xxq-test-gpu-ops $(B)/xxq-test-gpu-parity $(B)/xxq-test-prefill $(B)/xxq-test-mtp-spec
 

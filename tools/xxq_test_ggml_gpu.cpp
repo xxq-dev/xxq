@@ -15,6 +15,7 @@
 //   * invalid type/shape return-value checks, edge n_in=128 cases.
 //   * timing benchmarks with CUDA events (warmup + best of 3 trials).
 #include "cuda/ggml_gemv.hpp"
+#include "cuda/ggml_prefill.hpp"
 #include "ggml/ggml_quant.hpp"
 
 #include <cuda_runtime.h>
@@ -1077,6 +1078,77 @@ void test_grouped_moe() {
           "grouped gate/up rejects >16 experts");
 }
 
+void test_quant_gemm_fused() {
+    section("fused quantized prefill GEMM parity (bit-exact vs dequant + F16 TC tasks)");
+    const int types[] = {kIQ2_XXS, kIQ2_XS, kIQ2_S, kIQ3_XXS, kIQ3_S, kIQ4_XS};
+    struct Shape { int m, n, k; };
+    const Shape shapes[] = {{13, 512, 512}, {70, 512, 2048}, {150, 2048, 512}, {7, 512, 2048}};
+    const int n_tasks = (int)(sizeof(shapes) / sizeof(shapes[0]));
+    uint32_t rng = 0x77a11ce5u;
+    for (int type : types) {
+        check(xxq::cuda::quant_gemm_type_supported(type),
+              fmt("quant_gemm_type_supported(%s)", type_name(type)));
+        std::vector<CudaBuf> w(n_tasks), wf16(n_tasks), a(n_tasks), y(n_tasks), yref(n_tasks);
+        std::vector<xxq::cuda::F16QuantGemmTask> qt(n_tasks);
+        std::vector<xxq::cuda::F16GemmTask> rt(n_tasks);
+        bool ok = true;
+        int q_blocks = 0, r_blocks = 0;
+        for (int i = 0; i < n_tasks && ok; ++i) {
+            const int m = shapes[i].m, n = shapes[i].n, k = shapes[i].k;
+            auto raw = make_synth_bytes(type, n, k);
+            std::vector<uint16_t> ah((size_t)m * k);
+            for (uint16_t& v : ah) v = float_to_half_bits(rand_uniform(rng) * 1.5f);
+            ok = w[i].alloc(raw.size()) && wf16[i].alloc((size_t)n * k * 2) &&
+                 a[i].alloc(ah.size() * 2) && y[i].alloc((size_t)m * n * 4) &&
+                 yref[i].alloc((size_t)m * n * 4) &&
+                 w[i].upload(raw.data(), raw.size()) && a[i].upload(ah.data(), ah.size() * 2);
+            if (!ok) break;
+            xxq::cuda::ggml_dequant_to_f16(w[i].p, type, n * k,
+                                           static_cast<uint16_t*>(wf16[i].p), 0);
+            const int qmt = (m + 127) / 128, qnt = (n + 63) / 64;
+            const int rmt = (m + 63) / 64, rnt = (n + 127) / 128;
+            qt[i] = {a[i].p, w[i].p, y[i].p, m, n, k, qmt, qnt, q_blocks};
+            rt[i] = {a[i].p, wf16[i].p, yref[i].p, m, n, k, rmt, rnt, r_blocks};
+            q_blocks += qmt * qnt;
+            r_blocks += rmt * rnt;
+        }
+        if (ok) {
+            CudaBuf qt_dev(qt.size() * sizeof(qt[0])), rt_dev(rt.size() * sizeof(rt[0]));
+            ok = qt_dev.alloc(qt.size() * sizeof(qt[0])) &&
+                 rt_dev.alloc(rt.size() * sizeof(rt[0])) &&
+                 qt_dev.upload(qt.data(), qt.size() * sizeof(qt[0])) &&
+                 rt_dev.upload(rt.data(), rt.size() * sizeof(rt[0]));
+            if (ok) {
+                xxq::cuda::f16_gemm_tc_tasks(static_cast<const xxq::cuda::F16GemmTask*>(rt_dev.p),
+                                             n_tasks, r_blocks, 0);
+                xxq::cuda::f16_quant_gemm_tasks(
+                    static_cast<const xxq::cuda::F16QuantGemmTask*>(qt_dev.p), n_tasks, q_blocks,
+                    type, 0);
+            }
+        }
+        ok = ok && cuda_sync_ok("quant_gemm_fused");
+        bool exact = ok;
+        double max_abs = 0.0;
+        for (int i = 0; i < n_tasks && ok; ++i) {
+            const size_t ne = (size_t)shapes[i].m * shapes[i].n;
+            std::vector<float> yo(ne), yr(ne);
+            ok = y[i].download(yo.data(), ne * 4) && yref[i].download(yr.data(), ne * 4);
+            if (ok) {
+                for (size_t j = 0; j < ne; ++j) {
+                    if (std::isnan(yo[j]) || std::isnan(yr[j])) exact = false;
+                    max_abs = std::max(max_abs, (double)std::fabs(yo[j] - yr[j]));
+                    if (std::memcmp(&yo[j], &yr[j], 4) != 0) exact = false;
+                }
+            }
+        }
+        check(ok && exact,
+              fmt("fused quant GEMM bit-identical (%s, %d tasks, max_abs=%.3g)",
+                  type_name(type), n_tasks, max_abs));
+    }
+    check(!xxq::cuda::quant_gemm_type_supported(kQ8_0),
+          "quant_gemm_type_supported rejects Q8_0");
+}
+
 void test_hc_fused() {
     section("fused GGUF hyper-connection decode parity");
     const int types[] = {kQ8_0, kQ4_K};
@@ -1261,6 +1333,7 @@ int main() {
     test_edge_and_errors();
     test_dequant_multi();
     test_grouped_moe();
+    test_quant_gemm_fused();
     test_hc_fused();
     run_benchmarks();
 
