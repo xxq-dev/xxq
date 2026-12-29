@@ -1435,6 +1435,13 @@ void GpuModel::reload_lmhead_vram() {
                                 cudaMemcpyHostToDevice, 0),
                  "reload lm_head from host mirror");
         cuda_ok(cudaStreamSynchronize(0), "reload lm_head sync");
+        // Release the mirror immediately so it never reduces MemAvailable for decode/KV
+        // admission (the next prefill prefetches it again while its arena runs).
+        if (lmhead_host_pinned_) cudaFreeHost(lmhead_host_);
+        else free(lmhead_host_);
+        lmhead_host_ = nullptr;
+        lmhead_host_pinned_ = false;
+        lmhead_host_ready_ = false;
         return;
     }
     if (!lmhead_host_err_.empty()) {
