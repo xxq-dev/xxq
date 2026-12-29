@@ -36,6 +36,16 @@
 #include "../quant/exl3.hpp"
 #include "../quant/fp16.hpp"
 
+// CUDA loads kernel functions lazily on first launch. Auto-sized expert caches fill almost all
+// VRAM, so the first launch of a rarely-used kernel variant (e.g. a small-remainder GGML GEMV for
+// one quant type) can fail with cudaErrorMemoryAllocation. Request eager module loading before the
+// CUDA runtime initializes, while VRAM is still free.
+namespace {
+struct CudaEagerModuleLoading {
+    CudaEagerModuleLoading() { setenv("CUDA_MODULE_LOADING", "EAGER", 1); }
+} cuda_eager_module_loading;
+}  // namespace
+
 namespace xxq {
 
 bool GpuModel::ensure_kv_registered(int slot, int64_t block_needed) {
