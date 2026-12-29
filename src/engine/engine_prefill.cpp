@@ -391,7 +391,22 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         double gt1 = gnow();
         const bool reuse_core_norm = 2 * zn_f <= ch_f;
         float* core = reuse_core_norm ? qkv : alloc_f32((int)zn_f);
-        float* norm_half = reuse_core_norm ? (qkv + zn_f) : alloc_f32((int)zn_f);
+        const bool out_dense_pre =
+            m >= 16 && lw.gdn.out_proj.valid() && lw.gdn.out_proj.n_in == zn &&
+            lw.gdn.out_proj.n_out == D_ &&
+            ((lw.gdn.out_proj.is_ggml() && (zn % 64) == 0 && (D_ % 2) == 0) ||
+             (lw.gdn.out_proj.is_raw() &&
+              (lw.gdn.out_proj.t.dtype == "F16" || lw.gdn.out_proj.t.dtype == "BF16") &&
+              (zn % 32) == 0 && (D_ % 2) == 0));
+        float* norm_half = nullptr;
+        uint16_t* norm_half16 = nullptr;
+        if (out_dense_pre) {
+            norm_half16 = reinterpret_cast<uint16_t*>(
+                reuse_core_norm ? (qkv + zn_f)
+                                : alloc_f32((int)(((size_t)m * (size_t)zn + 1) / 2)));
+        } else {
+            norm_half = reuse_core_norm ? (qkv + zn_f) : alloc_f32((int)zn_f);
+        }
         float* conv_out = scratch;
         cuda::gdn_conv_chunk(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out, m, channels,
                              cfg.linear_conv_kernel_dim, 0);
@@ -405,12 +420,21 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
                                        lw.gdn.vhead_interleaved, 0);
         if (gprof) cudaStreamSynchronize(0);
         double gt3 = gnow();
-        cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, m * nv, vd,
-                                     (float)cfg.rms_norm_eps, 0);
+        if (out_dense_pre) {
+            cuda::gated_rms_norm_sigmoid_f16(core, tensor_dev_u16(lw.gdn.norm), z, norm_half16,
+                                             m * nv, vd, (float)cfg.rms_norm_eps, 0);
+        } else {
+            cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, m * nv,
+                                         vd, (float)cfg.rms_norm_eps, 0);
+        }
         if (gprof) cudaStreamSynchronize(0);
         double gt4 = gnow();
         with_dense_scratch([&] {
-            dense_gemv_rows(lw.gdn.out_proj, norm_half, m, out_batch, false);
+            if (out_dense_pre)
+                dense_gemv_rows_pre(lw.gdn.out_proj, nullptr, norm_half16, zn, nullptr, m,
+                                    out_batch, false);
+            else
+                dense_gemv_rows(lw.gdn.out_proj, norm_half, m, out_batch, false);
         });
         if (gprof) {
             cudaStreamSynchronize(0);
@@ -1142,6 +1166,7 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     if (qprof) { cudaStreamSynchronize(0); qt_proj = qnow() - qt0; }
     double ql0 = qnow();
     float* o_pre_all = alloc_f32(m * qdim);
+    uint16_t* o_pre16 = nullptr;
     int32_t* idx_all = nullptr;
     float* qrope_all = nullptr;
     float* gg_all = nullptr;
@@ -1401,7 +1426,19 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
             run_attn_chunked(qrope_all + (size_t)nd * qdim, idx_all + (size_t)nd * nmax,
                              ntok_dev + nd, m - nd, o_pre_all + (size_t)nd * qdim);
         }
-        cuda::sigmoid_gate_mul_half(o_pre_all, gg_all, m * qdim, 0);
+        const bool out_dense_pre =
+            m >= 16 && lw.qsa.o_proj.valid() && lw.qsa.o_proj.n_in == qdim &&
+            lw.qsa.o_proj.n_out == D_ &&
+            ((lw.qsa.o_proj.is_ggml() && (qdim % 64) == 0 && (D_ % 2) == 0) ||
+             (lw.qsa.o_proj.is_raw() &&
+              (lw.qsa.o_proj.t.dtype == "F16" || lw.qsa.o_proj.t.dtype == "BF16") &&
+              (qdim % 32) == 0 && (D_ % 2) == 0));
+        if (out_dense_pre) {
+            o_pre16 = reinterpret_cast<uint16_t*>(qg_all);
+            cuda::sigmoid_gate_mul_f16(o_pre_all, gg_all, o_pre16, m * qdim, 0);
+        } else {
+            cuda::sigmoid_gate_mul_half(o_pre_all, gg_all, m * qdim, 0);
+        }
         if (qprof) { cudaStreamSynchronize(0); qt_attn_batch = qnow() - qa0; }
     } else if (qprof) {
         cudaStreamSynchronize(0); qt_loop = qnow() - ql0;
@@ -1409,7 +1446,10 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     if (qprof) cudaStreamSynchronize(0);
     double qo0 = qnow();
     arena_used_ = base;
-    dense_gemv_rows(lw.qsa.o_proj, o_pre_all, m, out_batch, false);
+    if (o_pre16 != nullptr)
+        dense_gemv_rows_pre(lw.qsa.o_proj, nullptr, o_pre16, qdim, nullptr, m, out_batch, false);
+    else
+        dense_gemv_rows(lw.qsa.o_proj, o_pre_all, m, out_batch, false);
     if (qprof) { cudaStreamSynchronize(0); qt_out = qnow() - qo0; }
 
     // K/V writeback is deferred to the end of each layer's superchunk in forward_prefill:

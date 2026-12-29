@@ -24,6 +24,8 @@ void rms_norm(const float* x, const uint16_t* w, bool w_bf16, float* y, int rows
 // Sigmoid-gated RMSNorm over rows: y = half(((x * w) * rmf) * sigmoid(gate)).
 void gated_rms_norm_sigmoid(const float* x, const uint16_t* w_bf16, const float* gate, float* y,
                             int rows, int dim, float eps, cudaStream_t s = 0);
+void gated_rms_norm_sigmoid_f16(const float* x, const uint16_t* w_bf16, const float* gate,
+                                uint16_t* y, int rows, int dim, float eps, cudaStream_t s = 0);
 
 // Partial NEOX rope on half-rounded fp32 values (rounds outputs to half values).
 void rope_apply(const float* in, float* out, int n_heads, int head_dim, int rotary_dim, int64_t pos,
@@ -91,6 +93,8 @@ void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads
 constexpr int kArgmaxBlocks = 256;
 void argmax_rows(const float* logits, int m, int n, int32_t* out_dev, float* scratch, cudaStream_t s = 0);
 void sigmoid_gate_mul_half(float* o, const float* g, int n, cudaStream_t s = 0);
+void sigmoid_gate_mul_f16(const float* o, const float* g, uint16_t* dst, int n,
+                          cudaStream_t s = 0);
 void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s = 0);
 // Direct host-mapped planar KV helpers (fp16 K/V block layout: [block][4xK][4xV]).
 void store_half_planar_kv(const float* k_src, const float* v_src, uint16_t* k_dst,

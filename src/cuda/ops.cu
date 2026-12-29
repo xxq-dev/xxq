@@ -184,6 +184,37 @@ __global__ void gated_rms_norm_kernel(const float* __restrict__ x, const uint16_
     }
 }
 
+__global__ void gated_rms_norm_f16_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                          const float* __restrict__ gate, uint16_t* __restrict__ y,
+                                          int rows, int dim, float eps) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    const float* xr = x + (size_t)row * dim;
+    const float* gr = gate + (size_t)row * dim;
+    const uint16_t* wr = w;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) ss = fmaf(xr[d], xr[d], ss);
+    __shared__ float red[32];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    __shared__ float sh_rmf;
+    if (threadIdx.x == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float s = 0.0f;
+        for (int i = 0; i < nw; ++i) s += red[i];
+        sh_rmf = rsqrt_mean(s, (float)dim, eps);
+    }
+    __syncthreads();
+    float rmf = sh_rmf;
+    uint16_t* yr = y + (size_t)row * dim;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float v = ((xr[d] * bf16v(wr[d])) * rmf) * sigmoid_d(gr[d]);
+        yr[d] = f16b(hval(v));
+    }
+}
+
 __global__ void rope_apply_kernel(const float* __restrict__ in, float* __restrict__ out, int head_dim,
                                   int rotary_dim, int64_t pos, const float* __restrict__ inv_freq,
                                   const int32_t* __restrict__ mrope) {
@@ -685,6 +716,12 @@ __global__ void gate_mul_kernel(float* __restrict__ o, const float* __restrict__
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     o[i] = hval(o[i] * sigmoid_d(g[i]));
+}
+__global__ void gate_mul_f16_kernel(const float* __restrict__ o, const float* __restrict__ g,
+                                    uint16_t* __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = f16b(hval(o[i] * sigmoid_d(g[i])));
 }
 
 __global__ void store_half_bits_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst,
@@ -1917,6 +1954,11 @@ void gated_rms_norm_sigmoid(const float* x, const uint16_t* w_bf16, const float*
     gated_rms_norm_kernel<<<rows, 256, 0, s>>>(x, w_bf16, gate, y, rows, dim, eps);
     check_cuda(cudaGetLastError(), "gated_rms_norm_sigmoid");
 }
+void gated_rms_norm_sigmoid_f16(const float* x, const uint16_t* w_bf16, const float* gate,
+                                uint16_t* y, int rows, int dim, float eps, cudaStream_t s) {
+    gated_rms_norm_f16_kernel<<<rows, 256, 0, s>>>(x, w_bf16, gate, y, rows, dim, eps);
+    check_cuda(cudaGetLastError(), "gated_rms_norm_sigmoid_f16");
+}
 void rope_apply(const float* in, float* out, int n_heads, int head_dim, int rotary_dim, int64_t pos,
                 const float* inv_freq, const int32_t* mrope, cudaStream_t s) {
     rope_apply_kernel<<<n_heads, 128, 0, s>>>(in, out, head_dim, rotary_dim, pos, inv_freq, mrope);
@@ -2042,6 +2084,10 @@ void qsa_attend_single_v(const float* v, float* o_pre, int q_heads, int kv_heads
 void sigmoid_gate_mul_half(float* o, const float* g, int n, cudaStream_t s) {
     gate_mul_kernel<<<grid1(n, 256), 256, 0, s>>>(o, g, n);
     check_cuda(cudaGetLastError(), "sigmoid_gate_mul_half");
+}
+void sigmoid_gate_mul_f16(const float* o, const float* g, uint16_t* dst, int n, cudaStream_t s) {
+    gate_mul_f16_kernel<<<grid1(n, 256), 256, 0, s>>>(o, g, dst, n);
+    check_cuda(cudaGetLastError(), "sigmoid_gate_mul_f16");
 }
 void store_half_bits(const float* src, uint16_t* dst, int n, cudaStream_t s) {
     store_half_bits_kernel<<<grid1(n, 256), 256, 0, s>>>(src, dst, n);
