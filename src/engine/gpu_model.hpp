@@ -13,6 +13,7 @@
 #include <cuda_runtime_api.h>
 
 #include "../model/weights.hpp"
+#include "options.hpp"
 #include "kv_disk.hpp"
 #include "expert_forecast.hpp"
 #include "dflash2.hpp"
@@ -50,9 +51,7 @@ struct SpecRoundOutput {
 
 class GpuModel {
 public:
-    explicit GpuModel(const ModelWeights& w, int expert_cache_slots = 512,
-                      int64_t max_context_tokens = 8192, int ram_expert_slots = 4096,
-                      const std::string& kv_path = "");
+    explicit GpuModel(const ModelWeights& w, const EngineOptions& opts);
     ~GpuModel();
     GpuModel(const GpuModel&) = delete;
     GpuModel& operator=(const GpuModel&) = delete;
@@ -103,6 +102,7 @@ public:
     void note_kv_hwm(int64_t tokens);
     void tick_freq();
     void warm_vram_from_ram();
+    void fill_expert_cache_missing();
     void ple_prefetch_async(int64_t token);
     void drop_page_cache_for_ram_keys();
     bool ensure_kv_registered(int slot, int64_t block_needed);
@@ -115,6 +115,7 @@ public:
     int lfu_evict_slot(std::vector<int>& prev, std::vector<int>& next, int& head, int& tail,
                        const std::vector<int>& slot_key, const std::vector<uint32_t>& freq,
                        int protect_layer, int num_experts);
+    int ram_find_victim(int layer = -1) const;
     int gpu_kv_cache_tokens() const { return gpu_kv_cap_; }
     // Long-context checkpoint: saves/restores recurrent states + GPU pooled/raw QSA sidecars to a
     // host file; the KV/pooled disk files stay authoritative and must be preserved across processes
@@ -149,6 +150,7 @@ private:
     };
 
     const ModelWeights& W_;
+    EngineOptions opts_;
     int H_ = 4, D_ = 2048;
     int exp_slots_ = 512;
     uint64_t exp_hits_ = 0, exp_misses_ = 0, ram_hits_ = 0, ram_misses_ = 0;
@@ -243,15 +245,23 @@ private:
 
     std::vector<LayerStateDev> state_dev_;
 
-    // Expert LRU cache: each VRAM slot and each host RAM slot holds one 1,589,248-byte record.
+    // Per-layer packed expert cache: each layer stores its experts at that layer's exact record
+    // size (GGUF layers mix quant types, so uniform max-sized slots would waste ~1.7 GB). Both
+    // tiers share the layer record-size table and partition slot counts per layer.
     uint8_t* exp_cache_dev_ = nullptr;
     uint64_t exp_record_size_ = 0;
-    // O(1) expert cache: direct (layer,expert) -> slot maps and intrusive doubly-linked LRU lists.
+    size_t exp_cache_bytes_ = 0;
+    bool packed_experts_ = false;              // GGUF per-layer packed record sizes
+    std::vector<size_t> layer_rec_;            // [layers] record bytes per layer
+    std::vector<int> exp_layer_slots_, exp_layer_off_;   // [layers], [layers+1] global slot ids
+    std::vector<size_t> exp_layer_byte_off_;   // [layers+1] byte offsets in exp_cache_dev_
+    std::vector<int> exp_slot_layer_;          // [exp_slots_] owning layer per slot
+    std::vector<std::vector<int>> exp_free_layers_;  // per-layer free slot stacks
+    int exp_free_total_ = 0;
     std::vector<int> exp_map_;        // [layers*E] slot or -1
     std::vector<int> exp_slot_mapidx_; // per slot: map index or -1
     std::vector<int> exp_prev_, exp_next_;
     int exp_head_ = -1, exp_tail_ = -1;
-    std::vector<int> exp_free_;       // free slot stack
     std::vector<uint32_t> exp_freq_, ram_freq_;  // per-key access frequency (LFU-ish victim selection)
     uint64_t freq_accesses_ = 0;
     bool in_prefill_ = false;
@@ -260,11 +270,15 @@ private:
     size_t ram_bytes_ = 0;
     uint8_t* ram_cache_ = nullptr;
     bool ram_pinned_ = false;
+    std::vector<int> ram_layer_slots_, ram_layer_off_;
+    std::vector<size_t> ram_layer_byte_off_;
+    std::vector<int> ram_slot_layer_;
+    std::vector<std::vector<int>> ram_free_layers_;
+    int ram_free_total_ = 0;
     std::vector<int> ram_map_;        // [layers*E] slot or -1
     std::vector<int> ram_slot_mapidx_;
     std::vector<int> ram_prev_, ram_next_;
     int ram_head_ = -1, ram_tail_ = -1;
-    std::vector<int> ram_free_;
     std::vector<int> zc_pin_slots_;  // RAM slots referenced by pending zero-copy kernels
     uint8_t* demote_buf_a_ = nullptr;
     uint8_t* demote_buf_b_ = nullptr;
@@ -315,6 +329,27 @@ private:
     uint8_t* exp_prefetch_bounce_ = nullptr;
     int exp_prefetch_ready_layer_ = -1;
     int exp_prefetch_target_ = -1;
+    cudaEvent_t exp_prefetch_buf_ev_ = nullptr;
+    std::vector<uint8_t> exp_prefetch_skip_;
+    int exp_prefetch_skip_layer_ = -1;
+    bool ram_cache_primed_ = false;
+    uint8_t* gguf_moe_ws_ = nullptr;
+    size_t gguf_moe_ws_bytes_ = 0;
+    void* gguf_task_pin_ = nullptr;
+    uint8_t* mtp_exp_cache_host_ = nullptr;
+    size_t mtp_exp_cache_bytes_ = 0;
+    bool mtp_exp_cache_pinned_ = false;
+    uint8_t* mtp_stage_dev_ = nullptr;
+    uint8_t* mtp_stage_pin_ = nullptr;
+    bool mtp_stage_pin_pinned_ = false;
+    size_t mtp_stage_rec_ = 0;
+    int mtp_stage_k_ = 0;
+    void stage_mtp_experts_gguf(const int32_t* sel, int K);
+    cudaEvent_t gguf_task_ev_[16] = {};
+    cudaEvent_t gguf_stage_ev_[4] = {};  // [0,1] stage ready, [2,3] stage consumed
+    bool gguf_stage_done_valid_[2] = {false, false};
+    bool gguf_task_used_[16] = {};
+    int gguf_task_next_ = 0;
     std::thread exp_prefetch_thread_;
     std::string exp_prefetch_error_;
     std::thread ple_prefetch_thread_;
@@ -408,6 +443,73 @@ private:
     const uint16_t* tensor_dev_u16(const TensorRef& t) const;
     const uint16_t* exl3_ptr(const std::string& section, uint64_t abs_off) const;
     uint8_t* expert_slot_base(int layer, int expert);
+    size_t expert_rec_bytes(int layer) const {
+        return (layer >= 0 && layer < (int)layer_rec_.size()) ? layer_rec_[(size_t)layer]
+                                                             : (size_t)exp_record_size_;
+    }
+    uint8_t* exp_slot_ptr(int slot) const {
+        if (!packed_experts_) return exp_cache_dev_ + (size_t)slot * (size_t)exp_record_size_;
+        const int l = exp_slot_layer_[(size_t)slot];
+        return exp_cache_dev_ + exp_layer_byte_off_[(size_t)l] +
+               (size_t)(slot - exp_layer_off_[(size_t)l]) * layer_rec_[(size_t)l];
+    }
+    uint8_t* ram_slot_ptr(int slot) const {
+        if (!packed_experts_) return ram_cache_ + (size_t)slot * (size_t)exp_record_size_;
+        const int l = ram_slot_layer_[(size_t)slot];
+        return ram_cache_ + ram_layer_byte_off_[(size_t)l] +
+               (size_t)(slot - ram_layer_off_[(size_t)l]) * layer_rec_[(size_t)l];
+    }
+    bool exp_layer_has_free(int layer) const {
+        if (!packed_experts_) return !exp_free_layers_.empty() && !exp_free_layers_[0].empty();
+        return layer >= 0 && layer < (int)exp_free_layers_.size() &&
+               !exp_free_layers_[(size_t)layer].empty();
+    }
+    int exp_take_free(int layer) {
+        if (!exp_layer_has_free(layer)) return -1;
+        const int li = packed_experts_ ? layer : 0;
+        const int s = exp_free_layers_[(size_t)li].back();
+        exp_free_layers_[(size_t)li].pop_back();
+        exp_free_total_--;
+        return s;
+    }
+    void exp_push_free(int slot) {
+        const int l = exp_slot_layer_[(size_t)slot];
+        exp_free_layers_[(size_t)l].push_back(slot);
+        exp_free_total_++;
+    }
+    bool ram_layer_has_free(int layer) const {
+        if (!packed_experts_) return !ram_free_layers_.empty() && !ram_free_layers_[0].empty();
+        return layer >= 0 && layer < (int)ram_free_layers_.size() &&
+               !ram_free_layers_[(size_t)layer].empty();
+    }
+    int ram_take_free(int layer) {
+        if (!ram_layer_has_free(layer)) return -1;
+        const int li = packed_experts_ ? layer : 0;
+        const int s = ram_free_layers_[(size_t)li].back();
+        ram_free_layers_[(size_t)li].pop_back();
+        ram_free_total_--;
+        return s;
+    }
+    void ram_push_free(int slot) {
+        const int l = ram_slot_layer_[(size_t)slot];
+        ram_free_layers_[(size_t)l].push_back(slot);
+        ram_free_total_++;
+    }
+    int ram_alloc_free_released(int layer);
+    void protect_clear() { protect_n_ = 0; }
+    void protect_add(int key) { if (protect_n_ < 64) protect_keys_[protect_n_++] = key; }
+    bool is_protected_key(int key) const {
+        for (int i = 0; i < protect_n_; ++i) if (protect_keys_[i] == key) return true;
+        return false;
+    }
+    static constexpr int kProtectKeysMax = 64;
+    int protect_keys_[kProtectKeysMax] = {};
+    int protect_n_ = 0;
+    void drop_duplicate_ram_copy(int key);
+    void dedup_tiers();
+    const uint8_t* prefill_expert_ptr(int layer, int expert, bool admit_to_ram);
+    void read_expert_host(int layer, int expert, uint8_t* dst);
+    void read_mtp_expert_host(int expert, uint8_t* dst);
     void sync_expert_copies();
     void finish_expert_copies(int layer_idx);
     uint8_t* decode_expert_ptr(int layer, int expert);
@@ -423,18 +525,21 @@ private:
     void fill_hot_ram_from_prefetch(int layer, bool do_select);
     void gemv_exl3_ptrs(const uint16_t* tr, const uint16_t* suh, const uint16_t* svh, int kt, int nt,
                         int words16, const float* x, float* y, int round_half_out);
-    void gemv_exl3_dense(const Exl3Ref& r, const std::string& section, const float* x, float* y,
-                         int round_half_out);
+    void dense_gemv(const LinearWeight& w, const float* x, float* y, bool round_half_out);
+    void dense_gemv_rows(const LinearWeight& w, const float* x, int m, float* y, bool round_out);
+    bool dense_gemv_rows_gated_norm(const LinearWeight& w, const float* core, const float* gate,
+                                    const void* norm_w, bool norm_bf16, int m, float* y,
+                                    float eps, bool round_out, bool core_bf16 = false);
+    void dense_gemv_rows_pad(const LinearWeight& w, const float* x, int m, float* y,
+                             bool round_out);
+    void dense_gemv_rows_tensor(const TensorRef& t, const float* x, int m, float* y, bool round_out);
+    void expert_gemv(const uint8_t* base, int layer, int proj, const float* x, float* y,
+                     bool round_out);
 
     void ple_prepare_emb(int64_t token, float* emb_dev);
     void hc_mix_gpu(const HCWeights& hc, const float* streams, bool combine, float* post_dev,
                     float* mixed_dev);
-    void gemv_exl3_dense_rows(const Exl3Ref& r, const std::string& section, const float* x, int m,
-                              float* y, bool round_out);
-    bool gemv_exl3_dense_rows_gated_norm(const Exl3Ref& r, const std::string& section,
-                                         const float* core, const float* gate,
-                                         const void* norm_w, bool norm_bf16, int m, float* y,
-                                         float eps, bool round_out, bool core_bf16 = false);
+
     void hc_mix_prefill(const HCWeights& hc, const float* streams_batch, bool combine,
                         float* post_batch, float* mixed_batch, int m);
     void apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch, const float* post_in,
@@ -482,8 +587,7 @@ private:
     void init_mtp_spec_fields();
     void free_mtp_spec_buffers();
     void ensure_verify_buffers();
-    void gemv_exl3_dense_rows_pad(const Exl3Ref& r, const std::string& section, const float* x,
-                                  int m, float* y, bool round_out);
+
     void mtp_prepare_kv_batch(const int64_t* tokens, const float* hidden_batch_dev, int64_t pos0,
                               int m, bool update_len);
     void mtp_prepare_prompt_superchunk(const int64_t* tokens, const float* streams, int S,
