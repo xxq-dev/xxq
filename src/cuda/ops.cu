@@ -338,12 +338,13 @@ __global__ void gdn_beta_g_kernel(const float* __restrict__ b, const float* __re
 
 __global__ void gdn_recurrence_kernel(const float* __restrict__ conv_out, const float* __restrict__ g,
                                       const float* __restrict__ beta, uint16_t* __restrict__ state,
-                                      float* __restrict__ core_out, int nk, int nv, int kd, int vd) {
+                                      float* __restrict__ core_out, int nk, int nv, int kd, int vd,
+                                      int interleaved) {
     int vh = blockIdx.x;
     int tid = threadIdx.x;
     if (tid >= kd) return;
     int group = nv / nk;
-    int kh = vh / group;
+    int kh = interleaved ? (vh % nk) : (vh / group);
     int kdim = nk * kd;
     const float* qsrc = conv_out + (size_t)kh * kd;
     const float* ksrc = conv_out + (size_t)kdim + (size_t)kh * kd;
@@ -427,6 +428,13 @@ __global__ void silu_mul_half_kernel(const float* __restrict__ gate, const float
     float r = hval(1.0f / s);
     float silu = hval(g * r);
     act[i] = hval(silu * u);
+}
+__global__ void silu_mul_f32_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                   float* __restrict__ act, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    act[i] = (g / (1.0f + expf(-g))) * up[i];
 }
 __global__ void silu_mul_half_h2h_kernel(const uint16_t* __restrict__ gate,
                                         const uint16_t* __restrict__ up,
@@ -1951,13 +1959,19 @@ void gdn_beta_g(const float* b, const float* a, const uint16_t* dt_bias_bf16,
     check_cuda(cudaGetLastError(), "gdn_beta_g");
 }
 void gdn_recurrence(const float* conv_out, const float* g, const float* beta, uint16_t* state_fp16,
-                    float* core_out, int nk, int nv, int kd, int vd, cudaStream_t s) {
-    gdn_recurrence_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state_fp16, core_out, nk, nv, kd, vd);
+                    float* core_out, int nk, int nv, int kd, int vd, bool vhead_interleaved,
+                    cudaStream_t s) {
+    gdn_recurrence_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state_fp16, core_out, nk, nv, kd,
+                                             vd, vhead_interleaved ? 1 : 0);
     check_cuda(cudaGetLastError(), "gdn_recurrence");
 }
 void silu_mul_half(const float* gate, const float* up, float* act, int n, cudaStream_t s) {
     silu_mul_half_kernel<<<grid1(n, 256), 256, 0, s>>>(gate, up, act, n);
     check_cuda(cudaGetLastError(), "silu_mul_half");
+}
+void silu_mul_f32(const float* gate, const float* up, float* act, int n, cudaStream_t s) {
+    silu_mul_f32_kernel<<<grid1(n, 256), 256, 0, s>>>(gate, up, act, n);
+    check_cuda(cudaGetLastError(), "silu_mul_f32");
 }
 void silu_mul_half_h2h(const uint16_t* gate, const uint16_t* up, uint16_t* act, int n,
                        cudaStream_t s) {
@@ -2187,11 +2201,7 @@ void qsa_block_scores_batch(const float* q_idx_base, int q_stride, const uint16_
     if (ih != 4 || id != 128) throw std::runtime_error("qsa_block_scores_batch expects ih=4 id=128");
     const int max_nb = (int)((pos_base + rows) / cr);
     if (max_nb <= 0) return;
-    static const bool old_exact = []() {
-        const char* e = std::getenv("XXQ_QSA_SCORES_OLD");
-        return e && std::atoi(e) == 1;
-    }();
-    if (!old_exact && ih == 4 && id == 128) {
+    if (ih == 4 && id == 128) {
         constexpr int K_ITERS = 8;
         dim3 grid((max_nb + 64 * K_ITERS - 1) / (64 * K_ITERS), (unsigned)((rows + 7) / 8), 1);
         qsa_block_scores_fast_kernel<K_ITERS><<<grid, 128, 0, s>>>(q_idx_base, q_stride, pooled,

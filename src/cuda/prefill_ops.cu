@@ -905,9 +905,11 @@ void hc_rmsnorm_inject_kernel(const float* __restrict__ streams,
     }
 }
 
+template <bool A_F32>
 __global__ void gdn_beta_g_batch_kernel(const float* __restrict__ b, const float* __restrict__ a,
                                         const uint16_t* __restrict__ dt_bias,
                                         const uint16_t* __restrict__ a_log,
+                                        const float* __restrict__ a_neg,
                                         float* __restrict__ beta, float* __restrict__ g, int m,
                                         int nv) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -917,7 +919,8 @@ __global__ void gdn_beta_g_batch_kernel(const float* __restrict__ b, const float
     beta[i] = bf16v(bf16b(sigv));
     const float x = a[i] + bf16v(dt_bias[h]);
     const float sp = x > 20.0f ? x : log1pf(expf(x));
-    g[i] = -sp * expf(bf16v(a_log[h]));
+    if constexpr (A_F32) g[i] = sp * a_neg[h];
+    else g[i] = -sp * expf(bf16v(a_log[h]));
 }
 
 __global__ __launch_bounds__(256)
@@ -991,12 +994,12 @@ __global__ __launch_bounds__(64)
 void gdn_recurrence_chunk_v2_kernel(const float* __restrict__ conv_out,
                                     const float* __restrict__ g, const float* __restrict__ beta,
                                     uint16_t* __restrict__ state, float* __restrict__ core_out,
-                                    int m, int nk, int nv, int kd, int vd) {
+                                    int m, int nk, int nv, int kd, int vd, int interleaved) {
     if (kd != 128 || vd != 128) return;
     const int vh = blockIdx.x;
     const int tid = threadIdx.x;  // 0..63 -> v pair (2*tid, 2*tid+1)
     const int group = nv / nk;
-    const int kh = vh / group;
+    const int kh = interleaved ? (vh % nk) : (vh / group);
     const int kdim = nk * 128;
     const int channels = 2 * kdim + nv * 128;
     const int zn = nv * 128;
@@ -1220,11 +1223,11 @@ __global__ __launch_bounds__(128, 2)
 void gdn_recurrence_chunk_v4_kernel(const float* __restrict__ conv_out,
                                     const float* __restrict__ g, const float* __restrict__ beta,
                                     uint16_t* __restrict__ state, float* __restrict__ core_out,
-                                    int m, int nk, int nv, int kd, int vd) {
+                                    int m, int nk, int nv, int kd, int vd, int interleaved) {
     const int vh = blockIdx.x;
     const int tid = threadIdx.x;
     const int group = nv / nk;
-    const int kh = vh / group;
+    const int kh = interleaved ? (vh % nk) : (vh / group);
     const int kdim = nk * kd;
     const int channels = 2 * kdim + nv * vd;
     const int zn = nv * vd;
@@ -1317,11 +1320,11 @@ __global__ __launch_bounds__(128)
 void gdn_recurrence_chunk_v3_kernel(const float* __restrict__ conv_out,
                                     const float* __restrict__ g, const float* __restrict__ beta,
                                     uint16_t* __restrict__ state, float* __restrict__ core_out,
-                                    int m, int nk, int nv, int kd, int vd) {
+                                    int m, int nk, int nv, int kd, int vd, int interleaved) {
     const int vh = blockIdx.x;
     const int tid = threadIdx.x;      // 0..127: value column
     const int group = nv / nk;
-    const int kh = vh / group;
+    const int kh = interleaved ? (vh % nk) : (vh / group);
     const int kdim = nk * kd;
     const int channels = 2 * kdim + nv * vd;
     const int zn = nv * vd;
@@ -1398,12 +1401,12 @@ __global__ __launch_bounds__(128)
 void gdn_recurrence_chunk_kernel(const float* __restrict__ conv_out, const float* __restrict__ g,
                                  const float* __restrict__ beta, uint16_t* __restrict__ state,
                                  float* __restrict__ core_out, int m, int nk, int nv, int kd,
-                                 int vd) {
+                                 int vd, int interleaved) {
     const int vh = blockIdx.x;
     const int tid = threadIdx.x;
     if (tid >= kd) return;
     const int group = nv / nk;
-    const int kh = vh / group;
+    const int kh = interleaved ? (vh % nk) : (vh / group);
     const int kdim = nk * kd;
     const int channels = 2 * nk * kd + nv * vd;
     const int zn = nv * vd;
@@ -2720,12 +2723,12 @@ void moe_gate_shared_gate_decode(const uint16_t* w_gate, bool gate_bf16,
     ck(cudaGetLastError(), "moe_gate_shared_gate_decode");
 }
 
-template <bool BF16>
+template <bool BF16, bool A_F32>
 __global__ __launch_bounds__(128)
 void gdn_ba_fused_kernel(const uint16_t* __restrict__ wb, const uint16_t* __restrict__ wa,
                          const uint16_t* __restrict__ dt_bias, const uint16_t* __restrict__ a_log,
-                         const float* __restrict__ x, float* __restrict__ beta,
-                         float* __restrict__ gv, int n_out, int n_in) {
+                         const float* __restrict__ a_neg, const float* __restrict__ x,
+                         float* __restrict__ beta, float* __restrict__ gv, int n_out, int n_in) {
     const int lane = threadIdx.x & 31;
     const int warp_in_block = threadIdx.x >> 5;
     const int nwarps = blockDim.x >> 5;
@@ -2778,7 +2781,8 @@ void gdn_ba_fused_kernel(const uint16_t* __restrict__ wb, const uint16_t* __rest
             beta[row] = bf16v(bf16b(sigv));
             const float xx = aa + bf16v(dt_bias[row]);
             const float sp = xx > 20.0f ? xx : log1pf(expf(xx));
-            gv[row] = -sp * expf(bf16v(a_log[row]));
+            if constexpr (A_F32) gv[row] = sp * a_neg[row];
+            else gv[row] = -sp * expf(bf16v(a_log[row]));
         }
     }
 }
@@ -2791,17 +2795,31 @@ void gdn_ba_fused(const uint16_t* wb, const uint16_t* wa, bool bf16, const uint1
     int blocks = (warps + 3) / 4;
     if (blocks > 64) blocks = 64;
     if (bf16)
-        gdn_ba_fused_kernel<true><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, x, beta, gv, n_out, n_in);
+        gdn_ba_fused_kernel<true, false><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, nullptr, x, beta, gv, n_out, n_in);
     else
-        gdn_ba_fused_kernel<false><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, x, beta, gv, n_out, n_in);
+        gdn_ba_fused_kernel<false, false><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, nullptr, x, beta, gv, n_out, n_in);
     ck(cudaGetLastError(), "gdn_ba_fused");
 }
+void gdn_ba_fused_f32a(const uint16_t* wb, const uint16_t* wa, bool bf16,
+                       const uint16_t* dt_bias, const float* a_neg, const float* x, float* beta,
+                       float* gv, int n_out, int n_in, cudaStream_t s) {
+    if (n_out <= 0) return;
+    int warps = (n_out < 256) ? n_out : 256;
+    int blocks = (warps + 3) / 4;
+    if (blocks > 64) blocks = 64;
+    if (bf16)
+        gdn_ba_fused_kernel<true, true><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, nullptr, a_neg, x, beta, gv, n_out, n_in);
+    else
+        gdn_ba_fused_kernel<false, true><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, nullptr, a_neg, x, beta, gv, n_out, n_in);
+    ck(cudaGetLastError(), "gdn_ba_fused_f32a");
+}
 
-template <bool BF16>
+template <bool BF16, bool A_F32>
 __global__ void gdn_ba_fused_batch_kernel(const uint16_t* __restrict__ wb,
                                           const uint16_t* __restrict__ wa,
                                           const uint16_t* __restrict__ dt_bias,
                                           const uint16_t* __restrict__ a_log,
+                                          const float* __restrict__ a_neg,
                                           const float* __restrict__ x, int m,
                                           float* __restrict__ beta, float* __restrict__ gv,
                                           int n_out, int n_in) {
@@ -2860,7 +2878,8 @@ __global__ void gdn_ba_fused_batch_kernel(const uint16_t* __restrict__ wb,
                 beta[idx] = bf16v(bf16b(sigv));
                 const float xx = aa + bf16v(dt_bias[row]);
                 const float sp = xx > 20.0f ? xx : log1pf(expf(xx));
-                gv[idx] = -sp * expf(bf16v(a_log[row]));
+                if constexpr (A_F32) gv[idx] = sp * a_neg[row];
+                else gv[idx] = -sp * expf(bf16v(a_log[row]));
             }
         }
     }
@@ -2874,10 +2893,23 @@ void gdn_ba_fused_batch(const uint16_t* wb, const uint16_t* wa, bool bf16,
     int blocks = (warps + 3) / 4;
     if (blocks > 64) blocks = 64;
     if (bf16)
-        gdn_ba_fused_batch_kernel<true><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, x, m, beta, gv, n_out, n_in);
+        gdn_ba_fused_batch_kernel<true, false><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, nullptr, x, m, beta, gv, n_out, n_in);
     else
-        gdn_ba_fused_batch_kernel<false><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, x, m, beta, gv, n_out, n_in);
+        gdn_ba_fused_batch_kernel<false, false><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, a_log, nullptr, x, m, beta, gv, n_out, n_in);
     ck(cudaGetLastError(), "gdn_ba_fused_batch");
+}
+void gdn_ba_fused_batch_f32a(const uint16_t* wb, const uint16_t* wa, bool bf16,
+                             const uint16_t* dt_bias, const float* a_neg, const float* x, int m,
+                             float* beta, float* gv, int n_out, int n_in, cudaStream_t s) {
+    if (n_out <= 0 || m <= 0) return;
+    int warps = (n_out < 256) ? n_out : 256;
+    int blocks = (warps + 3) / 4;
+    if (blocks > 64) blocks = 64;
+    if (bf16)
+        gdn_ba_fused_batch_kernel<true, true><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, nullptr, a_neg, x, m, beta, gv, n_out, n_in);
+    else
+        gdn_ba_fused_batch_kernel<false, true><<<blocks, 128, 0, s>>>(wb, wa, dt_bias, nullptr, a_neg, x, m, beta, gv, n_out, n_in);
+    ck(cudaGetLastError(), "gdn_ba_fused_batch_f32a");
 }
 
 void expand_streams_batch(const float* emb, int m, float* streams, int H, int D, cudaStream_t s) {
@@ -2891,6 +2923,26 @@ void hc_mixed_batch(const float* normed, const float* g, float* mixed, int m, in
     const int total = m * D;
     hc_mixed_batch_kernel<<<(total + 255) / 256, 256, 0, s>>>(normed, g, mixed, m, H, D);
     ck(cudaGetLastError(), "hc_mixed_batch");
+}
+
+__global__ void gather_rows_f32_kernel(const float* __restrict__ src, int dim,
+                                       const int32_t* __restrict__ idx, float* __restrict__ dst,
+                                       int n_rows) {
+    const int r = blockIdx.y;
+    if (r >= n_rows) return;
+    const int row = idx[r];
+    const float* s = src + (size_t)row * (size_t)dim;
+    float* d = dst + (size_t)r * (size_t)dim;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < dim;
+         i += blockDim.x * gridDim.x)
+        d[i] = s[i];
+}
+void gather_rows_f32(const float* src, int dim, const int32_t* idx, float* dst, int n_rows,
+                     cudaStream_t s) {
+    if (n_rows <= 0 || dim <= 0) return;
+    dim3 grid((dim + 255) / 256, n_rows, 1);
+    gather_rows_f32_kernel<<<grid, 256, 0, s>>>(src, dim, idx, dst, n_rows);
+    ck(cudaGetLastError(), "gather_rows_f32");
 }
 
 void hc_post_batch(const float* dinj, float* post, int m, int H, cudaStream_t s) {
@@ -2914,8 +2966,17 @@ void gdn_beta_g_batch(const float* b, const float* a, const uint16_t* dt_bias,
                       const uint16_t* a_log, float* beta, float* g, int m, int nv,
                       cudaStream_t s) {
     const int total = m * nv;
-    gdn_beta_g_batch_kernel<<<(total + 127) / 128, 128, 0, s>>>(b, a, dt_bias, a_log, beta, g, m, nv);
+    gdn_beta_g_batch_kernel<false><<<(total + 127) / 128, 128, 0, s>>>(
+        b, a, dt_bias, a_log, nullptr, beta, g, m, nv);
     ck(cudaGetLastError(), "gdn_beta_g_batch");
+}
+void gdn_beta_g_batch_f32a(const float* b, const float* a, const uint16_t* dt_bias,
+                           const float* a_neg, float* beta, float* g, int m, int nv,
+                           cudaStream_t s) {
+    const int total = m * nv;
+    gdn_beta_g_batch_kernel<true><<<(total + 127) / 128, 128, 0, s>>>(
+        b, a, dt_bias, nullptr, a_neg, beta, g, m, nv);
+    ck(cudaGetLastError(), "gdn_beta_g_batch_f32a");
 }
 
 void gdn_conv_chunk(const float* qkv, const uint16_t* conv_w, uint16_t* state, float* conv_out,
@@ -2943,43 +3004,36 @@ void gdn_norm_qk_inv_bf16(const uint16_t* conv_out, float* qinv, float* kinv, in
 
 void gdn_recurrence_chunk(const float* conv_out, const float* g, const float* beta, uint16_t* state,
                           float* core_out, int m, int nk, int nv, int kd, int vd,
-                          cudaStream_t s) {
+                          bool vhead_interleaved, cudaStream_t s) {
     if (kd != 128) throw std::runtime_error("gdn_recurrence_chunk: kd must be 128");
-    static const bool v3_on = []() {
-        const char* e = std::getenv("XXQ_GDN_REC_V3");
-        return !(e && std::atoi(e) == 0);
-    }();
-    static const bool v2_off = std::getenv("XXQ_GDN_REC_V2") && std::atoi(std::getenv("XXQ_GDN_REC_V2")) == 0;
-    static const bool v4_on = []() {
-        const char* e = std::getenv("XXQ_GDN_REC_V4");
-        return !(e && std::atoi(e) == 0);
-    }();
+    const int il = vhead_interleaved ? 1 : 0;
+    constexpr bool v3_on = true, v2_off = false, v4_on = true;
     if (v3_on && vd == 128) {
         gdn_norm_qk_kernel<<<dim3(m, nk, 1), 64, 0, s>>>(
             const_cast<float*>(conv_out), m, nk, nv, kd);
         if (v4_on)
             gdn_recurrence_chunk_v4_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state, core_out,
-                                                             m, nk, nv, kd, vd);
+                                                             m, nk, nv, kd, vd, il);
         else
             gdn_recurrence_chunk_v3_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state, core_out,
-                                                             m, nk, nv, kd, vd);
+                                                             m, nk, nv, kd, vd, il);
     } else if (!v2_off && vd == 128) {
         gdn_recurrence_chunk_v2_kernel<<<nv, 64, 0, s>>>(conv_out, g, beta, state, core_out, m, nk,
-                                                         nv, kd, vd);
+                                                         nv, kd, vd, il);
     } else {
         gdn_recurrence_chunk_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state, core_out, m, nk, nv,
-                                                        kd, vd);
+                                                        kd, vd, il);
     }
     ck(cudaGetLastError(), "gdn_recurrence_chunk");
 }
 
 void gdn_recurrence_chunk_exact(const float* conv_out, const float* g, const float* beta,
                                 uint16_t* state, float* core_out, int m, int nk, int nv, int kd,
-                                int vd, cudaStream_t s) {
+                                int vd, bool vhead_interleaved, cudaStream_t s) {
     if (m <= 0) return;
     if (kd != 128) throw std::runtime_error("gdn_recurrence_chunk_exact: kd must be 128");
     gdn_recurrence_chunk_kernel<<<nv, 128, 0, s>>>(conv_out, g, beta, state, core_out, m, nk, nv,
-                                                    kd, vd);
+                                                    kd, vd, vhead_interleaved ? 1 : 0);
     ck(cudaGetLastError(), "gdn_recurrence_chunk_exact");
 }
 
@@ -3293,7 +3347,7 @@ void qsa_batch_attention(const float* qrope, const uint16_t* k_buf, const uint16
                          const int32_t* indices, const int32_t* ntok, int m, int nmax,
                          float* o_pre, float* tmp_probs, int kv_dim, cudaStream_t s) {
     if (kv_dim != 512) throw std::runtime_error("qsa_batch_attention: expected kv_dim 512");
-    static const bool aprof = std::getenv("XXQ_QSA_ATTN_PROFILE") != nullptr;
+    constexpr bool aprof = false;
     const float scale = 1.0f / sqrtf(256.0f);
     auto apnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
@@ -3328,19 +3382,12 @@ void qsa_batch_attention_q8(const float* qrope, const int8_t* kq_buf, const uint
                             void* tmp_probs_half, int kv_dim, int kv_heads, cudaStream_t s) {
     if (kv_dim != 512 || kv_heads != 2)
         throw std::runtime_error("qsa_batch_attention_q8: expected kv_dim 512, kv_heads 2");
-    static const bool aprof = std::getenv("XXQ_QSA_ATTN_PROFILE") != nullptr;
+    constexpr bool aprof = false;
     const float scale = 1.0f / sqrtf(256.0f);
     const int split = (m <= 64) ? 8 : ((m <= 128) ? 4 : 2);
     auto apnow = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-    static const bool pv_scalar = []() {
-        const char* e = std::getenv("XXQ_QSA_PV_SCALAR");
-        return e && std::atoi(e) != 0;
-    }();
-    static const bool pv_dense_tc = []() {
-        const char* e = std::getenv("XXQ_QSA_PV_DENSE_TC");
-        return e && std::atoi(e) != 0;
-    }();
+    constexpr bool pv_scalar = false, pv_dense_tc = false;
     const bool use_tc = !pv_scalar && tmp_probs_half != nullptr &&
                         (indices != nullptr || pv_dense_tc);
     const bool half_scores = use_tc && indices != nullptr;
@@ -4341,6 +4388,7 @@ void hc_tc_apply_rmsnorm_inject_half(float* streams, const float* post, const fl
     ck(cudaGetLastError(), "hc_tc_apply_rmsnorm_inject_half");
 }
 
+
 void hc_tc_down_silu(const void* normed16, const void* down16, void* dm16, int m,
                      bool fp16_accum, cudaStream_t s) {
     if (m <= 0) return;
@@ -4626,7 +4674,7 @@ void gdn_recurrence_chunk_wy_kernel(const void* __restrict__ conv_out_raw,
                                     const float* __restrict__ beta,
                                     uint16_t* __restrict__ state,
                                     float* __restrict__ core_out, int m, int nk, int nv,
-                                    int kd, int vd) {
+                                    int kd, int vd, int interleaved) {
     const float* __restrict__ conv_out = reinterpret_cast<const float*>(conv_out_raw);
     const uint16_t* __restrict__ conv_h = reinterpret_cast<const uint16_t*>(conv_out_raw);
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -4650,7 +4698,7 @@ void gdn_recurrence_chunk_wy_kernel(const void* __restrict__ conv_out_raw,
     const int warp_n = warp & 1;    // 0..1
     const int g_lane = lane >> 2, t_lane = lane & 3;
     const int group = nv / nk;
-    const int kh = vh / group;
+    const int kh = interleaved ? (vh % nk) : (vh / group);
     const int kdim = nk * kd;
     const int channels = 2 * kdim + nv * vd;
     const int zn = nv * vd;
@@ -5018,10 +5066,11 @@ static void set_wy_kernel_attrs_once() {
 
 void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float* beta,
                              uint16_t* state, float* core_out, int m, int nk, int nv, int kd,
-                             int vd, cudaStream_t s) {
+                             int vd, bool vhead_interleaved, cudaStream_t s) {
     if (m <= 0) return;
     if (kd != 128 || vd != 128) {
-        gdn_recurrence_chunk(conv_out, g, beta, state, core_out, m, nk, nv, kd, vd, s);
+        gdn_recurrence_chunk(conv_out, g, beta, state, core_out, m, nk, nv, kd, vd,
+                             vhead_interleaved, s);
         return;
     }
     set_wy_kernel_attrs_once();
@@ -5029,24 +5078,26 @@ void gdn_recurrence_chunk_wy(const float* conv_out, const float* g, const float*
     gdn_norm_qk_kernel<<<dim3(m, nk, 1), 64, 0, s>>>(
         const_cast<float*>(conv_out), m, nk, nv, kd);
     wy_impl::gdn_recurrence_chunk_wy_kernel<false, false><<<nv, 256, kSmem, s>>>(
-        conv_out, nullptr, nullptr, g, beta, state, core_out, m, nk, nv, kd, vd);
+        conv_out, nullptr, nullptr, g, beta, state, core_out, m, nk, nv, kd, vd,
+        vhead_interleaved ? 1 : 0);
     ck(cudaGetLastError(), "gdn_recurrence_chunk_wy");
 }
 
 void gdn_recurrence_chunk_wy_bf16(const uint16_t* conv_out, const float* qinv, const float* kinv,
                                   const float* g, const float* beta, uint16_t* state,
                                   float* core_out, int m, int nk, int nv, int kd, int vd,
-                                  bool core_packed, cudaStream_t s) {
+                                  bool core_packed, bool vhead_interleaved, cudaStream_t s) {
     if (m <= 0) return;
     if (kd != 128 || vd != 128) throw std::runtime_error("wy_bf16: unsupported head dims");
     set_wy_kernel_attrs_once();
     constexpr int kSmem = 128 * 128 * 2 + 4 * 128 * 64 * 2 + (6 * 64 + 2) * 4;
+    const int il = vhead_interleaved ? 1 : 0;
     if (core_packed) {
         wy_impl::gdn_recurrence_chunk_wy_kernel<true, true><<<nv, 256, kSmem, s>>>(
-            conv_out, qinv, kinv, g, beta, state, core_out, m, nk, nv, kd, vd);
+            conv_out, qinv, kinv, g, beta, state, core_out, m, nk, nv, kd, vd, il);
     } else {
         wy_impl::gdn_recurrence_chunk_wy_kernel<true, false><<<nv, 256, kSmem, s>>>(
-            conv_out, qinv, kinv, g, beta, state, core_out, m, nk, nv, kd, vd);
+            conv_out, qinv, kinv, g, beta, state, core_out, m, nk, nv, kd, vd, il);
     }
     ck(cudaGetLastError(), "gdn_recurrence_chunk_wy_bf16");
 }

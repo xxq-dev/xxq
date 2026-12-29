@@ -49,8 +49,10 @@ void gdn_conv_step(const float* qkv, const uint16_t* conv_w_bf16, uint16_t* stat
 void gdn_beta_g(const float* b, const float* a, const uint16_t* dt_bias_bf16,
                 const uint16_t* a_log_bf16, float* beta, float* g, int nv, cudaStream_t s = 0);
 void gdn_recurrence(const float* conv_out, const float* g, const float* beta, uint16_t* state_fp16,
-                    float* core_out, int nk, int nv, int kd, int vd, cudaStream_t s = 0);
+                    float* core_out, int nk, int nv, int kd, int vd,
+                    bool vhead_interleaved = false, cudaStream_t s = 0);
 void silu_mul_half(const float* gate, const float* up, float* act, int n, cudaStream_t s = 0);
+void silu_mul_f32(const float* gate, const float* up, float* act, int n, cudaStream_t s = 0);
 // Gate/up/act stored as FP16-exact values (gate/up outputs were half-rounded and act is half-rounded),
 // so the compact half variant is bit-identical to silu_mul_half on the corresponding float buffers.
 void silu_mul_half_h2h(const uint16_t* gate, const uint16_t* up, uint16_t* act, int n,

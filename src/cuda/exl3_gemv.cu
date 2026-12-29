@@ -2485,29 +2485,17 @@ void exl3_gemv_rows(const uint16_t* trellis, const void* suh_half, const void* s
         if (round_out) throw std::runtime_error("exl3_gemv_rows: round_out fallback unsupported");
         return;
     }
-    static const int tc_mode = []() {
-        const char* e = std::getenv("XXQ_EXL3_TC");
-        return e ? std::atoi(e) : 1;
-    }();
-    if (tc_mode && m >= 16 && nt % 8 == 0 && kt % 8 == 0) {
+    if (m >= 16 && nt % 8 == 0 && kt % 8 == 0) {
         const int blocks_n = nt / 8;
         const int blocks_m = (m + kTc2BM - 1) / kTc2BM;
         const size_t smem = (size_t)kTc2BM * 128 * sizeof(float);
         dim3 grid(blocks_n, blocks_m, 1);
         const __half* suh = reinterpret_cast<const __half*>(suh_half);
         const __half* svh = reinterpret_cast<const __half*>(svh_half);
-    static const bool use_w4 = []() {
-        const char* e = std::getenv("XXQ_EXL3_TC_W4");
-        return !(e && std::atoi(e) == 0);
-    }();
 #define XXQ_LAUNCH_TC(KK, RR) \
         do { \
-            if (use_w4) \
-                exl3_gemm_tc_w4_kernel<KK, RR><<<grid, 128, smem, stream>>>( \
-                    reinterpret_cast<const uint32_t*>(trellis), suh, svh, kt, nt, x, ldx, y, ldy, m); \
-            else \
-                exl3_gemm_tc_kernel<KK, RR><<<grid, 256, smem, stream>>>( \
-                    reinterpret_cast<const uint32_t*>(trellis), suh, svh, kt, nt, x, ldx, y, ldy, m); \
+            exl3_gemm_tc_w4_kernel<KK, RR><<<grid, 128, smem, stream>>>( \
+                reinterpret_cast<const uint32_t*>(trellis), suh, svh, kt, nt, x, ldx, y, ldy, m); \
         } while (0)
         if (k2 == 8) { if (round_out) XXQ_LAUNCH_TC(4, true); else XXQ_LAUNCH_TC(4, false); }
         else if (k2 == 10) { if (round_out) XXQ_LAUNCH_TC(5, true); else XXQ_LAUNCH_TC(5, false); }
@@ -3511,10 +3499,7 @@ void moe_preh_gemm_tasks(const MoePrehTask* task_dev, int n_tasks, int kbits, in
         return true;
     }();
     (void)mpreh_attr;
-    static const bool f16acc = []() {
-        const char* e = std::getenv("XXQ_EXL3_FP16_ACC");
-        return e && std::atoi(e) != 0;
-    }();
+    constexpr bool f16acc = false;
     dim3 grid((unsigned)n_tasks);
     const __half* A = reinterpret_cast<const __half*>(A_h128);
     constexpr int kSmem = 24576;
@@ -3566,10 +3551,7 @@ void moe_preh_gemm_tasks_dual(const MoePrehTask* task_dev, int n_tasks, int kbit
         return true;
     }();
     (void)dpreh_attr;
-    static const bool f16acc = []() {
-        const char* e = std::getenv("XXQ_EXL3_FP16_ACC");
-        return e && std::atoi(e) != 0;
-    }();
+    constexpr bool f16acc = false;
     dim3 grid((unsigned)n_tasks, 2);
     const __half* Ag = reinterpret_cast<const __half*>(A_gate);
     const __half* Au = reinterpret_cast<const __half*>(A_up);
@@ -3636,10 +3618,7 @@ bool exl3_gemv_rows_preh(const uint16_t* trellis, const void* suh_half, const vo
         return true;
     }();
     (void)preh_attr;
-    static const bool f16acc = []() {
-        const char* e = std::getenv("XXQ_EXL3_FP16_ACC");
-        return e && std::atoi(e) != 0;
-    }();
+    constexpr bool f16acc = false;
     dim3 grid(N / 128, (m + 127) / 128, 1);
     constexpr int kSmem = 32768;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(trellis);
@@ -3719,10 +3698,7 @@ bool exl3_gemv_rows_preh_gated_norm(const uint16_t* trellis, const void* suh_hal
         return true;
     }();
     (void)preh_attr;
-    static const bool f16acc = []() {
-        const char* e = std::getenv("XXQ_EXL3_FP16_ACC");
-        return e && std::atoi(e) != 0;
-    }();
+    constexpr bool f16acc = false;
     dim3 grid(N / 128, (m + 127) / 128, 1);
     constexpr int kSmem = 32768;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(trellis);
@@ -3762,14 +3738,10 @@ void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt
         dev[i].rows = tasks[i].rows;
     }
     cudaMemcpy(task_dev, dev.data(), (size_t)n_tasks * sizeof(MoeGemmTaskDev), cudaMemcpyHostToDevice);
-    static const bool tc_disable_moe = std::getenv("XXQ_MOE_TC") != nullptr && std::atoi(std::getenv("XXQ_MOE_TC")) == 0;
-    if (!tc_disable_moe && nt % 8 == 0 && kt % 8 == 0) {
+    if (nt % 8 == 0 && kt % 8 == 0) {
         const int blocks_n = nt / 8;
         dim3 grid(blocks_n, n_tasks, 1);
-        static const bool use_w16 = []() {
-            const char* e = std::getenv("XXQ_MOE_TC_W16");
-            return e && std::atoi(e) == 1;
-        }();
+        constexpr bool use_w16 = false;
         if (use_w16) {
             static const bool w16_init = []() {
                 (void)cudaFuncSetAttribute(moe_expert_gemm_tc_w16_kernel<true, true>,
@@ -3805,10 +3777,7 @@ void moe_expert_gemm_tasks(const MoeGemmTask* tasks, int n_tasks, int kt, int nt
             return;
         }
         const size_t smem = kMoeTcBM * kMoeTcBN * sizeof(float) + 16;
-        static const bool use_w4m = []() {
-            const char* e = std::getenv("XXQ_MOE_TC_W4");
-            return !(e && std::atoi(e) == 0);
-        }();
+        constexpr bool use_w4m = true;
         if (use_w4m) {
             if (row_src) {
                 if (round_out)

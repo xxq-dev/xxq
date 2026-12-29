@@ -834,7 +834,7 @@ bool vision_encode_gpu(const ModelWeights& W, const std::vector<float>& patches,
         ck(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), "vision copy stream");
         uint8_t* bufs[2] = {stage, stage + lo.bytes};
         uint8_t* layer_devs[2] = {ws + l.off_layer, ws + l.off_layer2};
-        static const bool vprof = std::getenv("XXQ_VISION_PROFILE") != nullptr;
+        constexpr bool vprof = false;
         std::vector<cudaEvent_t> ev_pairs;
         double host_wait_s = 0.0;
         double fill_host_s = 0.0;
