@@ -2229,6 +2229,55 @@ __global__ void moe_finalize_apply_kernel(const void* __restrict__ dy_all,
     }
 }
 
+__global__ void moe_init_shared_kernel(const float* __restrict__ shared_down,
+                                       const float* __restrict__ shared_logit,
+                                       float* __restrict__ out, int m, int H) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx >= m * H) return;
+    const int t = idx / H;
+    const float sg = sigmoid_d(shared_logit[t]);
+    out[idx] = shared_down[idx] * sg;
+}
+
+__global__ void moe_scatter_add_group_kernel(const float* __restrict__ dy,
+                                             const int32_t* __restrict__ tok_ids,
+                                             const int32_t* __restrict__ tok_ptr,
+                                             const int32_t* __restrict__ ent_row,
+                                             const float* __restrict__ ent_w,
+                                             float* __restrict__ out, int H, int ntok) {
+    const int b = (int)blockIdx.x;
+    if (b >= ntok) return;
+    const int t = tok_ids[b];
+    const int e0 = tok_ptr[b], e1 = tok_ptr[b + 1];
+    float* dst = out + (size_t)t * H;
+    for (int h = (int)threadIdx.x; h < H; h += (int)blockDim.x) {
+        float acc = 0.0f;
+        for (int e = e0; e < e1; ++e)
+            acc = __fmaf_rn(ent_w[e], dy[(size_t)ent_row[e] * H + h], acc);
+        dst[h] = dst[h] + acc;
+    }
+}
+
+__global__ void moe_apply_streams_kernel(const float* __restrict__ y,
+                                         float* __restrict__ streams,
+                                         const float* __restrict__ post, int m, int H,
+                                         int nstreams) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx >= m * H) return;
+    const int t = idx / H;
+    const int h = idx - t * H;
+    const float* pr = post + (size_t)t * nstreams;
+    float* sr = streams + (size_t)t * H * nstreams + h;
+    const float yv = y[idx];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        if (s < nstreams) {
+            float* sp = sr + (size_t)s * H;
+            *sp = __fmaf_rn(pr[s], yv, *sp);
+        }
+    }
+}
+
 inline void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
@@ -3564,6 +3613,32 @@ void moe_route_batch(const float* logits, int m, int E, int K, int32_t* sel, flo
     if (E > 256 || K > 64) throw std::runtime_error("moe_route_batch: E/K out of range");
     moe_route_batch_kernel<<<(m + 127) / 128, 128, 0, s>>>(logits, m, E, K, sel, rw);
     ck(cudaGetLastError(), "moe_route_batch");
+}
+
+void moe_init_shared_output(const float* shared_down, const float* shared_logit, float* out,
+                            int m, int H, cudaStream_t s) {
+    if (m <= 0 || H <= 0) return;
+    const int total = m * H;
+    moe_init_shared_kernel<<<(total + 255) / 256, 256, 0, s>>>(shared_down, shared_logit, out, m,
+                                                               H);
+    ck(cudaGetLastError(), "moe_init_shared_output");
+}
+
+void moe_scatter_add_group(const float* dy, const int32_t* tok_ids, const int32_t* tok_ptr,
+                           const int32_t* ent_row, const float* ent_w, float* out, int H,
+                           int ntok, cudaStream_t s) {
+    if (ntok <= 0) return;
+    moe_scatter_add_group_kernel<<<ntok, 256, 0, s>>>(dy, tok_ids, tok_ptr, ent_row, ent_w, out,
+                                                      H, ntok);
+    ck(cudaGetLastError(), "moe_scatter_add_group");
+}
+
+void moe_apply_streams(const float* y, float* streams, const float* post, int m, int H,
+                       int nstreams, cudaStream_t s) {
+    if (m <= 0 || H <= 0) return;
+    const int total = m * H;
+    moe_apply_streams_kernel<<<(total + 255) / 256, 256, 0, s>>>(y, streams, post, m, H, nstreams);
+    ck(cudaGetLastError(), "moe_apply_streams");
 }
 
 void moe_weighted_finalize_chunk(const float* dy_all, const int32_t* sel_assign, const float* rw,

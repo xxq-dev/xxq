@@ -1477,10 +1477,20 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
             sync_expert_copies();
             double p_t2b = pnow(); p_load += p_t2b - p_t2; p_t2 = p_t2b;
         }
-        const size_t rec_bytes_g = (size_t)exp_record_size_;
-        float* dy_all_g = alloc_f32((size_t)total_assign * H);
         const GgufExpertLayout& el = W_.source.gguf_expert.at((size_t)layer_idx);
+        static_assert(sizeof(cuda::F16QuantGemmTask) == sizeof(cuda::F16GemmTask),
+                      "task ring buffer is shared between fused and dequant prefill paths");
+        const bool use_fused_quant =
+            cuda::quant_gemm_type_supported(el.gate_type) &&
+            cuda::quant_gemm_type_supported(el.up_type) &&
+            cuda::quant_gemm_type_supported(el.down_type) && (H % 256) == 0 &&
+            (I % 256) == 0 && (I % 64) == 0 && (H % 64) == 0;
+        // Streaming finalize accumulates routed expert outputs per token as each expert group
+        // completes, so no [m*K][H] FP32 activation buffer is needed (the main long-context
+        // prefill arena consumer). Out_batch holds the per-token accumulator.
+        const bool streaming_finalize = use_fused_quant && out_batch != nullptr && m >= 16;
         const int32_t* tid_dev = reinterpret_cast<const int32_t*>(token_ids_dev);
+        float* dy_all_g = streaming_finalize ? nullptr : alloc_f32((size_t)total_assign * H);
         auto run_quant_gemm = [&](const void* wptr, int wtype, const float* xin, int rows,
                                   int n_in, int n_out, float* yout) {
             if (rows >= 16) {
@@ -1525,21 +1535,15 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         };
         // Grouped batched expert GEMM: stream expert records for the group into a small VRAM
         // staging buffer with async H2D (overlapped with the previous group's tensor-core work),
-        // dequantize from VRAM, gather token rows to F16, then run one batched TC GEMM for
-        // gate+up and one for down. Experts already resident in the VRAM cache are read directly.
-        static_assert(sizeof(cuda::F16QuantGemmTask) == sizeof(cuda::F16GemmTask),
-                      "task ring buffer is shared between fused and dequant prefill paths");
-        const bool use_fused_quant =
-            cuda::quant_gemm_type_supported(el.gate_type) &&
-            cuda::quant_gemm_type_supported(el.up_type) &&
-            cuda::quant_gemm_type_supported(el.down_type) && (H % 256) == 0 &&
-            (I % 256) == 0 && (I % 64) == 0 && (H % 64) == 0;
+        // then run one batched TC GEMM for gate+up and one for down. Experts already resident in
+        // the VRAM cache are read directly.
         const size_t whi_g = (size_t)H * (size_t)I;
-        const size_t per_exp_w_bytes = use_fused_quant ? 0 : 3 * whi_g * 2;
-        const size_t per_row_bytes = (size_t)H * 2 + (size_t)I * 4 * 2;
+        const size_t per_exp_w_bytes = streaming_finalize ? 0 : 3 * whi_g * 2;
+        const size_t per_row_bytes =
+            (size_t)H * (streaming_finalize ? 6 : 2) + (size_t)I * 4 * 2;
         const size_t task_bytes = 16ull * 64ull * sizeof(cuda::F16GemmTask) + 256;
         const size_t rec_l = (size_t)el.record_bytes;
-        int row_cap = use_fused_quant ? 6144 : 1536;
+        int row_cap = streaming_finalize ? 4096 : 1536;
         int gmax = 8;
         auto ws_need = [&](int gm, int rc) -> size_t {
             return (size_t)gm * per_exp_w_bytes + 2ull * (size_t)gm * (size_t)exp_record_size_ +
@@ -1550,14 +1554,31 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
             else gmax--;
         }
         const size_t ws_avail = gguf_moe_ws_bytes_;
+        struct FusedEntry {
+            int e;
+            int row_start;
+            int rows;
+            int local;
+        };
+        struct FusedGroup {
+            std::vector<FusedEntry> entries;
+            int rows = 0;
+        };
+        int active_scatter_slot = -1;
         if (gguf_moe_ws_ && m >= 16 && ws_need(gmax, row_cap) <= ws_avail) {
             const size_t wbuf_bytes = (size_t)gmax * per_exp_w_bytes;
-            uint16_t* Wbuf = use_fused_quant ? nullptr
-                                             : reinterpret_cast<uint16_t*>(gguf_moe_ws_);
+            uint16_t* Wbuf = streaming_finalize
+                                 ? nullptr
+                                 : reinterpret_cast<uint16_t*>(gguf_moe_ws_);
             uint16_t* Abuf = reinterpret_cast<uint16_t*>(gguf_moe_ws_ + wbuf_bytes);
             float* Gout = reinterpret_cast<float*>(Abuf + (size_t)row_cap * H);
             float* Uout = Gout + (size_t)row_cap * I;
-            uint8_t* task_base = reinterpret_cast<uint8_t*>(Uout + (size_t)row_cap * I);
+            float* dy_grp =
+                streaming_finalize ? (Uout + (size_t)row_cap * I) : nullptr;
+            uint8_t* task_base =
+                streaming_finalize
+                    ? reinterpret_cast<uint8_t*>(dy_grp + (size_t)row_cap * H)
+                    : reinterpret_cast<uint8_t*>(Uout + (size_t)row_cap * I);
             cuda::F16GemmTask* task_dev = reinterpret_cast<cuda::F16GemmTask*>(task_base);
             uint8_t* stage[2] = {
                 task_base + 16ull * 64ull * sizeof(cuda::F16GemmTask),
@@ -1620,38 +1641,227 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                 return a < lo || a >= hi;
             };
             // Build expert groups for this layer.
-            std::vector<std::vector<int>> groups;
+            std::vector<FusedGroup> groups;
             std::vector<int> fallback_experts;
-            {
-                int i = 0;
-                std::vector<int> grp;
-                while (i < E) {
-                    if (cnt[(size_t)i] == 0) { ++i; continue; }
-                    if (cnt[(size_t)i] > row_cap) {
-                        fallback_experts.push_back(i);
-                        ++i;
+            if (streaming_finalize) {
+                std::vector<uint8_t> used((size_t)E, 0);
+                for (int e = 0; e < E; ++e) {
+                    const int c = cnt[(size_t)e];
+                    if (c == 0) continue;
+                    if (c > row_cap) {
+                        used[(size_t)e] = 1;
+                        for (int rel = 0; rel < c; rel += row_cap) {
+                            const int nr = std::min(row_cap, c - rel);
+                            FusedGroup g;
+                            g.rows = nr;
+                            g.entries.push_back({e, off[(size_t)e] + rel, nr, 0});
+                            groups.push_back(std::move(g));
+                        }
+                    }
+                }
+                // Co-occurrence-aware packing: group experts that route together for the same
+                // tokens, minimizing how often a token's accumulator row is updated per layer.
+                std::vector<uint32_t> cooc((size_t)E * (size_t)E, 0);
+                for (int t = 0; t < m; ++t) {
+                    for (int a = 0; a < K; ++a) {
+                        const int ea = hsel[(size_t)t * K + a];
+                        for (int b = a + 1; b < K; ++b) {
+                            const int eb = hsel[(size_t)t * K + b];
+                            cooc[(size_t)ea * E + eb]++;
+                            cooc[(size_t)eb * E + ea]++;
+                        }
+                    }
+                }
+                while (true) {
+                    int seed = -1, seed_c = 0;
+                    for (int e = 0; e < E; ++e)
+                        if (!used[(size_t)e] && cnt[(size_t)e] > seed_c) {
+                            seed = e;
+                            seed_c = cnt[(size_t)e];
+                        }
+                    if (seed < 0) break;
+                    FusedGroup g;
+                    auto add_entry = [&](int e) {
+                        g.entries.push_back({e, off[(size_t)e], cnt[(size_t)e], g.rows});
+                        g.rows += cnt[(size_t)e];
+                        used[(size_t)e] = 1;
+                    };
+                    add_entry(seed);
+                    while ((int)g.entries.size() < gmax) {
+                        int best = -1;
+                        uint64_t best_score = 0;
+                        int best_cnt = -1;
+                        for (int e = 0; e < E; ++e) {
+                            if (used[(size_t)e] || cnt[(size_t)e] == 0) continue;
+                            if (g.rows + cnt[(size_t)e] > row_cap) continue;
+                            uint64_t score = 0;
+                            for (const auto& en : g.entries)
+                                score += cooc[(size_t)en.e * E + e];
+                            if (best < 0 || score > best_score ||
+                                (score == best_score && cnt[(size_t)e] > best_cnt)) {
+                                best = e;
+                                best_score = score;
+                                best_cnt = cnt[(size_t)e];
+                            }
+                        }
+                        if (best < 0) break;
+                        add_entry(best);
+                    }
+                    groups.push_back(std::move(g));
+                }
+            } else {
+                for (int e = 0; e < E;) {
+                    if (cnt[(size_t)e] == 0) {
+                        ++e;
                         continue;
                     }
-                    grp.clear();
-                    int rows = 0;
-                    int j = i;
-                    while (j < E && (int)grp.size() < gmax) {
+                    if (cnt[(size_t)e] > row_cap) {
+                        fallback_experts.push_back(e);
+                        ++e;
+                        continue;
+                    }
+                    FusedGroup g;
+                    int j = e;
+                    while (j < E && (int)g.entries.size() < gmax) {
                         const int c = cnt[(size_t)j];
                         if (c > 0) {
-                            if (!grp.empty() && rows + c > row_cap) break;
-                            rows += c;
-                            grp.push_back(j);
+                            if (!g.entries.empty() && g.rows + c > row_cap) break;
+                            g.entries.push_back({j, off[(size_t)j], c, g.rows});
+                            g.rows += c;
                         }
                         ++j;
                     }
-                    if (!grp.empty()) groups.push_back(grp);
-                    i = j;
+                    if (!g.entries.empty()) groups.push_back(std::move(g));
+                    e = j;
                 }
             }
-            auto issue_stage_copies = [&](const std::vector<int>& grp, int buf) -> bool {
+            struct GroupScatter {
+                const int32_t* tok_ids = nullptr;
+                const int32_t* tok_ptr = nullptr;
+                const int32_t* ent_row = nullptr;
+                const float* ent_w = nullptr;
+                int ntok = 0;
+            };
+            std::vector<GroupScatter> group_scatter(groups.size());
+            std::vector<float> scatter_host;
+            if (streaming_finalize) {
+                std::vector<int32_t> row_group((size_t)total_assign),
+                    row_local((size_t)total_assign);
+                for (size_t gi = 0; gi < groups.size(); ++gi) {
+                    const auto& g = groups[gi];
+                    for (const auto& en : g.entries)
+                        for (int i = 0; i < en.rows; ++i) {
+                            const int r = en.row_start + i;
+                            row_group[(size_t)r] = (int32_t)gi;
+                            row_local[(size_t)r] = en.local + i;
+                        }
+                }
+                struct Csr {
+                    std::vector<int32_t> tok_ids, tok_ptr, ent_row;
+                    std::vector<float> ent_w;
+                    int last_t = -1;
+                };
+                std::vector<Csr> csr(groups.size());
+                for (int t = 0; t < m; ++t) {
+                    for (int k = 0; k < K; ++k) {
+                        const int r = hassign[(size_t)t * K + k];
+                        const size_t gi = (size_t)row_group[(size_t)r];
+                        Csr& c = csr[gi];
+                        if (c.last_t != t) {
+                            c.last_t = t;
+                            c.tok_ids.push_back(t);
+                            c.tok_ptr.push_back((int32_t)c.ent_row.size());
+                        }
+                        c.ent_row.push_back(row_local[(size_t)r]);
+                        c.ent_w.push_back(hrw[(size_t)t * K + k]);
+                    }
+                }
+                size_t n_tok = 0, n_ptr = 0, n_row = 0, n_w = 0;
+                for (auto& c : csr) {
+                    c.tok_ptr.push_back((int32_t)c.ent_row.size());
+                    n_tok += c.tok_ids.size();
+                    n_ptr += c.tok_ptr.size();
+                    n_row += c.ent_row.size();
+                    n_w += c.ent_w.size();
+                }
+                const size_t n_int = n_tok + n_ptr + n_row;
+                const size_t n_floats = n_int + n_w;
+                if (n_floats > 0) {
+                    float* meta_dev = alloc_f32((int)n_floats);
+                    scatter_host.assign(n_floats, 0.0f);
+                    int32_t* hi = reinterpret_cast<int32_t*>(scatter_host.data());
+                    float* hw = scatter_host.data() + n_int;
+                    size_t cur = 0, ow = 0;
+                    std::vector<size_t> off_tok(groups.size()), off_ptr(groups.size()),
+                        off_row(groups.size()), off_w(groups.size());
+                    for (size_t gi = 0; gi < groups.size(); ++gi) {
+                        Csr& c = csr[gi];
+                        off_tok[gi] = cur;
+                        std::copy(c.tok_ids.begin(), c.tok_ids.end(), hi + cur);
+                        cur += c.tok_ids.size();
+                        off_ptr[gi] = cur;
+                        std::copy(c.tok_ptr.begin(), c.tok_ptr.end(), hi + cur);
+                        cur += c.tok_ptr.size();
+                        off_row[gi] = cur;
+                        std::copy(c.ent_row.begin(), c.ent_row.end(), hi + cur);
+                        cur += c.ent_row.size();
+                        off_w[gi] = ow;
+                        std::copy(c.ent_w.begin(), c.ent_w.end(), hw + ow);
+                        ow += c.ent_w.size();
+                    }
+                    const size_t bytes = n_floats * 4;
+                    bool copied = false;
+                    if (bytes <= (32ull << 20)) {
+                        const int slot = scatter_slot_++ & (kScatterPinSlots - 1);
+                        if (scatter_ev_used_[slot]) {
+                            cuda_ok(cudaEventSynchronize(scatter_ev_[slot]),
+                                    "moe scatter pin slot wait");
+                            scatter_ev_used_[slot] = false;
+                        }
+                        if (scatter_pin_bytes_[slot] < bytes) {
+                            if (scatter_pin_[slot]) {
+                                cudaFreeHost(scatter_pin_[slot]);
+                                scatter_pin_[slot] = nullptr;
+                                scatter_pin_bytes_[slot] = 0;
+                            }
+                            void* sp = nullptr;
+                            if (cudaHostAlloc(&sp, bytes, cudaHostAllocDefault) == cudaSuccess) {
+                                scatter_pin_[slot] = sp;
+                                scatter_pin_bytes_[slot] = bytes;
+                            } else {
+                                (void)cudaGetLastError();
+                            }
+                        }
+                        if (scatter_pin_[slot] && scatter_pin_bytes_[slot] >= bytes) {
+                            std::memcpy(scatter_pin_[slot], scatter_host.data(), bytes);
+                            cuda_ok(cudaMemcpyAsync(meta_dev, scatter_pin_[slot], bytes,
+                                                    cudaMemcpyHostToDevice, 0),
+                                    "moe scatter metadata h2d");
+                            copied = true;
+                            active_scatter_slot = slot;
+                        }
+                    }
+                    if (!copied)
+                        cuda_ok(cudaMemcpy(meta_dev, scatter_host.data(), bytes,
+                                           cudaMemcpyHostToDevice),
+                                "moe scatter metadata h2d sync");
+                    const int32_t* di = reinterpret_cast<const int32_t*>(meta_dev);
+                    const float* dw = reinterpret_cast<const float*>(di + n_int);
+                    for (size_t gi = 0; gi < groups.size(); ++gi) {
+                        auto& gs = group_scatter[gi];
+                        gs.tok_ids = di + off_tok[gi];
+                        gs.tok_ptr = di + off_ptr[gi];
+                        gs.ent_row = di + off_row[gi];
+                        gs.ent_w = dw + off_w[gi];
+                        gs.ntok = (int)csr[gi].tok_ids.size();
+                    }
+                }
+                cuda::moe_init_shared_output(sdown, sg, out_batch, m, H, 0);
+            }
+            auto issue_stage_copies = [&](const FusedGroup& grp, int buf) -> bool {
                 bool any = false;
-                for (size_t gi = 0; gi < grp.size(); ++gi) {
-                    const int e = grp[gi];
+                for (size_t gi = 0; gi < grp.entries.size(); ++gi) {
+                    const int e = grp.entries[gi].e;
                     const uint8_t* p = exp_ptr[(size_t)e];
                     if (p && !is_host_ptr(p)) continue;
                     if (!any) {
@@ -1690,20 +1900,18 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
             bool stage_ready[2] = {false, false};
             if (!groups.empty()) stage_ready[0] = issue_stage_copies(groups[0], 0);
             for (size_t g = 0; g < groups.size(); ++g) {
-                const std::vector<int>& grp = groups[g];
-                const int ne = (int)grp.size();
+                const FusedGroup& grp = groups[g];
+                const int ne = (int)grp.entries.size();
                 const int buf = (int)(g & 1);
                 if (stage_ready[buf]) {
                     cuda_ok(cudaStreamWaitEvent(0, gguf_stage_ev_[buf], 0),
                             "gguf stage compute wait");
                     stage_ready[buf] = false;
                 }
-                const int row_start = off[(size_t)grp.front()];
-                const int row_end = off[(size_t)grp.back() + 1];
-                const int rows = row_end - row_start;
+                const int rows = grp.rows;
                 std::vector<const uint8_t*> bases((size_t)ne);
                 for (int gi = 0; gi < ne; ++gi) {
-                    const int e = grp[(size_t)gi];
+                    const int e = grp.entries[(size_t)gi].e;
                     const uint8_t* p = exp_ptr[(size_t)e];
                     bases[(size_t)gi] =
                         (p && !is_host_ptr(p)) ? p
@@ -1749,7 +1957,11 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                 }
                 if (g + 1 < groups.size())
                     stage_ready[buf ^ 1] = issue_stage_copies(groups[g + 1], buf ^ 1);
-                cuda::gather_rows_f32_to_f16(x_batch, H, tid_dev + row_start, Abuf, rows, 0);
+                for (int gi = 0; gi < ne; ++gi) {
+                    const auto& en = grp.entries[(size_t)gi];
+                    cuda::gather_rows_f32_to_f16(x_batch, H, tid_dev + en.row_start,
+                                                 Abuf + (size_t)en.local * H, en.rows, 0);
+                }
                 if (use_fused_quant) {
                     std::vector<cuda::F16QuantGemmTask> gu_tasks, gu_tasks_alt, dn_tasks;
                     gu_tasks.reserve((size_t)gmax * 2 + 2);
@@ -1759,17 +1971,21 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     const int n_tiles_g = I / 64;
                     const int n_tiles_d = H / 64;
                     for (int gi = 0; gi < ne; ++gi) {
-                        const int e = grp[(size_t)gi];
-                        const int c = cnt[(size_t)e];
-                        const int r_off = off[(size_t)e] - row_start;
+                        const auto& en = grp.entries[(size_t)gi];
+                        const int c = en.rows;
+                        const int r_off = en.local;
                         const int m_tiles = (c + 127) / 128;
                         const uint8_t* base = bases[(size_t)gi];
                         cuda::F16QuantGemmTask gt{};
                         gt.a = Abuf + (size_t)r_off * H;
                         gt.b = base + el.gate_off;
                         gt.y = Gout + (size_t)r_off * I;
-                        gt.m = c; gt.n = I; gt.k = H;
-                        gt.m_tiles = m_tiles; gt.n_tiles = n_tiles_g; gt.block_start = gu_blocks;
+                        gt.m = c;
+                        gt.n = I;
+                        gt.k = H;
+                        gt.m_tiles = m_tiles;
+                        gt.n_tiles = n_tiles_g;
+                        gt.block_start = gu_blocks;
                         gu_tasks.push_back(gt);
                         gu_blocks += m_tiles * n_tiles_g;
                         gt.b = base + el.up_off;
@@ -1790,17 +2006,22 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     cuda::silu_mul_f32(Gout, Uout, Gout, rows * I, 0);
                     cuda::f32_to_f16_bits(Gout, Abuf, (int64_t)rows * I, 0);
                     for (int gi = 0; gi < ne; ++gi) {
-                        const int e = grp[(size_t)gi];
-                        const int c = cnt[(size_t)e];
-                        const int r_off = off[(size_t)e] - row_start;
+                        const auto& en = grp.entries[(size_t)gi];
+                        const int c = en.rows;
+                        const int r_off = en.local;
                         const int m_tiles = (c + 127) / 128;
                         const uint8_t* base = bases[(size_t)gi];
                         cuda::F16QuantGemmTask dt{};
                         dt.a = Abuf + (size_t)r_off * I;
                         dt.b = base + el.down_off;
-                        dt.y = dy_all_g + (size_t)(row_start + r_off) * H;
-                        dt.m = c; dt.n = H; dt.k = I;
-                        dt.m_tiles = m_tiles; dt.n_tiles = n_tiles_d; dt.block_start = dn_blocks;
+                        dt.y = (streaming_finalize ? dy_grp : dy_all_g) +
+                               (size_t)(streaming_finalize ? r_off : en.row_start) * H;
+                        dt.m = c;
+                        dt.n = H;
+                        dt.k = I;
+                        dt.m_tiles = m_tiles;
+                        dt.n_tiles = n_tiles_d;
+                        dt.block_start = dn_blocks;
                         dn_tasks.push_back(dt);
                         dn_blocks += m_tiles * n_tiles_d;
                     }
@@ -1810,22 +2031,32 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                 "gguf stage done ev");
                         gguf_stage_done_valid_[buf] = true;
                     }
+                    if (streaming_finalize) {
+                        const auto& gs = group_scatter[g];
+                        if (gs.ntok > 0)
+                            cuda::moe_scatter_add_group(dy_grp, gs.tok_ids, gs.tok_ptr, gs.ent_row,
+                                                        gs.ent_w, out_batch, H, gs.ntok, 0);
+                    }
                 } else {
                     tasks.clear();
                     int blocks = 0;
                     const int n_tiles_g = (I + 127) / 128;
                     for (int gi = 0; gi < ne; ++gi) {
-                        const int e = grp[(size_t)gi];
-                        const int c = cnt[(size_t)e];
-                        const int r_off = off[(size_t)e] - row_start;
+                        const auto& en = grp.entries[(size_t)gi];
+                        const int c = en.rows;
+                        const int r_off = en.local;
                         const int m_tiles = (c + 63) / 64;
                         uint16_t* wslot = Wbuf + (size_t)gi * (3 * whi_g);
                         cuda::F16GemmTask gt{};
                         gt.a = Abuf + (size_t)r_off * H;
                         gt.b = wslot;
                         gt.y = Gout + (size_t)r_off * I;
-                        gt.m = c; gt.n = I; gt.k = H;
-                        gt.m_tiles = m_tiles; gt.n_tiles = n_tiles_g; gt.block_start = blocks;
+                        gt.m = c;
+                        gt.n = I;
+                        gt.k = H;
+                        gt.m_tiles = m_tiles;
+                        gt.n_tiles = n_tiles_g;
+                        gt.block_start = blocks;
                         tasks.push_back(gt);
                         blocks += m_tiles * n_tiles_g;
                         gt.b = wslot + whi_g;
@@ -1841,22 +2072,35 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     blocks = 0;
                     const int n_tiles_d = (H + 127) / 128;
                     for (int gi = 0; gi < ne; ++gi) {
-                        const int e = grp[(size_t)gi];
-                        const int c = cnt[(size_t)e];
-                        const int r_off = off[(size_t)e] - row_start;
+                        const auto& en = grp.entries[(size_t)gi];
+                        const int c = en.rows;
+                        const int r_off = en.local;
                         const int m_tiles = (c + 63) / 64;
                         uint16_t* wslot = Wbuf + (size_t)gi * (3 * whi_g);
                         cuda::F16GemmTask dt{};
                         dt.a = Abuf + (size_t)r_off * I;
                         dt.b = wslot + 2 * whi_g;
-                        dt.y = dy_all_g + (size_t)(row_start + r_off) * H;
-                        dt.m = c; dt.n = H; dt.k = I;
-                        dt.m_tiles = m_tiles; dt.n_tiles = n_tiles_d; dt.block_start = blocks;
+                        dt.y = dy_all_g + (size_t)en.row_start * H;
+                        dt.m = c;
+                        dt.n = H;
+                        dt.k = I;
+                        dt.m_tiles = m_tiles;
+                        dt.n_tiles = n_tiles_d;
+                        dt.block_start = blocks;
                         tasks.push_back(dt);
                         blocks += m_tiles * n_tiles_d;
                     }
                     launch_tasks(tasks, blocks);
                 }
+            }
+            if (active_scatter_slot >= 0) {
+                const int slot = active_scatter_slot;
+                if (!scatter_ev_[slot]) {
+                    cuda_ok(cudaEventCreateWithFlags(&scatter_ev_[slot], cudaEventDisableTiming),
+                            "moe scatter pin event");
+                }
+                cuda_ok(cudaEventRecord(scatter_ev_[slot], 0), "moe scatter pin event record");
+                scatter_ev_used_[slot] = true;
             }
             for (int e : fallback_experts) run_fallback_expert(e);
         } else {
@@ -1865,10 +2109,12 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                 run_fallback_expert(e);
             }
         }
-        if (streams_apply && post_apply) {
+        if (streaming_finalize) {
+            if (streams_apply && post_apply)
+                cuda::moe_apply_streams(out_batch, streams_apply, post_apply, m, H, H_, 0);
+        } else if (streams_apply && post_apply) {
             cuda::moe_weighted_finalize_apply(dy_all_g, false, sel_assign_dev, rw_dev, sdown, sg,
-                                              streams_apply ? nullptr : out_batch, streams_apply,
-                                              post_apply, m, H, K, H_, 0);
+                                              nullptr, streams_apply, post_apply, m, H, K, H_, 0);
         } else {
             cuda::moe_weighted_finalize_chunk(dy_all_g, sel_assign_dev, rw_dev, sdown, sg,
                                               out_batch, m, H, K, 0);
@@ -2145,6 +2391,24 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             const size_t channels = 2 * nk * kd + zn;
             return 2 * channels + zn;
         }();
+    // Whether every routed-expert layer can use the fused quantized GEMM + streaming finalize
+    // path (no [m*K][H] routed-output buffer in the activation arena).
+    const bool gguf_stream_moe =
+        [&]() {
+            if (W_.source.format != ModelSource::Format::Gguf || W_.cfg.num_experts <= 0)
+                return false;
+            const ModelConfig& c = W_.cfg;
+            const size_t H = (size_t)c.hidden_size, I = (size_t)c.moe_intermediate_size;
+            if ((H % 256) != 0 || (I % 256) != 0 || (I % 64) != 0 || (H % 64) != 0)
+                return false;
+            if ((int)W_.source.gguf_expert.size() != c.num_hidden_layers) return false;
+            for (const auto& el : W_.source.gguf_expert)
+                if (!cuda::quant_gemm_type_supported(el.gate_type) ||
+                    !cuda::quant_gemm_type_supported(el.up_type) ||
+                    !cuda::quant_gemm_type_supported(el.down_type))
+                    return false;
+            return true;
+        }();
     auto prefill_stage_need = [&](size_t chunk_s, size_t& attn_out, size_t& moe_out) {
         const ModelConfig& c = W_.cfg;
         const size_t D = (size_t)c.hidden_size, I = (size_t)c.moe_intermediate_size;
@@ -2154,8 +2418,9 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         // GDN attention-phase scratch: per-token qkv/z/conv/core buffers for the 1024-token
         // sub-tile plus the larger F16 dense projection scratch added below for GGUF.
         const size_t gdn_tile_floats = tile * (gdn_lin_floats * 9u / 8u + 1024u);
-        attn_out = layer_base * 2u + gdn_tile_floats;
-        moe_out = layer_base + chunk_s * (K * D + D + 2u * I + E);
+        attn_out = layer_base + chunk_s * (size_t)H_ + gdn_tile_floats;
+        moe_out = layer_base + chunk_s * ((gguf_stream_moe ? 0u : K * D) + D + 2u * I + E +
+                                          (gguf_stream_moe ? 4u * K : 0u));
         if (gguf_dense) {
             if (attn_proj_we > 0)
                 attn_out += (attn_proj_we + tile * attn_proj_nin + 1u) / 2u;
@@ -2824,9 +3089,17 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                     trace_pf_rw_.assign(need, 0);
                 }
                 arena_used_ = persist_end;
-                float* mixed2_all = alloc_f32((size_t)batch_tokens * D_);
-                float* mlp_out_all = alloc_f32((size_t)batch_tokens * D_);
+                // Two D-sized batch buffers are reused across phases on stream order:
+                //   buf_a: HC-mix input -> HC apply output (MoE input)
+                //   buf_b: attention output -> HC apply input -> MoE/MLP output
+                float* buf_a = alloc_f32((size_t)batch_tokens * D_);
+                float* buf_b = alloc_f32((size_t)batch_tokens * D_);
+                float* post_all = alloc_f32((size_t)batch_tokens * H_);
                 float* post2_all = alloc_f32((size_t)batch_tokens * H_);
+                float* mixed_all = buf_a;
+                float* mixed2_all = buf_a;
+                float* attn_out_batch = buf_b;
+                float* mlp_out_all = buf_b;
                 const int keep_end = (int)arena_used_;
                 float* batch_streams = streams + (size_t)bsub * H_ * D_;
                 // PLE runs sequentially over the batch's tokens (causal conv state).
@@ -2850,9 +3123,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 }
                 // Attention-phase inputs (freed before HC MLP/MoE temp).
                 arena_used_ = keep_end;
-                float* mixed_all = alloc_f32((size_t)batch_tokens * D_);
-                float* post_all = alloc_f32((size_t)batch_tokens * H_);
-                const int attn_keep_end = (int)arena_used_;
+                const int attn_keep_end = keep_end;
                 arena_used_ = attn_keep_end;
                 psync(); double th0p = pnow();
                 hc_mix_prefill(lw.attn_hc, batch_streams, true, post_all, mixed_all, batch_tokens);
@@ -2873,8 +3144,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 }
                 psync(); tp_hc += pnow() - th0p;
                 arena_used_ = attn_keep_end;
-                float* attn_out_batch = alloc_f32((size_t)batch_tokens * D_);
-                const int attn_work_end = (int)arena_used_;
+                const int attn_work_end = attn_keep_end;
                 if (!lw.is_full) {
                     double tatt0 = pnow();
                     constexpr int kGdnSub = 1024;

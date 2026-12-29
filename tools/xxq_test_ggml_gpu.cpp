@@ -1080,7 +1080,7 @@ void test_grouped_moe() {
 
 void test_quant_gemm_fused() {
     section("fused quantized prefill GEMM parity (bit-exact vs dequant + F16 TC tasks)");
-    const int types[] = {kIQ2_XXS, kIQ2_XS, kIQ2_S, kIQ3_XXS, kIQ3_S, kIQ4_XS};
+    const int types[] = {kIQ2_XXS, kIQ2_XS, kIQ2_S, kIQ3_XXS, kIQ3_S, kIQ4_XS, kIQ1_M};
     struct Shape { int m, n, k; };
     const Shape shapes[] = {{13, 512, 512}, {70, 512, 2048}, {150, 2048, 512}, {7, 512, 2048}};
     const int n_tasks = (int)(sizeof(shapes) / sizeof(shapes[0]));

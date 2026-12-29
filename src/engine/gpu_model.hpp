@@ -336,6 +336,13 @@ private:
     uint8_t* gguf_moe_ws_ = nullptr;
     size_t gguf_moe_ws_bytes_ = 0;
     void* gguf_task_pin_ = nullptr;
+    // Pinned host ring for MoE scatter metadata (async H2D copies read the slot until its event).
+    static constexpr int kScatterPinSlots = 4;
+    void* scatter_pin_[kScatterPinSlots] = {};
+    size_t scatter_pin_bytes_[kScatterPinSlots] = {};
+    cudaEvent_t scatter_ev_[kScatterPinSlots] = {};
+    bool scatter_ev_used_[kScatterPinSlots] = {};
+    int scatter_slot_ = 0;
     uint8_t* mtp_exp_cache_host_ = nullptr;
     size_t mtp_exp_cache_bytes_ = 0;
     bool mtp_exp_cache_pinned_ = false;

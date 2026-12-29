@@ -224,5 +224,14 @@ void moe_weighted_finalize_apply(const void* dy_all, bool dy_half, const int32_t
                                  const float* shared_logit, float* out, float* streams,
                                  const float* post, int m, int H, int K, int nstreams,
                                  cudaStream_t s = 0);
+// Streaming MoE finalize: initialize out with shared*gate, add per-expert-group weighted routed
+// outputs as groups complete (no m*K*H activation buffer), then apply the stream update.
+void moe_init_shared_output(const float* shared_down, const float* shared_logit, float* out,
+                            int m, int H, cudaStream_t s = 0);
+void moe_scatter_add_group(const float* dy, const int32_t* tok_ids, const int32_t* tok_ptr,
+                           const int32_t* ent_row, const float* ent_w, float* out, int H,
+                           int ntok, cudaStream_t s = 0);
+void moe_apply_streams(const float* y, float* streams, const float* post, int m, int H,
+                       int nstreams, cudaStream_t s = 0);
 
 }  // namespace xxq::cuda

@@ -781,6 +781,12 @@ GpuModel::~GpuModel() {
     }
     if (gguf_moe_ws_) { cudaFree(gguf_moe_ws_); gguf_moe_ws_ = nullptr; gguf_moe_ws_bytes_ = 0; }
     if (gguf_task_pin_) { cudaFreeHost(gguf_task_pin_); gguf_task_pin_ = nullptr; }
+    for (int i = 0; i < GpuModel::kScatterPinSlots; ++i) {
+        if (scatter_ev_[i]) { cudaEventDestroy(scatter_ev_[i]); scatter_ev_[i] = nullptr; }
+        if (scatter_pin_[i]) { cudaFreeHost(scatter_pin_[i]); scatter_pin_[i] = nullptr; }
+        scatter_pin_bytes_[i] = 0;
+        scatter_ev_used_[i] = false;
+    }
     for (auto& ev : gguf_task_ev_) {
         if (ev) { cudaEventDestroy(ev); ev = nullptr; }
     }

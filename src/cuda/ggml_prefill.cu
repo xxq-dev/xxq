@@ -3,6 +3,7 @@
 #include "../ggml/ggml_quant.hpp"
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstring>
 
 #include <cuda_runtime.h>
 #include <stdexcept>
@@ -374,15 +375,18 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
             Codec::decode(ptr, lane, v);
             const int swc = swizzle4(r, chunk);
             uint16_t* dst = shB + (size_t)r * BK + (size_t)slice * 32 + (size_t)swc * 8;
-            const uint32_t w0 = (uint32_t)dev::f32_to_f16_bits(v[0]) |
-                                ((uint32_t)dev::f32_to_f16_bits(v[1]) << 16);
-            const uint32_t w1 = (uint32_t)dev::f32_to_f16_bits(v[2]) |
-                                ((uint32_t)dev::f32_to_f16_bits(v[3]) << 16);
-            const uint32_t w2 = (uint32_t)dev::f32_to_f16_bits(v[4]) |
-                                ((uint32_t)dev::f32_to_f16_bits(v[5]) << 16);
-            const uint32_t w3 = (uint32_t)dev::f32_to_f16_bits(v[6]) |
-                                ((uint32_t)dev::f32_to_f16_bits(v[7]) << 16);
-            *reinterpret_cast<uint4*>(dst) = make_uint4(w0, w1, w2, w3);
+            // Pack pairs with cvt.rn.f16x2.f32 (same round-to-nearest result as two scalar
+            // conversions) to cut dequant ALU instructions in the fused GEMM inner loop.
+            const __half2 h01 = __floats2half2_rn(v[0], v[1]);
+            const __half2 h23 = __floats2half2_rn(v[2], v[3]);
+            const __half2 h45 = __floats2half2_rn(v[4], v[5]);
+            const __half2 h67 = __floats2half2_rn(v[6], v[7]);
+            uint4 packed;
+            std::memcpy(&packed, &h01, 4);
+            std::memcpy(reinterpret_cast<char*>(&packed) + 4, &h23, 4);
+            std::memcpy(reinterpret_cast<char*>(&packed) + 8, &h45, 4);
+            std::memcpy(reinterpret_cast<char*>(&packed) + 12, &h67, 4);
+            *reinterpret_cast<uint4*>(dst) = packed;
         }
     };
     auto load_a = [&](int buf, int k0) {
@@ -579,6 +583,7 @@ bool quant_gemm_type_supported(int ggml_type) {
         case kIQ3_XXS:
         case kIQ3_S:
         case kIQ4_XS:
+        case kIQ1_M:
             return true;
         default:
             return false;
@@ -596,6 +601,7 @@ void f16_quant_gemm_tasks(const F16QuantGemmTask* tasks_dev, int n_tasks, int to
         case kIQ3_XXS: launch_quant_gemm_tasks<kIQ3_XXS>(tasks_dev, n_tasks, total_blocks, s); break;
         case kIQ3_S: launch_quant_gemm_tasks<kIQ3_S>(tasks_dev, n_tasks, total_blocks, s); break;
         case kIQ4_XS: launch_quant_gemm_tasks<kIQ4_XS>(tasks_dev, n_tasks, total_blocks, s); break;
+        case kIQ1_M: launch_quant_gemm_tasks<kIQ1_M>(tasks_dev, n_tasks, total_blocks, s); break;
         default:
             throw std::runtime_error("f16_quant_gemm_tasks: unsupported ggml type " +
                                      std::to_string(ggml_type));
