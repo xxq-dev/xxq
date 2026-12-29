@@ -1484,7 +1484,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
             cuda::quant_gemm_type_supported(el.gate_type) &&
             cuda::quant_gemm_type_supported(el.up_type) &&
             cuda::quant_gemm_type_supported(el.down_type) && (H % 256) == 0 &&
-            (I % 256) == 0 && (I % 64) == 0 && (H % 64) == 0;
+            (I % 256) == 0 && (I % 32) == 0 && (H % 32) == 0;
         // Streaming finalize accumulates routed expert outputs per token as each expert group
         // completes, so no [m*K][H] FP32 activation buffer is needed (the main long-context
         // prefill arena consumer). Out_batch holds the per-token accumulator.
@@ -1968,8 +1968,8 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     dn_tasks.reserve((size_t)gmax + 2);
                     int gu_blocks = 0, alt_blocks = 0, dn_blocks = 0;
                     const bool same_gu = (el.gate_type == el.up_type);
-                    const int n_tiles_g = I / 64;
-                    const int n_tiles_d = H / 64;
+                    const int n_tiles_g = I / 32;
+                    const int n_tiles_d = H / 32;
                     for (int gi = 0; gi < ne; ++gi) {
                         const auto& en = grp.entries[(size_t)gi];
                         const int c = en.rows;
@@ -2399,7 +2399,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 return false;
             const ModelConfig& c = W_.cfg;
             const size_t H = (size_t)c.hidden_size, I = (size_t)c.moe_intermediate_size;
-            if ((H % 256) != 0 || (I % 256) != 0 || (I % 64) != 0 || (H % 64) != 0)
+            if ((H % 256) != 0 || (I % 256) != 0 || (I % 32) != 0 || (H % 32) != 0)
                 return false;
             if ((int)W_.source.gguf_expert.size() != c.num_hidden_layers) return false;
             for (const auto& el : W_.source.gguf_expert)

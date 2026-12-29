@@ -1105,7 +1105,7 @@ void test_quant_gemm_fused() {
             if (!ok) break;
             xxq::cuda::ggml_dequant_to_f16(w[i].p, type, n * k,
                                            static_cast<uint16_t*>(wf16[i].p), 0);
-            const int qmt = (m + 127) / 128, qnt = (n + 63) / 64;
+            const int qmt = (m + 127) / 128, qnt = (n + 31) / 32;
             const int rmt = (m + 63) / 64, rnt = (n + 127) / 128;
             qt[i] = {a[i].p, w[i].p, y[i].p, m, n, k, qmt, qnt, q_blocks};
             rt[i] = {a[i].p, wf16[i].p, yref[i].p, m, n, k, rmt, rnt, r_blocks};

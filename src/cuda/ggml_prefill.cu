@@ -313,13 +313,13 @@ void f16_gemm_tc_tasks_kernel(const F16GemmTask* __restrict__ tasks, int n_tasks
     }
 }
 
-// Fused quantized expert GEMM: 128x64 tile, K consumed in 256-element quant blocks.
-// 8 warps each own 16 output rows x all 64 columns; B is dequantized once per K block into shared
-// memory (swizzled per 32-K slice for ldmatrix) by the 8 warps (8 rows per warp), then A slices
+// Fused quantized expert GEMM: 128x32 tile, K consumed in 256-element quant blocks.
+// 8 warps each own 16 output rows x 32 columns; B is dequantized once per K block into shared
+// memory (swizzled per 32-K slice for ldmatrix) by the 8 warps (4 rows per warp), then A slices
 // stream through double-buffered shared tiles with cp.async. FP32 accumulation order matches the
 // dequantize-to-F16 + f16_gemm_tc_tasks path (same 16-wide K steps), so results are bit-exact.
 template <int TYPE>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 3)
 void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int n_tasks,
                                  int total_blocks) {
     const int bid = (int)blockIdx.x;
@@ -334,7 +334,7 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
     const int local = bid - t.block_start;
     const int mtile = local % t.m_tiles;
     const int ntile = local / t.m_tiles;
-    constexpr int BM = 128, BN = 64, BK = 256;
+    constexpr int BM = 128, BN = 32, BK = 256;
     extern __shared__ __align__(16) uint8_t smem_raw[];
     uint16_t* shB = reinterpret_cast<uint16_t*>(smem_raw);
     uint16_t* shA = shB + (size_t)BN * BK;  // [2][BM][32]
@@ -352,9 +352,9 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
     const int a_lc = lane >> 4;
     const int b_lr = ((lane >> 4) << 3) + (lane & 7);
     const int b_lc = (lane >> 3) & 1;
-    float acc[8][4];
+    float acc[4][4];
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    for (int nt = 0; nt < 4; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
 
     auto dequant_b = [&](int kb) {
         using Codec = dev::BlockCodec<TYPE>;
@@ -366,8 +366,8 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
         const int slice = lane >> 2;
         const int chunk = lane & 3;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int r = warp * 8 + i;
+        for (int i = 0; i < 4; ++i) {
+            const int r = warp * 4 + i;
             const int row_g = col_base + r;
             const uint8_t* ptr =
                 bq + ((size_t)row_g * (size_t)nkb + (size_t)kb) * (size_t)kBB;
@@ -422,7 +422,7 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
             const int asc = swizzle4(a_lr, kk * 2 + a_lc);
             ldmatrix_x4(a0, a1, a2, a3, smem_u32(a_tile + (size_t)a_lr * 32 + asc * 8));
 #pragma unroll
-            for (int np = 0; np < 4; ++np) {
+            for (int np = 0; np < 2; ++np) {
                 uint32_t b0, b1, b2, b3;
                 const int br = np * 16 + b_lr;
                 const int bsc = swizzle4(br, kk * 2 + b_lc);
@@ -447,7 +447,7 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
     const int r0 = row_base + warp * 16 + gq;
     const int r1 = r0 + 8;
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
+    for (int nt = 0; nt < 4; ++nt) {
         const int col = col_base + nt * 8 + tg * 2;
         if (col + 1 < N) {
             if (r0 < M)
@@ -548,7 +548,7 @@ void f16_gemm_tc(const void* a_half, const void* b_half, float* y, int m, int n,
 
 
 namespace {
-constexpr int kQuantGemmSmemBytes = (64 * 256 + 2 * 128 * 32) * 2;  // 48 KiB
+constexpr int kQuantGemmSmemBytes = (32 * 256 + 2 * 128 * 32) * 2;  // 32 KiB
 
 template <int TYPE>
 void launch_quant_gemm_tasks(const F16QuantGemmTask* tasks_dev, int n_tasks, int total_blocks,
