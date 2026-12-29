@@ -75,7 +75,12 @@ int main(int argc, char** argv) {
     int experts = argc > 6 ? std::atoi(argv[6]) : 0;
     int ram = argc > 7 ? std::atoi(argv[7]) : 1024;
     int mode = argc > 8 ? std::atoi(argv[8]) : 0;  // 0=both, 1=baseline only, 2=spec only
-    const bool quiet_tokens = std::getenv("XXQ_QUIET_TOKENS") != nullptr;
+    bool quiet_tokens = false, print_margin = false;
+    for (int i = 6; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--quiet-tokens") quiet_tokens = true;
+        else if (a == "--print-margin") print_margin = true;
+    }
     std::vector<int64_t> prompt;
     {
         std::ifstream f(ids_path);
@@ -91,11 +96,11 @@ int main(int argc, char** argv) {
         ModelWeights Wm;
         Wm.open(model_dir);
         // Baseline target decode (no MTP).
-        unsetenv("XXQ_MTP_SPEC");
-        unsetenv("XXQ_MTP");
+        EngineOptions bopts;
+        bopts.expert_slots = experts; bopts.max_context = maxctx; bopts.ram_expert_slots = ram;
         Res base;
         if (mode != 2) {
-            GpuModel g(Wm, experts, maxctx, ram, "");
+            GpuModel g(Wm, bopts);
             g.reset();
             double t0 = now_s();
             std::vector<int64_t> bulk(prompt.begin(), prompt.end() - 1);
@@ -105,7 +110,6 @@ int main(int argc, char** argv) {
             o.trace = false;
             auto r = g.forward(prompt.back(), o);
             int tok = argmax(r.logits);
-            const bool print_margin = std::getenv("XXQ_PRINT_MARGIN") != nullptr;
             if (print_margin) base.margins.push_back(top2_margin(r.logits));
             base.prefill_s = now_s() - t0;
             base.toks.push_back(tok);
@@ -120,7 +124,7 @@ int main(int argc, char** argv) {
                 int ntok = argmax(rr.logits);
                 (void)prev_tok;
                 tok = ntok;
-                if (std::getenv("XXQ_PRINT_MARGIN") != nullptr)
+                if (print_margin)
                     base.margins.push_back(top2_margin(rr.logits));
                 base.toks.push_back(tok);
                 double tn = now_s();
@@ -147,10 +151,11 @@ int main(int argc, char** argv) {
         cudaDeviceSynchronize();
         cudaGetLastError();
         // Speculative run with MTP.
-        setenv("XXQ_MTP_SPEC", "1", 1);
+        EngineOptions sopts = bopts;
+        sopts.mtp_width = 1;
         Res spec;
         if (mode != 1) {
-            GpuModel g(Wm, experts, maxctx, ram, "");
+            GpuModel g(Wm, sopts);
             g.reset();
             double t0 = now_s();
             std::vector<int64_t> bulk(prompt.begin(), prompt.end() - 1);

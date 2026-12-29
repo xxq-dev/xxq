@@ -157,7 +157,10 @@ int main(int argc, char** argv) {
         ModelWeights W;
         W.open(model_dir);
         int64_t max_ctx = std::max<int64_t>(8192, (int64_t)prompt.size() + 8);
-        GpuModel gpu(W, experts, max_ctx);
+        EngineOptions eopts;
+        eopts.expert_slots = experts;
+        eopts.max_context = max_ctx;
+        GpuModel gpu(W, eopts);
         gpu.reset();
         GpuModelResult res;
         double gen_sec = 0.0;
