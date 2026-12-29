@@ -1,266 +1,211 @@
-"""Deterministic real-text corpus builder for coding and prose benchmarks.
-
-Coding corpora are packed strictly from unique source files in this repo (~1.7M tokens available,
-zero repetition even at 512K). Prose corpora prefer an explicit ``--prose-file`` (recommended for
-200K/300K/512K uniqueness); otherwise clean markdown/comments/docstrings are extracted from the
-repo and the returned metadata explicitly records ``unique_ratio`` (< 1.0 warns about wrapping).
-"""
+"""Deterministic real-text corpora and tokenizer helpers for the xxq benchmark."""
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SKIP_PARTS = frozenset({".git", "build", "dist", "vendor", "__pycache__", "node_modules", "benchmark"})
+DEFAULT_TMP_ROOT = Path("/tmp/xxq-bench")
+TOKENIZER_CACHE = Path.home() / ".cache" / "xxq" / "tokenizer"
 
-# Context targets leave margin for OpenCode system prompt, tool schemas, and reply room.
-CONTEXT_SPECS: dict[str, dict[str, int]] = {
-    "200k": {"max_context": 200_000, "target_tokens": 188_000},
-    "300k": {"max_context": 300_000, "target_tokens": 286_000},
-    "512k": {"max_context": 524_288, "target_tokens": 506_000},
+# Context label -> max_context tokens (the prompt leaves room for chat template + reply).
+CONTEXT_TARGETS: dict[str, int] = {
+    "4k": 4_000,
+    "16k": 16_000,
+    "32k": 32_000,
+    "64k": 64_000,
+    "128k": 128_000,
+    "200k": 200_000,
+    "300k": 300_000,
+    "512k": 512_000,
 }
 
+_SKIP_PARTS = frozenset({".git", "build", "dist", "vendor", "__pycache__", "node_modules",
+                         "benchmark", "assets-social", ".venv", "venv"})
+_CODE_EXTS = {".cpp", ".hpp", ".cu", ".cuh", ".c", ".h", ".py", ".js", ".ts", ".rs"}
+_PROSE_EXTS = {".md", ".txt", ".rst"}
 
-DEFAULT_TMP_ROOT = Path("/tmp/xxq-bench")
-DEFAULT_CACHE_DIR = DEFAULT_TMP_ROOT / "cache"
-DEFAULT_RESULTS_DIR = DEFAULT_TMP_ROOT / "results"
 
-
-def load_xxq_tokenizer(model_dir: Path | None = None, cache_dir: Path | None = None):
-    """Load xxq's pure-Python strata_tokenizer from the cached tokenizer dir if available."""
-    tok_dir = (cache_dir or (Path.home() / ".cache" / "xxq")) / "tokenizer"
-    if not (tok_dir / "vocab.json").is_file() and model_dir is not None:
-        # Build tokenizer cache under /tmp/xxq-bench/cache/tokenizer via server/build_tokenizer.py.
-        tok_src = model_dir / "tokenizer.json"
-        if tok_src.is_file():
-            import subprocess
-            out = DEFAULT_CACHE_DIR / "tokenizer"
-            out.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                [sys.executable, str(REPO_ROOT / "server" / "build_tokenizer.py"), str(tok_src), str(out)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-            )
-            tok_dir = out
-    if not (tok_dir / "vocab.json").is_file():
-        return None
-    tools_dir = str(REPO_ROOT / "server" / "tools")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
+def load_tokenizer(model_dir: Path):
+    """Load xxq's pure-Python tokenizer from cache, or build it from model_dir."""
+    sys.path.insert(0, str(REPO_ROOT / "server" / "tools"))
     import strata_tokenizer as st  # type: ignore
 
+    tok_dir = TOKENIZER_CACHE
+    if not (tok_dir / "vocab.json").is_file():
+        src = model_dir / "tokenizer.json"
+        if not src.is_file() and (model_dir / "tokenizer" / "tokenizer.json").is_file():
+            src = model_dir / "tokenizer" / "tokenizer.json"
+        if src.is_file():
+            import subprocess
+            tok_dir = DEFAULT_TMP_ROOT / "cache" / "tokenizer"
+            tok_dir.mkdir(parents=True, exist_ok=True)
+            tbase = src.parent
+            tmpl = tbase / "chat_template.jinja"
+            if not tmpl.is_file():
+                tmpl = model_dir / "chat_template.jinja"
+            if not tmpl.is_file():
+                tmpl = REPO_ROOT / "server" / "chat_template.jinja"
+            cfg = model_dir / "config.json"
+            cmd = [sys.executable, str(REPO_ROOT / "server" / "build_tokenizer.py"),
+                   "--tokenizer-json", str(src), "--template", str(tmpl), "--out", str(tok_dir)]
+            if cfg.is_file():
+                cmd += ["--config-json", str(cfg)]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+    if not (tok_dir / "vocab.json").is_file():
+        return None
     vocab = json.loads((tok_dir / "vocab.json").read_text(encoding="utf-8"))
-    tokens: list[str] = [""] * len(vocab)
-    for t_str, idx in vocab.items():
-        tokens[int(idx)] = t_str
+    tokens = [""] * len(vocab)
+    for text, idx in vocab.items():
+        tokens[int(idx)] = text
     merges_p = tok_dir / "merges.txt"
     merges = [m for m in merges_p.read_text(encoding="utf-8").split("\n") if m] if merges_p.is_file() else []
     types_p = tok_dir / "token_type.json"
     types = json.loads(types_p.read_text(encoding="utf-8")) if types_p.is_file() else None
     cfg_p = tok_dir / "tokenizer.json"
     tcfg = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.is_file() else {}
-    return st.Tokenizer(
-        tokens,
-        merges,
-        types,
-        tcfg.get("pre") or "qwen35",
-        tcfg.get("special_ids") or None,
-        normalizer=tcfg.get("normalizer"),
-    )
+    return st.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35",
+                        tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
 
 
-def _iter_repo_files(exts: set[str]) -> list[Path]:
-    files: list[Path] = []
-    for p in sorted(REPO_ROOT.rglob("*")):
-        if any(part in SKIP_PARTS for part in p.parts):
+def _iter_files(root: Path, exts: set[str]):
+    if not root.is_dir():
+        return
+    for p in sorted(root.rglob("*")):
+        if any(part in _SKIP_PARTS for part in p.parts):
             continue
-        if p.is_file() and p.suffix in exts and p.name != "stb_image.h":
-            files.append(p)
-    return files
+        if p.is_file() and p.suffix.lower() in exts and p.name != "stb_image.h":
+            yield p
 
 
-def _build_coding_blocks() -> list[str]:
-    exts = {".cpp", ".hpp", ".cu", ".cuh", ".c", ".h", ".py"}
-    blocks: list[str] = []
-    for p in _iter_repo_files(exts):
-        rel = p.relative_to(REPO_ROOT)
-        txt = p.read_text(encoding="utf-8", errors="ignore").strip()
-        if txt:
-            blocks.append(f"// ===== FILE: {rel} =====\n{txt}\n")
-    return blocks
+def _source_roots() -> list[Path]:
+    roots = [REPO_ROOT]
+    for name in ("basalt", "Strata", "llama.cpp/src", "llama.cpp/ggml/src",
+                 "llama.cpp/docs", "exllamav3"):
+        p = REPO_ROOT.parent / name
+        if p.is_dir():
+            roots.append(p)
+    return roots
 
 
-def _build_prose_blocks(prose_file: Path | None) -> list[str]:
+def _coding_segments(offset: int):
+    """Yield real source files in a deterministic order, starting at block `offset`."""
+    segs: list[tuple[Path, str]] = []
+    for root in _source_roots():
+        for p in _iter_files(root, _CODE_EXTS):
+            segs.append((p, "code"))
+    if not segs:
+        return
+    start = offset % len(segs)
+    for i in range(len(segs)):
+        p, _ = segs[(start + i) % len(segs)]
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if not txt:
+            continue
+        rel = p.relative_to(p.parents[max(0, len(p.parts) - 3)])
+        yield f"// ===== FILE: {rel} =====\n{txt}\n"
+
+
+def _prose_segments(prose_file: Path | None, offset: int):
     if prose_file is not None:
         raw = prose_file.read_text(encoding="utf-8", errors="ignore")
         paras = [x.strip() for x in re.split(r"\n\s*\n", raw) if x.strip()]
-        if not paras:
-            raise ValueError(f"prose file is empty: {prose_file}")
-        return paras
-    seen: set[str] = set()
-    blocks: list[str] = []
-    for p in _iter_repo_files({".md", ".py", ".cpp", ".hpp", ".cu", ".h"}):
-        if p.suffix == ".md":
-            txt = p.read_text(encoding="utf-8", errors="ignore").strip()
-            if txt:
-                blocks.append(txt)
-        elif p.suffix == ".py":
+        n = len(paras)
+        for i in range(n):
+            yield paras[(offset + i) % n]
+        return
+    files: list[Path] = []
+    for root in _source_roots():
+        for p in _iter_files(root, _PROSE_EXTS | {".py", ".cpp", ".hpp", ".cu"}):
+            if root == REPO_ROOT and p.is_relative_to(REPO_ROOT / "benchmark"):
+                continue
+            files.append(p)
+    n = len(files)
+    if n == 0:
+        return
+    start = offset % n
+    for i in range(n):
+        p = files[(start + i) % n]
+        try:
             txt = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if p.suffix.lower() in _PROSE_EXTS:
+            for para in re.split(r"\n\s*\n", txt):
+                para = para.strip()
+                if len(para) >= 200:
+                    yield para
+        else:
             for m in re.finditer(r'^[ \t]*"""(.*?)"""|^[ \t]*#\s+([A-Za-z].{35,})$', txt, re.S | re.M):
                 g = (m.group(1) or m.group(2) or "").strip()
-                if 40 < len(g) < 4000 and g not in seen:
-                    seen.add(g)
-                    blocks.append(g)
-        else:
-            txt = p.read_text(encoding="utf-8", errors="ignore")
+                if len(g) >= 80:
+                    yield g
             for m in re.finditer(r"^[ \t]*//\s+([A-Za-z].{35,})$", txt, re.M):
                 g = m.group(1).strip()
-                if g not in seen:
-                    seen.add(g)
-                    blocks.append(g)
-    return blocks
+                if len(g) >= 80:
+                    yield g
 
 
-def _estimate_tokens(text: str) -> int:
-    # Conservative fallback when tokenizer cache is unavailable (~3.4 chars/tok for code, ~4.2 for prose).
-    return max(1, int(len(text) / 3.6))
-
-
-def _pack_blocks(blocks: list[str], target_tokens: int, tok=None, *, offset: int = 0) -> tuple[str, int, float]:
-    """Pack blocks up to target_tokens. Returns (text, token_count, unique_ratio)."""
-    if not blocks:
-        raise ValueError("no source blocks available")
-    n = len(blocks)
+def build_corpus(domain: str, target_tokens: int, tok, *, prose_file: Path | None = None,
+                 offset: int = 0) -> dict:
+    """Pack deterministic real text up to ~target_tokens. Returns text, tokens, unique_ratio."""
+    if tok is None:
+        raise RuntimeError("tokenizer is required to size benchmark corpora")
+    seg_iter = _coding_segments(offset) if domain == "coding" else _prose_segments(prose_file, offset)
     out: list[str] = []
     total = 0
-    used_unique: set[int] = set()
-    i = 0
-    while total < target_tokens:
-        idx = (offset + i) % n
-        seg = blocks[idx]
-        seg_tok = len(tok.encode(seg)) + 2 if tok is not None else _estimate_tokens(seg) + 2
-        if total + seg_tok > target_tokens and out:
-            # Trim final block roughly to hit target_tokens cleanly.
-            rem = target_tokens - total
-            if tok is not None:
-                ids = tok.encode(seg)[: max(0, rem)]
-                # Keep full lines when possible so text stays coherent.
-                frac = max(0.05, min(1.0, len(ids) / max(1, seg_tok)))
+    unique = 0
+    count = 0
+    for seg in seg_iter:
+        seg_ids = tok.encode(seg)
+        if total + len(seg_ids) + 1 > target_tokens:
+            if out:
+                ids = seg_ids[: max(0, target_tokens - total)]
+                frac = max(0.05, min(1.0, len(ids) / max(1, len(seg_ids))))
                 cut = int(len(seg) * frac)
                 nl = seg.rfind("\n", 0, cut)
                 piece = seg[:nl] if nl > 0 else seg[:cut]
                 if piece.strip():
                     out.append(piece)
                     total += len(tok.encode(piece))
-                    used_unique.add(idx)
-            else:
-                cut = int(len(seg) * (rem / max(1, seg_tok)))
-                piece = seg[:cut]
-                if piece.strip():
-                    out.append(piece)
-                    total += _estimate_tokens(piece)
-                    used_unique.add(idx)
+                    unique += 1
+                    count += 1
+                break
+            # first segment is larger than target: trim it directly
+            ids = seg_ids[:target_tokens]
+            frac = max(0.05, min(1.0, len(ids) / max(1, len(seg_ids))))
+            piece = seg[: int(len(seg) * frac)]
+            if piece.strip():
+                out.append(piece)
+                total += len(tok.encode(piece))
+                unique += 1
+                count += 1
             break
         out.append(seg)
-        total += seg_tok
-        used_unique.add(idx)
-        i += 1
-        if i > n * 32:
+        total += len(seg_ids) + 1
+        unique += 1
+        count += 1
+        if count > 200_000:
             break
-    unique_ratio = min(1.0, len(used_unique) / max(1, i))
-    return "\n\n".join(out) + "\n", total, unique_ratio
-
-
-def build_corpus_file(
-    domain: str,
-    target_tokens: int,
-    out_path: Path,
-    *,
-    tok=None,
-    prose_file: Path | None = None,
-    offset: int = 0,
-) -> dict[str, Any]:
-    """Build and cache a deterministic corpus text file for ``domain`` and ``target_tokens``."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path = out_path.with_suffix(out_path.suffix + ".meta.json")
-    source_key = str(prose_file.resolve()) if (domain == "prose" and prose_file) else "repo"
-    if out_path.is_file() and meta_path.is_file():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if (
-            meta.get("domain") == domain
-            and meta.get("target_tokens") == target_tokens
-            and meta.get("source") == source_key
-            and meta.get("offset") == offset
-            and meta.get("tokenized") == (tok is not None)
-        ):
-            meta["path"] = str(out_path)
-            return meta
-
-    blocks = _build_coding_blocks() if domain == "coding" else _build_prose_blocks(prose_file)
-    text, tok_count, unique_ratio = _pack_blocks(blocks, target_tokens, tok=tok, offset=offset)
-    out_path.write_text(text, encoding="utf-8")
-    meta = {
-        "domain": domain,
-        "target_tokens": target_tokens,
-        "tokens": tok_count,
-        "bytes": len(text.encode("utf-8")),
-        "unique_ratio": round(unique_ratio, 4),
-        "source": source_key,
-        "offset": offset,
-        "tokenized": tok is not None,
-        "path": str(out_path),
-    }
-    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    return meta
-
-
-def build_token_ids(
-    domain: str,
-    target_tokens: int,
-    tok,
-    *,
-    prose_file: Path | None = None,
-    offset: int = 0,
-) -> tuple[list[int], float]:
-    """Return exact token IDs and unique_ratio for direct-engine dev estimate replay."""
-    if tok is None:
-        raise RuntimeError("strata_tokenizer is required for run_dev.py (pass --model with tokenizer.json)")
-    blocks = _build_coding_blocks() if domain == "coding" else _build_prose_blocks(prose_file)
-    ids: list[int] = []
-    n = len(blocks)
-    used_unique: set[int] = set()
-    i = 0
-    while len(ids) < target_tokens:
-        idx = (offset + i) % n
-        seg_ids = tok.encode(blocks[idx])
-        ids.extend(seg_ids)
-        used_unique.add(idx)
-        i += 1
-        if i > n * 32:
-            break
-    ids = ids[:target_tokens]
-    unique_ratio = min(1.0, len(used_unique) / max(1, i))
-    return ids, round(unique_ratio, 4)
+    text = "\n\n".join(out) + "\n"
+    return {"text": text, "tokens": total, "unique_ratio": round(unique / max(1, count), 4),
+            "domain": domain, "target_tokens": target_tokens, "offset": offset}
 
 
 def parse_contexts(spec: str) -> list[str]:
-    out: list[str] = []
-    for item in spec.split(","):
-        key = item.strip().lower()
+    out = []
+    for raw in spec.split(","):
+        key = raw.strip().lower()
         if not key:
             continue
-        if key not in CONTEXT_SPECS:
-            raise ValueError(f"unknown context {key!r}; expected one of {sorted(CONTEXT_SPECS)}")
+        if key not in CONTEXT_TARGETS:
+            raise SystemExit(f"unknown context {key!r}; choose from {', '.join(CONTEXT_TARGETS)}")
         out.append(key)
     if not out:
-        raise ValueError("no contexts selected")
+        raise SystemExit("no contexts selected")
     return out
-
-
-def env_flag_set(name: str) -> bool:
-    v = os.environ.get(name, "").strip().lower()
-    return v in ("1", "true", "yes", "on")
