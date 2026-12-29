@@ -25,18 +25,18 @@ python3 benchmark/bench.py \
 
 | Max ctx | Domain | Prompt tok | VRAM slots | RAM slots | Prefill tok/s | Decode tok/s | TTFT s | Wall s | VRAM hit |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 4k | coding | 2,851 | 3,121 | 7,599 | 970 | 36.8 | 2.9 | 8.2 | 90.1% |
-| 4k | prose | 2,860 | 3,121 | 7,599 | 989 | 36.9 | 2.9 | 8.1 | 89.4% |
-| 32k | coding | 31,184 | 3,020 | 7,700 | 1,024 | 34.0 | 30.4 | 36.2 | 87.9% |
-| 32k | prose | 30,899 | 3,020 | 7,700 | 1,001 | 35.7 | 30.9 | 36.3 | 91.4% |
-| 128k | coding | 121,707 | 2,886 | 7,081 | 972 | 32.6 | 125.2 | 131.5 | 87.1% |
-| 128k | prose | 121,728 | 2,886 | 7,081 | 1,007 | 34.1 | 120.9 | 127.0 | 90.0% |
-| 200k | coding | 192,061 | 2,753 | 6,320 | 910 | 30.4 | 211.1 | 218.1 | 86.3% |
-| 200k | prose | 191,903 | 2,753 | 6,320 | 871 | 33.6 | 220.3 | 226.8 | 90.1% |
+| 4k | coding | 2,851 | 3,127 | 7,593 | 1041 | 33.8 | 2.7 | 8.4 | 87.2% |
+| 4k | prose | 2,858 | 3,127 | 7,593 | 1040 | 35.4 | 2.7 | 8.2 | 90.9% |
+| 32k | coding | 31,184 | 3,003 | 7,703 | 1458 | 32.6 | 21.4 | 27.4 | 87.8% |
+| 32k | prose | 30,906 | 3,003 | 7,703 | 1458 | 34.7 | 21.2 | 26.9 | 92.0% |
+| 128k | coding | 121,707 | 2,869 | 6,823 | 1359 | 31.0 | 89.5 | 96.2 | 87.3% |
+| 128k | prose | 121,731 | 2,869 | 6,823 | 1386 | 33.3 | 87.8 | 94.2 | 91.3% |
+| 200k | coding | 192,061 | 2,735 | 6,153 | 1216 | 28.8 | 157.9 | 165.3 | 87.0% |
+| 200k | prose | 191,860 | 2,735 | 6,153 | 1136 | 31.6 | 168.9 | 175.8 | 90.4% |
 
 ## Notes
 
-- Each `Max ctx` row is a fresh server with that exact `--max-context`; VRAM/RAM slot counts are from the engine log. Smaller contexts leave more room for the activation arena and therefore larger prefill chunks; the planner derives chunk sizes from actual free VRAM rather than a context threshold.
+- Each `Max ctx` row is a fresh server with that exact `--max-context`; VRAM/RAM slot counts are from the engine log. Smaller contexts leave more room for the activation arena and therefore larger prefill chunks: the planner derives chunk sizes from actual free VRAM after KV/workspace reservations rather than a context threshold. Fused quantized expert GEMM, streaming MoE finalize, and phase-aliased activation buffers raised long-context prefill from ~0.87–1.02k tok/s (previous run) to 1.14–1.46k tok/s; 200k prefill improved ~34%.
 - `coding` corpora are unique source text at every length (`unique_ratio=1.00`); `prose` wraps beyond ~119k unique repo-doc tokens (see `benchmark/README.md`).
-- Decode is non-speculative (`--mtp 0`): on GGUF, MTP verification currently costs more than accepted drafts save. MTP remains available as an opt-in (`--mtp 1`) with greedy token equality verified separately.
-- Quality validation is separate from this speed table: see `CHANGELOG.md` and `docs/BUILD.md` for the GGML codec/GEMV/grouped-MoE/HC parity tests, prefill-vs-token-loop greedy checks, MTP token-equality checks, and forecaster parity/validation.
+- Decode is non-speculative (`--mtp 0`): on GGUF, MTP verification currently costs more than accepted drafts save. MTP remains available as an opt-in (`--mtp 1`) with greedy token equality verified separately. Decode is 29–35 tok/s across contexts (200k timing varies with cache/residency within a few tok/s).
+- Quality validation is separate from this speed table: see `CHANGELOG.md` and `docs/BUILD.md` for the GGML codec/GEMV/fused-GEMM/grouped-MoE/HC parity tests, prefill-vs-token-loop checks, independent llama.cpp reference comparison, MTP token-equality checks, and forecaster parity/validation.

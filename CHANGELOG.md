@@ -9,8 +9,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **GSQ-RCO IQ3_XXS GGUF support**: in-place GGUF reader/source, exact GGML quant codecs (all 11 expert/dense types plus Q8_0 PLE rows), direct GGML GEMV decode, grouped tensor-core prefill with batched dequantization, folded-norm/GDN/MTP handling, and packed per-layer VRAM+RAM expert caches.
 - **Adaptive top-down prefill planner**: activation target and streaming chunk size derived from actual free VRAM after KV/workspace reservations; short prompts also split into mirror-resident chunks when the largest chunk does not fit.
+- **GGUF fused prefill pipeline**: fused quantized expert GEMM dequantizes IQ1/IQ2/IQ3/IQ4 blocks directly into shared memory per tile (bit-exact vs dequantize+F16 TC), streaming MoE finalize accumulates routed outputs per expert group so no `[m*K][H]` arena buffer is materialized, and D-sized activation buffers are reused across attention/HC/MoE phases on stream order.
 - **XXQF1 v3 route forecaster**: route co-occurrence features, tuned placement policy (margin 0.05, 24 swaps/token, threshold 0.015), updated published model card; placement only, output tokens unchanged.
-- **Quality gates**: `xxq-test-ggml` (quant codecs/GGUF), `xxq-test-ggml-gpu` (GEMV, batched dequant, grouped MoE, fused HC parity), `xxq-test-prefill --greedy` (prefill vs token-loop greedy token equality), `xxq-test-mtp-spec` token equality.
+- **Quality gates**: `xxq-test-ggml` (118 quant-codec/GGUF checks), `xxq-test-ggml-gpu` (102 checks incl. bit-exact fused quantized GEMM for all IQ block types, batched dequant, grouped MoE, fused HC parity), `xxq-test-gpu-ops`, `xxq-test-prefill` (prefill vs token-loop top-1/relative-L2 parity; `--greedy` reports token agreement), `xxq-test-mtp-spec` token equality at the default draft width (`--mtp 1`).
+- **Independent reference check**: against a llama.cpp CPU build (`llama-completion`/`llama-perplexity`) on the same GGUF and 256-token real text, the GGUF token-loop path gives PPL 14.46 vs 14.95, top-1 123/124 (99.2%), mean KL 0.0259; the F16 tensor-core prefill path matches 4/4 chunk-final top-1 positions (mean KL 0.021).
 - **Single-table benchmark**: `benchmark/bench.py` drives the real HTTP server with fixed coding/prose corpora and context-specific server restarts.
 
 ### Changed
@@ -22,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Short-prompt prefill arena overlap**: HC apply scratch could overwrite attention-phase inputs for prompts under 9 tokens (corrupting PLE/GDN state); attention buffers now stay alive through HC apply.
 - **Packed RAM eviction at long context**: per-layer RAM victim selection sampled the global LRU tail and could miss the target layer, failing with "no eligible slot"; now scans the layer pool directly.
 - **EXL3 prefill/verify sizing**: prefill bump-arena headroom prevents underestimation; legacy auto cache leaves workspace headroom for lazy EXL3 GEMM workspaces.
+- **Lazy CUDA kernel-load OOM**: auto-sized expert caches fill nearly all VRAM, so a first launch of a rarely used GGML GEMV kernel variant could fail with `out of memory`; CUDA kernel modules now load eagerly at process start before cache allocation.
 
 ## [0.1.1] - 2026-12-27
 

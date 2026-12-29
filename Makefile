@@ -51,10 +51,10 @@ $(B)/exl3.o: src/quant/exl3.cpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
 $(B)/ngram.o: src/model/ngram.cpp src/model/ngram.hpp src/quant/exl3.hpp src/quant/fp16.hpp | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -c $< -o $@
 
-$(B)/ggml_prefill.o: src/cuda/ggml_prefill.cu src/cuda/ggml_prefill.hpp | $(B)
+$(B)/ggml_prefill.o: src/cuda/ggml_prefill.cu src/cuda/ggml_prefill.hpp src/cuda/ggml_codec_dev.cuh src/ggml/ggml_quant_tables.inc | $(B)
 	$(NVCC) $(NVCCFLAGS) $(ARCH_FLAGS) $(INC) -c $< -o $@
 
-$(B)/ggml_gemv.o: src/cuda/ggml_gemv.cu src/cuda/ggml_gemv.hpp | $(B)
+$(B)/ggml_gemv.o: src/cuda/ggml_gemv.cu src/cuda/ggml_gemv.hpp src/cuda/ggml_codec_dev.cuh src/ggml/ggml_quant_tables.inc | $(B)
 	$(NVCC) $(NVCCFLAGS) $(ARCH_FLAGS) $(INC) -c $< -o $@
 
 $(B)/exl3_gemv.o: src/cuda/exl3_gemv.cu src/cuda/exl3_gemv.hpp src/quant/exl3.hpp | $(B)
