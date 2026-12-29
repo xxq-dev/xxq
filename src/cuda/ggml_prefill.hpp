@@ -45,6 +45,6 @@ struct F16QuantGemmTask {
 };
 bool quant_gemm_type_supported(int ggml_type);
 void f16_quant_gemm_tasks(const F16QuantGemmTask* tasks_dev, int n_tasks, int total_blocks,
-                          int ggml_type, cudaStream_t s = 0);
+                          int ggml_type, int bm = 128, cudaStream_t s = 0);
 
 }  // namespace xxq::cuda

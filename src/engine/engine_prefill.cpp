@@ -291,6 +291,82 @@ void GpuModel::gdn_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
     const int kd = cfg.linear_key_head_dim, vd = cfg.linear_value_head_dim;
     const int channels = 2 * nk * kd + nv * vd;
     const int zn = nv * vd;
+    if (W_.is_gguf) {
+        // GGUF GDN layout: qkv/z live at the base, the F16 dense-projection scratch region is
+        // reused as conv_out, and after conv the dead qkv buffer hosts core + norm_half. This
+        // keeps the peak attention scratch at qkv+z+scratch instead of five per-token buffers.
+        auto scratch_floats_for = [&](const LinearWeight& w) -> size_t {
+            if (!w.valid() || !w.is_ggml() || m < 16 || (w.n_in % 64) != 0 ||
+                (w.n_out % 2) != 0)
+                return 0;
+            size_t f = ((size_t)w.n_out * (size_t)w.n_in + (size_t)m * (size_t)w.n_in + 1) / 2;
+            return (f + 31) / 32 * 32;
+        };
+        const size_t scratch_f = std::max({scratch_floats_for(lw.gdn.in_qkv),
+                                           scratch_floats_for(lw.gdn.in_z),
+                                           scratch_floats_for(lw.gdn.out_proj)});
+        const size_t ch_f = (size_t)m * (size_t)channels;
+        const size_t zn_f = (size_t)m * (size_t)zn;
+        float* qkv = alloc_f32((int)ch_f);
+        float* z = alloc_f32((int)zn_f);
+        const size_t scratch_pos = arena_used_;
+        float* scratch = alloc_f32((int)std::max(scratch_f, ch_f));
+        auto with_dense_scratch = [&](const std::function<void()>& fn) {
+            const size_t saved = arena_used_;
+            arena_used_ = scratch_pos;
+            fn();
+            arena_used_ = saved;
+        };
+        with_dense_scratch([&] { dense_gemv_rows(lw.gdn.in_qkv, mixed_batch, m, qkv, false); });
+        with_dense_scratch([&] { dense_gemv_rows(lw.gdn.in_z, mixed_batch, m, z, false); });
+        float* b = alloc_f32(m * nv);
+        dense_gemv_rows_tensor(lw.gdn.in_b, mixed_batch, m, b, false);
+        float* a = alloc_f32(m * nv);
+        dense_gemv_rows_tensor(lw.gdn.in_a, mixed_batch, m, a, false);
+        float* beta = alloc_f32(m * nv);
+        float* gv = alloc_f32(m * nv);
+        if (lw.gdn.a_is_ssm_neg) {
+            cuda::gdn_beta_g_batch_f32a(b, a, tensor_dev_u16(lw.gdn.dt_bias),
+                                        reinterpret_cast<const float*>(tensor_dev_ptr(lw.gdn.a_log)),
+                                        beta, gv, m, nv, 0);
+        } else {
+            cuda::gdn_beta_g_batch(b, a, tensor_dev_u16(lw.gdn.dt_bias),
+                                   tensor_dev_u16(lw.gdn.a_log), beta, gv, m, nv, 0);
+        }
+        if (gprof) cudaStreamSynchronize(0);
+        double gt1 = gnow();
+        const bool reuse_core_norm = 2 * zn_f <= ch_f;
+        float* core = reuse_core_norm ? qkv : alloc_f32((int)zn_f);
+        float* norm_half = reuse_core_norm ? (qkv + zn_f) : alloc_f32((int)zn_f);
+        float* conv_out = scratch;
+        cuda::gdn_conv_chunk(qkv, tensor_dev_u16(lw.gdn.conv1d), ls.conv, conv_out, m, channels,
+                             cfg.linear_conv_kernel_dim, 0);
+        if (gprof) cudaStreamSynchronize(0);
+        double gt2 = gnow();
+        if (kv_q8_ && m >= 256)
+            cuda::gdn_recurrence_chunk_wy(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd,
+                                           lw.gdn.vhead_interleaved, 0);
+        else
+            cuda::gdn_recurrence_chunk(conv_out, gv, beta, ls.gdn, core, m, nk, nv, kd, vd,
+                                       lw.gdn.vhead_interleaved, 0);
+        if (gprof) cudaStreamSynchronize(0);
+        double gt3 = gnow();
+        cuda::gated_rms_norm_sigmoid(core, tensor_dev_u16(lw.gdn.norm), z, norm_half, m * nv, vd,
+                                     (float)cfg.rms_norm_eps, 0);
+        if (gprof) cudaStreamSynchronize(0);
+        double gt4 = gnow();
+        with_dense_scratch([&] {
+            dense_gemv_rows(lw.gdn.out_proj, norm_half, m, out_batch, false);
+        });
+        if (gprof) {
+            cudaStreamSynchronize(0);
+            double gt5 = gnow();
+            std::fprintf(stderr,
+                         "gdnpf[m=%d]: proj=%.5f conv=%.5f rec=%.5f norm=%.5f outproj=%.5f total=%.5f\n",
+                         m, gt1 - gt0, gt2 - gt1, gt3 - gt2, gt4 - gt3, gt5 - gt4, gt5 - gt0);
+        }
+        return;
+    }
     float* qkv = alloc_f32(m * channels);
     dense_gemv_rows(lw.gdn.in_qkv, mixed_batch, m, qkv, false);
     float* z = alloc_f32(m * zn);
@@ -1011,8 +1087,19 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
         }
         qrope_all = alloc_f32((size_t)m * qdim);
         gg_all = alloc_f32((size_t)m * qdim);
-        attn_probs = alloc_f32((size_t)std::min(m, 128) * qh * nmax);
-        attn_probs_half = alloc_f32((size_t)std::min(m, 128) * qh * nmax / 2);
+        // Attention score/softmax scratch lives in the q_proj output qg_all buffer, which is
+        // dead once q_prep has consumed it (stream ordering makes the reuse safe). If it does
+        // not fit (small m), allocate it separately.
+        const size_t attn_floats = (size_t)std::min(m, 128) * (size_t)qh * (size_t)nmax;
+        const size_t attn_half_floats = attn_floats / 2;
+        const size_t qg_floats = (size_t)m * (size_t)qh * 2u * (size_t)hd;
+        if (attn_floats + attn_half_floats <= qg_floats) {
+            attn_probs = qg_all;
+            attn_probs_half = qg_all + attn_floats;
+        } else {
+            attn_probs = alloc_f32((int)attn_floats);
+            attn_probs_half = alloc_f32((int)attn_half_floats);
+        }
         ntok_dev = reinterpret_cast<int32_t*>(alloc_f32(m));
         ntok_host.assign((size_t)m, 0);
     }
@@ -1097,10 +1184,21 @@ void GpuModel::qsa_layer_prefill(const LayerWeights& lw, LayerStateDev& ls,
             const bool use_tc_idx = !qsa_idx_old && K == 512 && ih == 4 && id == 128 && cr == 4 &&
                                     qsa_idx_maxnorm_ != nullptr &&
                                     slot >= 0 && slot < (int)qsa_idx_tracked_.size();
+            // Bound per-batch selection scratch independent of context length so the arena
+            // reservation stays bounded at 200k+ contexts (128/256-row batches).
+            constexpr size_t kQsaSelectScratchFloats = 8u << 20;
+            const size_t nb_safe = (size_t)std::max<int64_t>(1, max_nb_all);
+            const size_t stride_safe = (nb_safe + 7) & ~(size_t)7;
+            const size_t per_row_tc = (size_t)K + 256u + stride_safe / 2u + 2048u + 4u;
+            const size_t per_row_mem = use_tc_idx ? per_row_tc : (nb_safe + 4u);
+            const int max_mb_mem =
+                (int)std::max<size_t>(1, std::min<size_t>(256u, kQsaSelectScratchFloats / per_row_mem));
             int r0 = nd;
             while (r0 < m) {
                 int mb = (int)std::max<int64_t>(1, std::min<int64_t>(
-                    m - r0, (int64_t)(score_budget / (4 * (size_t)max_nb_all + 1))));
+                    m - r0, std::min<int64_t>(
+                                (int64_t)(score_budget / (4 * (size_t)max_nb_all + 1)),
+                                max_mb_mem)));
                 const int64_t nb_max = (pos0 + r0 + mb) / cr;
                 arena_used_ = base;
                 int32_t* sel_buf = reinterpret_cast<int32_t*>(alloc_f32((size_t)mb * K));
@@ -1285,32 +1383,48 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     dense_gemv_rows_tensor(lw.moe.shared_gate, x_batch, m, sg, false);
     float* sdown = alloc_f32((size_t)m * H);
     const int shared_aux_mark = (int)arena_used_;
-    float* sgy = alloc_f32((size_t)m * I);
-    float* suy = alloc_f32((size_t)m * I);
-    if (m <= 4096) {
-        dense_gemv_rows(lw.moe.shared.gate, x_batch, m, sgy, true);
-        dense_gemv_rows(lw.moe.shared.up, x_batch, m, suy, true);
-    } else {
-        for (int off = 0; off < m; off += 4096) {
-            const int mm = std::min(4096, m - off);
-            dense_gemv_rows(lw.moe.shared.gate, x_batch + (size_t)off * D_, mm,
-                                 sgy + (size_t)off * I, true);
-            dense_gemv_rows(lw.moe.shared.up, x_batch + (size_t)off * D_, mm,
-                                 suy + (size_t)off * I, true);
+    if (W_.is_gguf) {
+        // Shared expert in bounded token tiles: gate/up scratch, activation, and down scratch
+        // stay fixed per tile instead of scaling with the full superchunk.
+        constexpr int kSharedTile = 4096;
+        for (int off = 0; off < m; off += kSharedTile) {
+            const int mm = std::min(kSharedTile, m - off);
+            arena_used_ = (size_t)shared_aux_mark;
+            float* sgy = alloc_f32((size_t)mm * I);
+            float* suy = alloc_f32((size_t)mm * I);
+            dense_gemv_rows(lw.moe.shared.gate, x_batch + (size_t)off * D_, mm, sgy, true);
+            dense_gemv_rows(lw.moe.shared.up, x_batch + (size_t)off * D_, mm, suy, true);
+            cuda::silu_mul_f32(sgy, suy, sgy, mm * I, 0);
+            dense_gemv_rows(lw.moe.shared.down, sgy, mm, sdown + (size_t)off * H, false);
         }
-    }
-    if (W_.is_gguf) cuda::silu_mul_f32(sgy, suy, sgy, m * I, 0);
-    else cuda::silu_mul_half(sgy, suy, sgy, m * I, 0);
-    if (m <= 4096) {
-        dense_gemv_rows(lw.moe.shared.down, sgy, m, sdown, false);
+        arena_used_ = (size_t)shared_aux_mark;
     } else {
-        for (int off = 0; off < m; off += 4096) {
-            const int mm = std::min(4096, m - off);
-            dense_gemv_rows(lw.moe.shared.down, sgy + (size_t)off * I, mm,
-                                 sdown + (size_t)off * H, false);
+        float* sgy = alloc_f32((size_t)m * I);
+        float* suy = alloc_f32((size_t)m * I);
+        if (m <= 4096) {
+            dense_gemv_rows(lw.moe.shared.gate, x_batch, m, sgy, true);
+            dense_gemv_rows(lw.moe.shared.up, x_batch, m, suy, true);
+        } else {
+            for (int off = 0; off < m; off += 4096) {
+                const int mm = std::min(4096, m - off);
+                dense_gemv_rows(lw.moe.shared.gate, x_batch + (size_t)off * D_, mm,
+                                     sgy + (size_t)off * I, true);
+                dense_gemv_rows(lw.moe.shared.up, x_batch + (size_t)off * D_, mm,
+                                     suy + (size_t)off * I, true);
+            }
         }
+        cuda::silu_mul_half(sgy, suy, sgy, m * I, 0);
+        if (m <= 4096) {
+            dense_gemv_rows(lw.moe.shared.down, sgy, m, sdown, false);
+        } else {
+            for (int off = 0; off < m; off += 4096) {
+                const int mm = std::min(4096, m - off);
+                dense_gemv_rows(lw.moe.shared.down, sgy + (size_t)off * I, mm,
+                                     sdown + (size_t)off * H, false);
+            }
+        }
+        arena_used_ = (size_t)shared_aux_mark;
     }
-    arena_used_ = (size_t)shared_aux_mark;
     cuda_ok(cudaEventSynchronize(route_copy_ev_), "moe chunk route sync");
     if (trace_writer_.dump_prefill() && trace_pf_S_ > 0 && layer_idx >= 0 &&
         layer_idx < W_.cfg.num_hidden_layers) {
@@ -1609,7 +1723,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                 }
             };
             auto launch_quant_tasks = [&](const std::vector<cuda::F16QuantGemmTask>& tv, int blocks,
-                                          int wtype) {
+                                          int wtype, int bm) {
                 if (gguf_task_pin_ && gguf_task_ev_[0]) {
                     const int slot = gguf_task_next_++ & 15;
                     if (gguf_task_used_[slot]) {
@@ -1623,7 +1737,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     std::memcpy(pin, tv.data(), bytes);
                     cuda_ok(cudaMemcpyAsync(dev, pin, bytes, cudaMemcpyHostToDevice, 0),
                             "gguf quant tasks h2d");
-                    cuda::f16_quant_gemm_tasks(dev, (int)tv.size(), blocks, wtype, 0);
+                    cuda::f16_quant_gemm_tasks(dev, (int)tv.size(), blocks, wtype, bm, 0);
                     cuda_ok(cudaEventRecord(gguf_task_ev_[slot], 0), "gguf quant task ev");
                     gguf_task_used_[slot] = true;
                 } else {
@@ -1631,7 +1745,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     const size_t bytes = tv.size() * sizeof(cuda::F16QuantGemmTask);
                     cuda_ok(cudaMemcpy(dev, tv.data(), bytes, cudaMemcpyHostToDevice),
                             "gguf quant tasks h2d");
-                    cuda::f16_quant_gemm_tasks(dev, (int)tv.size(), blocks, wtype, 0);
+                    cuda::f16_quant_gemm_tasks(dev, (int)tv.size(), blocks, wtype, bm, 0);
                 }
             };
             auto is_host_ptr = [&](const uint8_t* p) -> bool {
@@ -1963,18 +2077,47 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                                                  Abuf + (size_t)en.local * H, en.rows, 0);
                 }
                 if (use_fused_quant) {
-                    std::vector<cuda::F16QuantGemmTask> gu_tasks, gu_tasks_alt, dn_tasks;
-                    gu_tasks.reserve((size_t)gmax * 2 + 2);
-                    dn_tasks.reserve((size_t)gmax + 2);
-                    int gu_blocks = 0, alt_blocks = 0, dn_blocks = 0;
+                    std::vector<cuda::F16QuantGemmTask> gu128, gu256, gu_alt128, gu_alt256,
+                        dn128, dn256;
+                    gu128.reserve((size_t)gmax * 2 + 2);
+                    gu256.reserve((size_t)gmax * 2 + 2);
+                    gu_alt128.reserve((size_t)gmax + 2);
+                    gu_alt256.reserve((size_t)gmax + 2);
+                    dn128.reserve((size_t)gmax + 2);
+                    dn256.reserve((size_t)gmax + 2);
+                    int gu128_blocks = 0, gu256_blocks = 0, alt128_blocks = 0,
+                        alt256_blocks = 0, dn128_blocks = 0, dn256_blocks = 0;
                     const bool same_gu = (el.gate_type == el.up_type);
                     const int n_tiles_g = I / 32;
                     const int n_tiles_d = H / 32;
+                    // Per-task tile height: a 256-row tile pays the fixed weight-dequant cost once
+                    // for twice the rows, so it wins whenever the 128-row padded row count is even
+                    // (or large enough that the extra padding is smaller than a second dequant).
+                    auto pick_bm = [](int c) -> int {
+                        const int n128 = (c + 127) / 128;
+                        const int n256 = (c + 255) / 256;
+                        constexpr int kDequantCostRows = 48;
+                        return n256 * (256 + kDequantCostRows) < n128 * (128 + kDequantCostRows)
+                                   ? 256
+                                   : 128;
+                    };
+                    auto push_gu = [&](const cuda::F16QuantGemmTask& t, int bm, bool alt) {
+                        std::vector<cuda::F16QuantGemmTask>* v =
+                            alt ? (bm == 256 ? &gu_alt256 : &gu_alt128)
+                                : (bm == 256 ? &gu256 : &gu128);
+                        int& blocks = alt ? (bm == 256 ? alt256_blocks : alt128_blocks)
+                                          : (bm == 256 ? gu256_blocks : gu128_blocks);
+                        cuda::F16QuantGemmTask tw = t;
+                        tw.block_start = blocks;
+                        v->push_back(tw);
+                        blocks += t.m_tiles * n_tiles_g;
+                    };
                     for (int gi = 0; gi < ne; ++gi) {
                         const auto& en = grp.entries[(size_t)gi];
                         const int c = en.rows;
                         const int r_off = en.local;
-                        const int m_tiles = (c + 127) / 128;
+                        const int bm = pick_bm(c);
+                        const int m_tiles = (c + bm - 1) / bm;
                         const uint8_t* base = bases[(size_t)gi];
                         cuda::F16QuantGemmTask gt{};
                         gt.a = Abuf + (size_t)r_off * H;
@@ -1985,31 +2128,27 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                         gt.k = H;
                         gt.m_tiles = m_tiles;
                         gt.n_tiles = n_tiles_g;
-                        gt.block_start = gu_blocks;
-                        gu_tasks.push_back(gt);
-                        gu_blocks += m_tiles * n_tiles_g;
+                        push_gu(gt, bm, false);
                         gt.b = base + el.up_off;
                         gt.y = Uout + (size_t)r_off * I;
-                        if (same_gu) {
-                            gt.block_start = gu_blocks;
-                            gu_tasks.push_back(gt);
-                            gu_blocks += m_tiles * n_tiles_g;
-                        } else {
-                            gt.block_start = alt_blocks;
-                            gu_tasks_alt.push_back(gt);
-                            alt_blocks += m_tiles * n_tiles_g;
-                        }
+                        push_gu(gt, bm, !same_gu);
                     }
-                    if (!gu_tasks.empty()) launch_quant_tasks(gu_tasks, gu_blocks, el.gate_type);
-                    if (!gu_tasks_alt.empty())
-                        launch_quant_tasks(gu_tasks_alt, alt_blocks, el.up_type);
+                    if (!gu128.empty())
+                        launch_quant_tasks(gu128, gu128_blocks, el.gate_type, 128);
+                    if (!gu256.empty())
+                        launch_quant_tasks(gu256, gu256_blocks, el.gate_type, 256);
+                    if (!gu_alt128.empty())
+                        launch_quant_tasks(gu_alt128, alt128_blocks, el.up_type, 128);
+                    if (!gu_alt256.empty())
+                        launch_quant_tasks(gu_alt256, alt256_blocks, el.up_type, 256);
                     cuda::silu_mul_f32(Gout, Uout, Gout, rows * I, 0);
                     cuda::f32_to_f16_bits(Gout, Abuf, (int64_t)rows * I, 0);
                     for (int gi = 0; gi < ne; ++gi) {
                         const auto& en = grp.entries[(size_t)gi];
                         const int c = en.rows;
                         const int r_off = en.local;
-                        const int m_tiles = (c + 127) / 128;
+                        const int bm = pick_bm(c);
+                        const int m_tiles = (c + bm - 1) / bm;
                         const uint8_t* base = bases[(size_t)gi];
                         cuda::F16QuantGemmTask dt{};
                         dt.a = Abuf + (size_t)r_off * I;
@@ -2021,11 +2160,20 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                         dt.k = I;
                         dt.m_tiles = m_tiles;
                         dt.n_tiles = n_tiles_d;
-                        dt.block_start = dn_blocks;
-                        dn_tasks.push_back(dt);
-                        dn_blocks += m_tiles * n_tiles_d;
+                        if (bm == 256) {
+                            dt.block_start = dn256_blocks;
+                            dn256.push_back(dt);
+                            dn256_blocks += m_tiles * n_tiles_d;
+                        } else {
+                            dt.block_start = dn128_blocks;
+                            dn128.push_back(dt);
+                            dn128_blocks += m_tiles * n_tiles_d;
+                        }
                     }
-                    if (!dn_tasks.empty()) launch_quant_tasks(dn_tasks, dn_blocks, el.down_type);
+                    if (!dn128.empty())
+                        launch_quant_tasks(dn128, dn128_blocks, el.down_type, 128);
+                    if (!dn256.empty())
+                        launch_quant_tasks(dn256, dn256_blocks, el.down_type, 256);
                     if (gguf_stage_ev_[2 + buf]) {
                         cuda_ok(cudaEventRecord(gguf_stage_ev_[2 + buf], 0),
                                 "gguf stage done ev");
@@ -2360,6 +2508,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     // the attention phase (GDN/QSA projections) and the MoE phase (gate/shared expert).
     const bool gguf_dense = W_.is_gguf;
     size_t attn_proj_we = 0, attn_proj_nin = 0, moe_proj_we = 0, moe_proj_nin = 0;
+    size_t qsa_out_we = 0, qsa_out_nin = 0;
     auto note_proj = [&](const LinearWeight& lw, size_t& we, size_t& nin) {
         if (!lw.valid() || !lw.is_ggml()) return;
         const size_t w = (size_t)lw.n_out * (size_t)lw.n_in;
@@ -2376,21 +2525,45 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             note_proj(lw.qsa.k_proj, attn_proj_we, attn_proj_nin);
             note_proj(lw.qsa.v_proj, attn_proj_we, attn_proj_nin);
             note_proj(lw.qsa.o_proj, attn_proj_we, attn_proj_nin);
+            note_proj(lw.qsa.o_proj, qsa_out_we, qsa_out_nin);
             note_proj(lw.qsa.index_qk, attn_proj_we, attn_proj_nin);
         }
         note_proj(lw.moe.shared.gate, moe_proj_we, moe_proj_nin);
         note_proj(lw.moe.shared.up, moe_proj_we, moe_proj_nin);
         note_proj(lw.moe.shared.down, moe_proj_we, moe_proj_nin);
     }
-    const size_t gdn_lin_floats =
-        [&]() {
-            const ModelConfig& c = W_.cfg;
-            const size_t nk = (size_t)c.linear_num_key_heads, nv = (size_t)c.linear_num_value_heads;
-            const size_t kd = (size_t)c.linear_key_head_dim, vd = (size_t)c.linear_value_head_dim;
-            const size_t zn = nv * vd;
-            const size_t channels = 2 * nk * kd + zn;
-            return 2 * channels + zn;
-        }();
+    const bool gguf_attn_layout = W_.is_gguf;
+    const size_t gdn_channels = [&]() {
+        const ModelConfig& c = W_.cfg;
+        return 2u * (size_t)c.linear_num_key_heads * (size_t)c.linear_key_head_dim +
+               (size_t)c.linear_num_value_heads * (size_t)c.linear_value_head_dim;
+    }();
+    const size_t gdn_zn = (size_t)cfg.linear_num_value_heads * (size_t)cfg.linear_value_head_dim;
+    const size_t gdn_lin_floats = 2 * gdn_channels + gdn_zn;
+    const size_t qsa_qdim = (size_t)cfg.num_attention_heads * (size_t)cfg.head_dim;
+    const size_t qsa_kvdim = (size_t)cfg.num_key_value_heads * (size_t)cfg.head_dim;
+    const size_t qsa_per_token_floats =
+        ((size_t)cfg.indexer_n_heads + 1u) * (size_t)cfg.indexer_head_dim +
+        (size_t)cfg.num_attention_heads * 2u * (size_t)cfg.head_dim + 2u * qsa_kvdim + qsa_qdim +
+        2060u + (size_t)cfg.indexer_n_heads * (size_t)cfg.indexer_head_dim + qsa_qdim + qsa_qdim +
+        qsa_kvdim;
+    // Fixed peak of one PLE sub-tile (kSub tokens) including its dense projection scratch.
+    size_t ple_sub_peak_floats = 0;
+    if (W_.has_ple) {
+        const size_t pt = (size_t)kSub;
+        const size_t hc = (size_t)H_ * (size_t)D_;
+        auto ple_scratch = [&](const TensorRef& t) -> size_t {
+            if (!t.valid || t.numel() == 0 || t.shape.size() < 2) return 0;
+            const size_t n_out = (size_t)t.shape[0], n_in = (size_t)t.shape[1];
+            if (pt < 16 || (n_in % 32) != 0 || (n_out % 2) != 0) return 0;
+            return (t.numel() + pt * n_in + 1) / 2;
+        };
+        const size_t key_scr = ple_scratch(W_.ple.key_proj);
+        const size_t val_scr = ple_scratch(W_.ple.value_proj);
+        ple_sub_peak_floats =
+            std::max({pt * hc + key_scr, pt * (5u * hc + (size_t)D_),
+                      pt * (2u * hc + (size_t)D_) + val_scr});
+    }
     // Whether every routed-expert layer can use the fused quantized GEMM + streaming finalize
     // path (no [m*K][H] routed-output buffer in the activation arena).
     const bool gguf_stream_moe =
@@ -2415,26 +2588,67 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         const size_t E = (size_t)c.num_experts, K = (size_t)c.num_experts_per_tok;
         const size_t tile = std::min<size_t>(chunk_s, 1024u);
         const size_t layer_base = chunk_s * (2u * D + (size_t)H_);
-        // GDN attention-phase scratch: per-token qkv/z/conv/core buffers for the 1024-token
-        // sub-tile plus the larger F16 dense projection scratch added below for GGUF.
-        const size_t gdn_tile_floats = tile * (gdn_lin_floats * 9u / 8u + 1024u);
-        attn_out = layer_base + chunk_s * (size_t)H_ + gdn_tile_floats;
-        moe_out = layer_base + chunk_s * ((gguf_stream_moe ? 0u : K * D) + D + 2u * I + E +
-                                          (gguf_stream_moe ? 4u * K : 0u));
-        if (gguf_dense) {
-            if (attn_proj_we > 0)
-                attn_out += (attn_proj_we + tile * attn_proj_nin + 1u) / 2u;
+        if (gguf_attn_layout) {
+            // GDN: qkv + z + shared scratch region (max of conv_out and dense F16 scratch).
+            const size_t gdn_dense_scratch =
+                attn_proj_we > 0 ? (attn_proj_we + tile * attn_proj_nin + 1u) / 2u : 0;
+            const size_t gdn_extra = (2u * gdn_zn <= gdn_channels) ? 0u : 2u * gdn_zn;
+            const size_t gdn_live =
+                tile * (gdn_channels + gdn_zn + gdn_extra +
+                        4u * (size_t)c.linear_num_value_heads + 32u);
+            const size_t gdn_region = std::max(tile * gdn_channels, gdn_dense_scratch);
+            const size_t gdn_inner = gdn_live + gdn_region;
+            // QSA: per-sub-tile persistent buffers plus bounded selection / out-proj scratch.
+            size_t qsa_live = tile * qsa_per_token_floats;
+            const size_t attn_f = std::min<size_t>(tile, 128u) * (size_t)c.num_attention_heads * 2060u;
+            const size_t qg_f =
+                tile * (size_t)c.num_attention_heads * 2u * (size_t)c.head_dim;
+            if (attn_f + attn_f / 2u > qg_f) qsa_live += attn_f + attn_f / 2u;
+            const size_t qsa_out_scratch =
+                qsa_out_we > 0 ? (qsa_out_we + tile * qsa_out_nin + 1u) / 2u : 0;
+            const int cr = std::max(1, c.indexer_compress_ratio);
+            const size_t nb_est = std::max<size_t>(
+                1u, (size_t)(((int64_t)max_context_tokens_ + cr - 1) / cr));
+            const size_t stride = (nb_est + 7u) & ~7ull;
+            const size_t per_row =
+                std::max<size_t>((size_t)c.indexer_block_topk + 256u + stride / 2u + 2048u + 4u,
+                                 nb_est + 4u);
+            size_t sel_rows = std::min<size_t>(tile, 256u);
+            sel_rows = std::max<size_t>(
+                1u, std::min<size_t>(sel_rows, (8u << 20) / std::max<size_t>(1u, per_row)));
+            const size_t sel_floats = sel_rows * per_row;
+            const size_t qsa_inner = qsa_live + std::max(sel_floats, qsa_out_scratch);
+            attn_out = layer_base + chunk_s * (size_t)H_ + std::max(gdn_inner, qsa_inner);
+            // MoE: routed shared-expert work runs in <=4096-token tiles; streaming finalize
+            // removes the K*D routed-output buffer when the fused quant path is available.
+            const size_t moe_tile = std::min<size_t>(chunk_s, 4096u);
+            const size_t moe_kd = gguf_stream_moe ? 0u : K * D;
+            moe_out = layer_base + chunk_s * (moe_kd + D + 4u * K + E) + moe_tile * 2u * I;
             if (moe_proj_we > 0)
-                moe_out += (moe_proj_we + chunk_s * moe_proj_nin + 1u) / 2u;
+                moe_out += (moe_proj_we + moe_tile * moe_proj_nin + 1u) / 2u;
+        } else {
+            // GDN attention-phase scratch: per-token qkv/z/conv/core buffers for the 1024-token
+            // sub-tile plus the larger F16 dense projection scratch added below for GGUF.
+            const size_t gdn_tile_floats = tile * (gdn_lin_floats * 9u / 8u + 1024u);
+            attn_out = layer_base * 2u + gdn_tile_floats;
+            moe_out = layer_base + chunk_s * (K * D + D + 2u * I + E);
         }
     };
     auto prefill_temp_need = [&](size_t chunk_s) -> size_t {
         const ModelConfig& c = W_.cfg;
         size_t attn = 0, moe = 0;
         prefill_stage_need(chunk_s, attn, moe);
+        if (gguf_attn_layout) {
+            const size_t layer_base = chunk_s * (2u * (size_t)c.hidden_size + (size_t)H_);
+            const size_t ple = W_.has_ple
+                                   ? layer_base +
+                                         chunk_s * (size_t)c.ple_embed_dim + ple_sub_peak_floats
+                                   : 0u;
+            // Bounded headroom for alignment/padding and the small scatter-metadata arena block.
+            return std::max(std::max(attn, moe), ple) + (6u << 20);
+        }
         const size_t ple = chunk_s * ((size_t)c.ple_embed_dim + 6148u) + (8u << 20);
-        // Busy MoE/wave scratch (EXL3 grouped tensors, QSA append) can peak a little above the
-        // analytic estimate; keep fixed headroom so the bump arena never underruns mid-layer.
+        // Busy EXL3 MoE/wave scratch can peak above the analytic estimate; keep a larger margin.
         return std::max(std::max(attn, moe), ple) + (12u << 20);
     };
     if (mtp_spec_ && mtp_len_ != cache_len_)

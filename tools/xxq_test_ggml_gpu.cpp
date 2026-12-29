@@ -1082,7 +1082,7 @@ void test_quant_gemm_fused() {
     section("fused quantized prefill GEMM parity (bit-exact vs dequant + F16 TC tasks)");
     const int types[] = {kIQ2_XXS, kIQ2_XS, kIQ2_S, kIQ3_XXS, kIQ3_S, kIQ4_XS, kIQ1_M};
     struct Shape { int m, n, k; };
-    const Shape shapes[] = {{13, 512, 512}, {70, 512, 2048}, {150, 2048, 512}, {7, 512, 2048}};
+    const Shape shapes[] = {{13, 512, 512}, {70, 512, 2048}, {150, 2048, 512}, {260, 512, 512}, {400, 2048, 512}, {7, 512, 2048}};
     const int n_tasks = (int)(sizeof(shapes) / sizeof(shapes[0]));
     uint32_t rng = 0x77a11ce5u;
     for (int type : types) {
@@ -1112,38 +1112,47 @@ void test_quant_gemm_fused() {
             q_blocks += qmt * qnt;
             r_blocks += rmt * rnt;
         }
-        if (ok) {
-            CudaBuf qt_dev(qt.size() * sizeof(qt[0])), rt_dev(rt.size() * sizeof(rt[0]));
-            ok = qt_dev.alloc(qt.size() * sizeof(qt[0])) &&
-                 rt_dev.alloc(rt.size() * sizeof(rt[0])) &&
-                 qt_dev.upload(qt.data(), qt.size() * sizeof(qt[0])) &&
-                 rt_dev.upload(rt.data(), rt.size() * sizeof(rt[0]));
-            if (ok) {
-                xxq::cuda::f16_gemm_tc_tasks(static_cast<const xxq::cuda::F16GemmTask*>(rt_dev.p),
-                                             n_tasks, r_blocks, 0);
-                xxq::cuda::f16_quant_gemm_tasks(
-                    static_cast<const xxq::cuda::F16QuantGemmTask*>(qt_dev.p), n_tasks, q_blocks,
-                    type, 0);
+        for (int qbm : {128, 256}) {
+            int q_blocks_bm = 0;
+            for (int i = 0; i < n_tasks; ++i) {
+                const int qmt = (shapes[i].m + qbm - 1) / qbm, qnt = (shapes[i].n + 31) / 32;
+                qt[i].m_tiles = qmt; qt[i].n_tiles = qnt; qt[i].block_start = q_blocks_bm;
+                q_blocks_bm += qmt * qnt;
             }
-        }
-        ok = ok && cuda_sync_ok("quant_gemm_fused");
-        bool exact = ok;
-        double max_abs = 0.0;
-        for (int i = 0; i < n_tasks && ok; ++i) {
-            const size_t ne = (size_t)shapes[i].m * shapes[i].n;
-            std::vector<float> yo(ne), yr(ne);
-            ok = y[i].download(yo.data(), ne * 4) && yref[i].download(yr.data(), ne * 4);
             if (ok) {
-                for (size_t j = 0; j < ne; ++j) {
-                    if (std::isnan(yo[j]) || std::isnan(yr[j])) exact = false;
-                    max_abs = std::max(max_abs, (double)std::fabs(yo[j] - yr[j]));
-                    if (std::memcmp(&yo[j], &yr[j], 4) != 0) exact = false;
+                CudaBuf qt_dev(qt.size() * sizeof(qt[0])), rt_dev(rt.size() * sizeof(rt[0]));
+                ok = qt_dev.alloc(qt.size() * sizeof(qt[0])) &&
+                     rt_dev.alloc(rt.size() * sizeof(rt[0])) &&
+                     qt_dev.upload(qt.data(), qt.size() * sizeof(qt[0])) &&
+                     rt_dev.upload(rt.data(), rt.size() * sizeof(rt[0]));
+                if (ok) {
+                    xxq::cuda::f16_gemm_tc_tasks(static_cast<const xxq::cuda::F16GemmTask*>(rt_dev.p),
+                                                 n_tasks, r_blocks, 0);
+                    xxq::cuda::f16_quant_gemm_tasks(
+                        static_cast<const xxq::cuda::F16QuantGemmTask*>(qt_dev.p), n_tasks,
+                        q_blocks_bm, type, qbm, 0);
                 }
             }
+            ok = ok && cuda_sync_ok("quant_gemm_fused");
+            bool exact = ok;
+            double max_abs = 0.0;
+            for (int i = 0; i < n_tasks && ok; ++i) {
+                const size_t ne = (size_t)shapes[i].m * shapes[i].n;
+                std::vector<float> yo(ne), yr(ne);
+                ok = y[i].download(yo.data(), ne * 4) && yref[i].download(yr.data(), ne * 4);
+                if (ok) {
+                    for (size_t j = 0; j < ne; ++j) {
+                        if (std::isnan(yo[j]) || std::isnan(yr[j])) exact = false;
+                        max_abs = std::max(max_abs, (double)std::fabs(yo[j] - yr[j]));
+                        if (std::memcmp(&yo[j], &yr[j], 4) != 0) exact = false;
+                    }
+                }
+            }
+            check(ok && exact,
+                  fmt("fused quant GEMM bm=%d bit-identical (%s, %d tasks, max_abs=%.3g)",
+                      qbm, type_name(type), n_tasks, max_abs));
         }
-        check(ok && exact,
-              fmt("fused quant GEMM bit-identical (%s, %d tasks, max_abs=%.3g)",
-                  type_name(type), n_tasks, max_abs));
+
     }
     check(!xxq::cuda::quant_gemm_type_supported(kQ8_0),
           "quant_gemm_type_supported rejects Q8_0");

@@ -313,13 +313,13 @@ void f16_gemm_tc_tasks_kernel(const F16GemmTask* __restrict__ tasks, int n_tasks
     }
 }
 
-// Fused quantized expert GEMM: 128x32 tile, K consumed in 256-element quant blocks.
-// 8 warps each own 16 output rows x 32 columns; B is dequantized once per K block into shared
-// memory (swizzled per 32-K slice for ldmatrix) by the 8 warps (4 rows per warp), then A slices
-// stream through double-buffered shared tiles with cp.async. FP32 accumulation order matches the
-// dequantize-to-F16 + f16_gemm_tc_tasks path (same 16-wide K steps), so results are bit-exact.
-template <int TYPE>
-__global__ __launch_bounds__(256, 3)
+// Fused quantized expert GEMM: BMx32 tile (BM 128 or 256), K consumed in 256-element quant
+// blocks. 8 warps each own 16 output rows per 128-row strip and all 32 columns; B is dequantized
+// once per K block into shared memory (swizzled per 32-K slice for ldmatrix) by the 8 warps
+// (4 rows per warp), then A slices stream through double-buffered shared tiles with cp.async.
+// FP32 accumulation order matches the dequantize-to-F16 + f16_gemm_tc_tasks path, bit-exact.
+template <int TYPE, int BM>
+__global__ __launch_bounds__(256, BM == 256 ? 2 : 3)
 void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int n_tasks,
                                  int total_blocks) {
     const int bid = (int)blockIdx.x;
@@ -334,7 +334,8 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
     const int local = bid - t.block_start;
     const int mtile = local % t.m_tiles;
     const int ntile = local / t.m_tiles;
-    constexpr int BM = 128, BN = 32, BK = 256;
+    constexpr int BN = 32, BK = 256;
+    constexpr int STRIPS = BM / 128;
     extern __shared__ __align__(16) uint8_t smem_raw[];
     uint16_t* shB = reinterpret_cast<uint16_t*>(smem_raw);
     uint16_t* shA = shB + (size_t)BN * BK;  // [2][BM][32]
@@ -352,9 +353,12 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
     const int a_lc = lane >> 4;
     const int b_lr = ((lane >> 4) << 3) + (lane & 7);
     const int b_lc = (lane >> 3) & 1;
-    float acc[4][4];
+    float acc[STRIPS][4][4];
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+    for (int s = 0; s < STRIPS; ++s)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            acc[s][nt][0] = acc[s][nt][1] = acc[s][nt][2] = acc[s][nt][3] = 0.0f;
 
     auto dequant_b = [&](int kb) {
         using Codec = dev::BlockCodec<TYPE>;
@@ -392,7 +396,7 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
     auto load_a = [&](int buf, int k0) {
         uint16_t* dst = shA + (size_t)buf * (BM * 32);
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
+        for (int it = 0; it < BM / 64; ++it) {
             const int u = tid + it * 256;
             const int r = u >> 2;
             const int c = u & 3;
@@ -418,9 +422,14 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
         const uint16_t* a_tile = shA + (size_t)cur * (BM * 32);
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            uint32_t a0, a1, a2, a3;
-            const int asc = swizzle4(a_lr, kk * 2 + a_lc);
-            ldmatrix_x4(a0, a1, a2, a3, smem_u32(a_tile + (size_t)a_lr * 32 + asc * 8));
+            uint32_t a[STRIPS][4];
+            const int asc = swizzle4(a_lr & 15, kk * 2 + a_lc);
+#pragma unroll
+            for (int s = 0; s < STRIPS; ++s) {
+                const int ar = s * 128 + a_lr;
+                ldmatrix_x4(a[s][0], a[s][1], a[s][2], a[s][3],
+                            smem_u32(a_tile + (size_t)ar * 32 + asc * 8));
+            }
 #pragma unroll
             for (int np = 0; np < 2; ++np) {
                 uint32_t b0, b1, b2, b3;
@@ -428,8 +437,11 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
                 const int bsc = swizzle4(br, kk * 2 + b_lc);
                 ldmatrix_x4(b0, b1, b2, b3,
                             smem_u32(shB + (size_t)br * BK + (size_t)sl * 32 + bsc * 8));
-                mma_f16_m16n8k16(acc[2 * np], a0, a1, a2, a3, b0, b1);
-                mma_f16_m16n8k16(acc[2 * np + 1], a0, a1, a2, a3, b2, b3);
+#pragma unroll
+                for (int s = 0; s < STRIPS; ++s) {
+                    mma_f16_m16n8k16(acc[s][2 * np], a[s][0], a[s][1], a[s][2], a[s][3], b0, b1);
+                    mma_f16_m16n8k16(acc[s][2 * np + 1], a[s][0], a[s][1], a[s][2], a[s][3], b2, b3);
+                }
             }
         }
         if (has_next) {
@@ -444,18 +456,21 @@ void f16_quant_gemm_tasks_kernel(const F16QuantGemmTask* __restrict__ tasks, int
             cur ^= 1;
         }
     }
-    const int r0 = row_base + warp * 16 + gq;
-    const int r1 = r0 + 8;
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int col = col_base + nt * 8 + tg * 2;
-        if (col + 1 < N) {
-            if (r0 < M)
-                *reinterpret_cast<float2*>(&y[(size_t)r0 * N + col]) =
-                    make_float2(acc[nt][0], acc[nt][1]);
-            if (r1 < M)
-                *reinterpret_cast<float2*>(&y[(size_t)r1 * N + col]) =
-                    make_float2(acc[nt][2], acc[nt][3]);
+    for (int s = 0; s < STRIPS; ++s) {
+        const int r0 = row_base + s * 128 + warp * 16 + gq;
+        const int r1 = r0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int col = col_base + nt * 8 + tg * 2;
+            if (col + 1 < N) {
+                if (r0 < M)
+                    *reinterpret_cast<float2*>(&y[(size_t)r0 * N + col]) =
+                        make_float2(acc[s][nt][0], acc[s][nt][1]);
+                if (r1 < M)
+                    *reinterpret_cast<float2*>(&y[(size_t)r1 * N + col]) =
+                        make_float2(acc[s][nt][2], acc[s][nt][3]);
+            }
         }
     }
 }
@@ -548,16 +563,19 @@ void f16_gemm_tc(const void* a_half, const void* b_half, float* y, int m, int n,
 
 
 namespace {
-constexpr int kQuantGemmSmemBytes = (32 * 256 + 2 * 128 * 32) * 2;  // 32 KiB
+template <int BM>
+constexpr int quant_gemm_smem_bytes() {
+    return (32 * 256 + 2 * BM * 32) * 2;  // BN=32, BK=256, double-buffered A
+}
 
-template <int TYPE>
+template <int TYPE, int BM>
 void launch_quant_gemm_tasks(const F16QuantGemmTask* tasks_dev, int n_tasks, int total_blocks,
                              cudaStream_t s) {
     static bool attr_done = false;
+    constexpr int kSmem = quant_gemm_smem_bytes<BM>();
     if (!attr_done) {
-        cudaError_t ae = cudaFuncSetAttribute(f16_quant_gemm_tasks_kernel<TYPE>,
-                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              kQuantGemmSmemBytes);
+        cudaError_t ae = cudaFuncSetAttribute(f16_quant_gemm_tasks_kernel<TYPE, BM>,
+                                              cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
         if (ae != cudaSuccess) {
             (void)cudaGetLastError();
             throw std::runtime_error(std::string("f16_quant_gemm_tasks attr: ") +
@@ -565,12 +583,30 @@ void launch_quant_gemm_tasks(const F16QuantGemmTask* tasks_dev, int n_tasks, int
         }
         attr_done = true;
     }
-    f16_quant_gemm_tasks_kernel<TYPE>
-        <<<total_blocks, 256, kQuantGemmSmemBytes, s>>>(tasks_dev, n_tasks, total_blocks);
+    f16_quant_gemm_tasks_kernel<TYPE, BM>
+        <<<total_blocks, 256, kSmem, s>>>(tasks_dev, n_tasks, total_blocks);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(std::string("f16_quant_gemm_tasks: ") +
                                  cudaGetErrorString(err));
+}
+
+template <int BM>
+void dispatch_quant_gemm_type(const F16QuantGemmTask* tasks_dev, int n_tasks, int total_blocks,
+                              int ggml_type, cudaStream_t s) {
+    using namespace xxq::ggml;
+    switch (ggml_type) {
+        case kIQ2_XXS: launch_quant_gemm_tasks<kIQ2_XXS, BM>(tasks_dev, n_tasks, total_blocks, s); break;
+        case kIQ2_XS: launch_quant_gemm_tasks<kIQ2_XS, BM>(tasks_dev, n_tasks, total_blocks, s); break;
+        case kIQ2_S: launch_quant_gemm_tasks<kIQ2_S, BM>(tasks_dev, n_tasks, total_blocks, s); break;
+        case kIQ3_XXS: launch_quant_gemm_tasks<kIQ3_XXS, BM>(tasks_dev, n_tasks, total_blocks, s); break;
+        case kIQ3_S: launch_quant_gemm_tasks<kIQ3_S, BM>(tasks_dev, n_tasks, total_blocks, s); break;
+        case kIQ4_XS: launch_quant_gemm_tasks<kIQ4_XS, BM>(tasks_dev, n_tasks, total_blocks, s); break;
+        case kIQ1_M: launch_quant_gemm_tasks<kIQ1_M, BM>(tasks_dev, n_tasks, total_blocks, s); break;
+        default:
+            throw std::runtime_error("f16_quant_gemm_tasks: unsupported ggml type " +
+                                     std::to_string(ggml_type));
+    }
 }
 }  // namespace
 
@@ -591,20 +627,10 @@ bool quant_gemm_type_supported(int ggml_type) {
 }
 
 void f16_quant_gemm_tasks(const F16QuantGemmTask* tasks_dev, int n_tasks, int total_blocks,
-                          int ggml_type, cudaStream_t s) {
+                          int ggml_type, int bm, cudaStream_t s) {
     if (n_tasks <= 0 || total_blocks <= 0) return;
-    using namespace xxq::ggml;
-    switch (ggml_type) {
-        case kIQ2_XXS: launch_quant_gemm_tasks<kIQ2_XXS>(tasks_dev, n_tasks, total_blocks, s); break;
-        case kIQ2_XS: launch_quant_gemm_tasks<kIQ2_XS>(tasks_dev, n_tasks, total_blocks, s); break;
-        case kIQ2_S: launch_quant_gemm_tasks<kIQ2_S>(tasks_dev, n_tasks, total_blocks, s); break;
-        case kIQ3_XXS: launch_quant_gemm_tasks<kIQ3_XXS>(tasks_dev, n_tasks, total_blocks, s); break;
-        case kIQ3_S: launch_quant_gemm_tasks<kIQ3_S>(tasks_dev, n_tasks, total_blocks, s); break;
-        case kIQ4_XS: launch_quant_gemm_tasks<kIQ4_XS>(tasks_dev, n_tasks, total_blocks, s); break;
-        case kIQ1_M: launch_quant_gemm_tasks<kIQ1_M>(tasks_dev, n_tasks, total_blocks, s); break;
-        default:
-            throw std::runtime_error("f16_quant_gemm_tasks: unsupported ggml type " +
-                                     std::to_string(ggml_type));
-    }
+    if (bm == 256) dispatch_quant_gemm_type<256>(tasks_dev, n_tasks, total_blocks, ggml_type, s);
+    else if (bm == 128) dispatch_quant_gemm_type<128>(tasks_dev, n_tasks, total_blocks, ggml_type, s);
+    else throw std::runtime_error("f16_quant_gemm_tasks: unsupported BM " + std::to_string(bm));
 }
 }  // namespace xxq::cuda
