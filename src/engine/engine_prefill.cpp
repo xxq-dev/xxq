@@ -2088,8 +2088,8 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                     int gu128_blocks = 0, gu256_blocks = 0, alt128_blocks = 0,
                         alt256_blocks = 0, dn128_blocks = 0, dn256_blocks = 0;
                     const bool same_gu = (el.gate_type == el.up_type);
-                    const int n_tiles_g = I / 32;
-                    const int n_tiles_d = H / 32;
+                    const int n_tiles_g = (I + 63) / 64;
+                    const int n_tiles_d = (H + 63) / 64;
                     // Per-task tile height: a 256-row tile pays the fixed weight-dequant cost once
                     // for twice the rows, so it wins whenever the 128-row padded row count is even
                     // (or large enough that the extra padding is smaller than a second dequant).
