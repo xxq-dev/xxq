@@ -233,5 +233,8 @@ void moe_scatter_add_group(const float* dy, const int32_t* tok_ids, const int32_
                            int ntok, cudaStream_t s = 0);
 void moe_apply_streams(const float* y, float* streams, const float* post, int m, int H,
                        int nstreams, cudaStream_t s = 0);
+// Fused silu(gate)*up -> FP16 activation (bit-identical to silu_mul_f32 + f32_to_f16).
+void silu_mul_f32_to_f16(const float* gate, const float* up, uint16_t* dst16, int64_t n,
+                         cudaStream_t s = 0);
 
 }  // namespace xxq::cuda

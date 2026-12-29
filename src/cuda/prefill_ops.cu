@@ -2229,6 +2229,30 @@ __global__ void moe_finalize_apply_kernel(const void* __restrict__ dy_all,
     }
 }
 
+__global__ void silu_mul_f32_to_f16_kernel(const float* __restrict__ gate,
+                                           const float* __restrict__ up,
+                                           uint16_t* __restrict__ dst, int64_t n) {
+    const int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    const int64_t pairs = n / 2;
+    for (int64_t q = p; q < pairs; q += stride) {
+        const int64_t j = 2 * q;
+        const float g0 = gate[j], g1 = gate[j + 1];
+        const float a0 = (g0 / (1.0f + expf(-g0))) * up[j];
+        const float a1 = (g1 / (1.0f + expf(-g1))) * up[j + 1];
+        const __half2 h = __floats2half2_rn(a0, a1);
+        uint32_t w;
+        std::memcpy(&w, &h, 4);
+        reinterpret_cast<uint32_t*>(dst)[q] = w;
+    }
+    if ((n & 1) != 0 && p == 0) {
+        const int64_t j = n - 1;
+        const float g = gate[j];
+        const float a = (g / (1.0f + expf(-g))) * up[j];
+        dst[j] = __half_as_ushort(__float2half_rn(a));
+    }
+}
+
 __global__ void moe_init_shared_kernel(const float* __restrict__ shared_down,
                                        const float* __restrict__ shared_logit,
                                        float* __restrict__ out, int m, int H) {
@@ -3615,6 +3639,16 @@ void moe_route_batch(const float* logits, int m, int E, int K, int32_t* sel, flo
     ck(cudaGetLastError(), "moe_route_batch");
 }
 
+void silu_mul_f32_to_f16(const float* gate, const float* up, uint16_t* dst16, int64_t n,
+                         cudaStream_t s) {
+    if (n <= 0) return;
+    const int64_t pairs = (n + 1) / 2;
+    const int64_t blocks = (pairs + 255) / 256;
+    const int grid = (int)(blocks > 65535 ? 65535 : blocks);
+    silu_mul_f32_to_f16_kernel<<<grid, 256, 0, s>>>(gate, up, dst16, n);
+    ck(cudaGetLastError(), "silu_mul_f32_to_f16");
+}
+
 void moe_init_shared_output(const float* shared_down, const float* shared_logit, float* out,
                             int m, int H, cudaStream_t s) {
     if (m <= 0 || H <= 0) return;
@@ -3917,16 +3951,17 @@ __device__ __forceinline__ void cp_async_tile_rows_256(half (*smem_tile)[64],
     }
 }
 
-// 64x128x64 HC down projection (256 threads, 3-stage cp.async): halves the repeated normed A
-// reads compared with the 64x64 tile while keeping the same per-output K accumulation order.
+// 64x128x64 HC down projection (256 threads, double-buffered cp.async): halves the repeated
+// normed A reads compared with the 64x64 tile while keeping the same per-output K accumulation
+// order. The smaller 48 KiB shared footprint allows two resident blocks per SM.
 template <bool USE_FP16_ACCUM, typename Epilogue>
-__global__ __launch_bounds__(256, 1)
+__global__ __launch_bounds__(256, 2)
 void gemm_f16_tc_64x128x64_kernel(const half* __restrict__ A, const half* __restrict__ B,
                                   Epilogue epilogue, int M, int N, int K) {
     extern __shared__ __align__(16) unsigned char smem_dyn[];
-    half (&smem_A)[3][64][64] = *reinterpret_cast<half (*)[3][64][64]>(smem_dyn);
-    half (&smem_B)[3][128][64] = *reinterpret_cast<half (*)[3][128][64]>(smem_dyn +
-                                                                        3 * 64 * 64 * 2);
+    half (&smem_A)[2][64][64] = *reinterpret_cast<half (*)[2][64][64]>(smem_dyn);
+    half (&smem_B)[2][128][64] = *reinterpret_cast<half (*)[2][128][64]>(smem_dyn +
+                                                                        2 * 64 * 64 * 2);
     const int tid = (int)threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
@@ -3937,31 +3972,25 @@ void gemm_f16_tc_64x128x64_kernel(const half* __restrict__ A, const half* __rest
     const int k_tiles = K >> 6;
     float acc_f32[2][4][4] = {};
     uint32_t acc_f16[2][4][2] = {};
-#pragma unroll
-    for (int s = 0; s < 2; ++s) {
-        if (s < k_tiles) {
-            cp_async_tile_rows_256<64>(&smem_A[s][0], A, M, K, row_base, s * 64, tid);
-            cp_async_tile_rows_256<128>(&smem_B[s][0], B, N, K, n_base, s * 64, tid);
-        }
-        cp_async_commit_group();
+    if (k_tiles > 0) {
+        cp_async_tile_rows_256<64>(&smem_A[0][0], A, M, K, row_base, 0, tid);
+        cp_async_tile_rows_256<128>(&smem_B[0][0], B, N, K, n_base, 0, tid);
     }
+    cp_async_commit_group();
     const int a_lane_row = (lane & 15);
     const int a_lane_c = (lane >> 4);
     const int b_lane_row = ((lane >> 4) << 3) + (lane & 7);
     const int b_lane_c = (lane >> 3) & 1;
     for (int kt = 0; kt < k_tiles; ++kt) {
-        cp_async_wait_group<1>();
+        cp_async_wait_group<0>();
         __syncthreads();
-        const int stage = kt % 3;
-        const int next_kt = kt + 2;
+        const int stage = kt & 1;
         if (kt + 1 < k_tiles) {
-            if (next_kt < k_tiles) {
-                const int nxt_stage = next_kt % 3;
-                cp_async_tile_rows_256<64>(&smem_A[nxt_stage][0], A, M, K, row_base,
-                                           next_kt * 64, tid);
-                cp_async_tile_rows_256<128>(&smem_B[nxt_stage][0], B, N, K, n_base,
-                                            next_kt * 64, tid);
-            }
+            const int nxt_stage = stage ^ 1;
+            cp_async_tile_rows_256<64>(&smem_A[nxt_stage][0], A, M, K, row_base,
+                                       (kt + 1) * 64, tid);
+            cp_async_tile_rows_256<128>(&smem_B[nxt_stage][0], B, N, K, n_base,
+                                        (kt + 1) * 64, tid);
             cp_async_commit_group();
         }
 #pragma unroll
@@ -4408,13 +4437,13 @@ inline void set_hc_carveout_once() {
     set_attr(reinterpret_cast<const void*>(gemm_f16_tc_64x64x64_kernel<true, EpilogueSiluDivHalf<true>>),
              49152);
     set_attr(reinterpret_cast<const void*>(
-                 gemm_f16_tc_64x128x64_kernel<false, EpilogueSiluDivHalf<false>>), 73728);
+                 gemm_f16_tc_64x128x64_kernel<false, EpilogueSiluDivHalf<false>>), 49152);
     set_attr(reinterpret_cast<const void*>(
-                 gemm_f16_tc_64x128x64_kernel<true, EpilogueSiluDivHalf<false>>), 73728);
+                 gemm_f16_tc_64x128x64_kernel<true, EpilogueSiluDivHalf<false>>), 49152);
     set_attr(reinterpret_cast<const void*>(
-                 gemm_f16_tc_64x128x64_kernel<false, EpilogueSiluDivHalf<true>>), 73728);
+                 gemm_f16_tc_64x128x64_kernel<false, EpilogueSiluDivHalf<true>>), 49152);
     set_attr(reinterpret_cast<const void*>(
-                 gemm_f16_tc_64x128x64_kernel<true, EpilogueSiluDivHalf<true>>), 73728);
+                 gemm_f16_tc_64x128x64_kernel<true, EpilogueSiluDivHalf<true>>), 49152);
     set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<false, true, false>), 49152);
     set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<true, true, false>), 49152);
     set_attr(reinterpret_cast<const void*>(hc_up_mixed_tc_kernel<false, true, true>), 49152);
@@ -4472,21 +4501,21 @@ void hc_tc_down_silu(const void* normed16, const void* down16, void* dm16, int m
     if (m >= 64) {
         hc_tc_impl::EpilogueSiluDivHalf<true> epi{reinterpret_cast<half*>(dm16), 0.25f};
         if (fp16_accum)
-            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<true, hc_tc_impl::EpilogueSiluDivHalf<true>><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
+            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<true, hc_tc_impl::EpilogueSiluDivHalf<true>><<<dim3(256 / 128, grid_m), 256, 49152, s>>>(
                 reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
                 m, 256, 8192);
         else
-            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<false, hc_tc_impl::EpilogueSiluDivHalf<true>><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
+            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<false, hc_tc_impl::EpilogueSiluDivHalf<true>><<<dim3(256 / 128, grid_m), 256, 49152, s>>>(
                 reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
                 m, 256, 8192);
     } else {
         hc_tc_impl::EpilogueSiluDivHalf<false> epi{reinterpret_cast<half*>(dm16), 0.25f};
         if (fp16_accum)
-            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<true, hc_tc_impl::EpilogueSiluDivHalf<false>><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
+            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<true, hc_tc_impl::EpilogueSiluDivHalf<false>><<<dim3(256 / 128, grid_m), 256, 49152, s>>>(
                 reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
                 m, 256, 8192);
         else
-            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<false, hc_tc_impl::EpilogueSiluDivHalf<false>><<<dim3(256 / 128, grid_m), 256, 73728, s>>>(
+            hc_tc_impl::gemm_f16_tc_64x128x64_kernel<false, hc_tc_impl::EpilogueSiluDivHalf<false>><<<dim3(256 / 128, grid_m), 256, 49152, s>>>(
                 reinterpret_cast<const half*>(normed16), reinterpret_cast<const half*>(down16), epi,
                 m, 256, 8192);
     }

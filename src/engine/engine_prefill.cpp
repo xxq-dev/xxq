@@ -2141,8 +2141,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                         launch_quant_tasks(gu_alt128, alt128_blocks, el.up_type, 128);
                     if (!gu_alt256.empty())
                         launch_quant_tasks(gu_alt256, alt256_blocks, el.up_type, 256);
-                    cuda::silu_mul_f32(Gout, Uout, Gout, rows * I, 0);
-                    cuda::f32_to_f16_bits(Gout, Abuf, (int64_t)rows * I, 0);
+                    cuda::silu_mul_f32_to_f16(Gout, Uout, Abuf, (int64_t)rows * I, 0);
                     for (int gi = 0; gi < ne; ++gi) {
                         const auto& en = grp.entries[(size_t)gi];
                         const int c = en.rows;
@@ -2214,8 +2213,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                         blocks += m_tiles * n_tiles_g;
                     }
                     launch_tasks(tasks, blocks);
-                    cuda::silu_mul_f32(Gout, Uout, Gout, rows * I, 0);
-                    cuda::f32_to_f16_bits(Gout, Abuf, (int64_t)rows * I, 0);
+                    cuda::silu_mul_f32_to_f16(Gout, Uout, Abuf, (int64_t)rows * I, 0);
                     tasks.clear();
                     blocks = 0;
                     const int n_tiles_d = (H + 127) / 128;
