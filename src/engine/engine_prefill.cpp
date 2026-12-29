@@ -1748,7 +1748,7 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
         const size_t task_bytes = 16ull * 64ull * sizeof(cuda::F16GemmTask) + 256;
         const size_t rec_l = (size_t)el.record_bytes;
         int row_cap = streaming_finalize ? 4096 : 1536;
-        int gmax = 8;
+        int gmax = 10;
         auto ws_need = [&](int gm, int rc) -> size_t {
             return (size_t)gm * per_exp_w_bytes + 2ull * (size_t)gm * (size_t)exp_record_size_ +
                    (size_t)rc * per_row_bytes + task_bytes;
