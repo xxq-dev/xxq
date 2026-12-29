@@ -53,8 +53,7 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
     const bool hc_tc_on = hc_tc_ && hc.down.is_raw() && hc.up.is_raw() &&
                           (!combine || hc.inject.is_raw());
     constexpr bool hc_fp16_acc = false;
-    if (hc_tc_on && H_ == 4 && D_ == 2048 && rank == 256 && hc_normed16_ && hc_down16_ &&
-        hc_up16_ && hc_dm16_) {
+    if (hc_tc_on && H_ == 4 && D_ == 2048 && rank == 256 && hc_down16_ && hc_up16_) {
         const bool down_bf = is_bf16(hc.down.t);
         const bool up_bf = is_bf16(hc.up.t);
         const void* down_raw = tensor_dev_ptr(hc.down.t);
@@ -77,7 +76,12 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
             wi_bf = is_bf16(hc.inject.t);
         }
         float* dinj_fused = combine ? alloc_f32(m * H_) : nullptr;
-        const int kMaxSubM = 640;
+        const int kMaxSubM = 1280;
+        const int hc_cap = std::min(m, kMaxSubM);
+        uint16_t* hc_normed16 = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)hc_cap * 8192 + 1) / 2)));
+        uint16_t* hc_dm16 = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)hc_cap * 256 + 1) / 2)));
         double t_rms = 0, t_down = 0, t_up = 0;
         for (int off = 0; off < m; off += kMaxSubM) {
             const int m_sub = std::min(kMaxSubM, m - off);
@@ -85,12 +89,12 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
             float* dinj_sub = combine ? (dinj_fused + (size_t)off * H_) : nullptr;
             double q0 = hprof ? hnow() : 0.0;
             cuda::hc_tc_rmsnorm_inject_half(ssub, m_sub, tensor_dev_u16(hc.hc_norm),
-                                            is_bf16(hc.hc_norm), winj, wi_bf, hc_normed16_,
+                                            is_bf16(hc.hc_norm), winj, wi_bf, hc_normed16,
                                             dinj_sub, (float)W_.cfg.rms_norm_eps, 0);
             if (hprof) { cudaStreamSynchronize(0); double q1 = hnow(); t_rms += q1 - q0; q0 = q1; }
-            cuda::hc_tc_down_silu(hc_normed16_, down_ptr, hc_dm16_, m_sub, hc_fp16_acc, 0);
+            cuda::hc_tc_down_silu(hc_normed16, down_ptr, hc_dm16, m_sub, hc_fp16_acc, 0);
             if (hprof) { cudaStreamSynchronize(0); double q1 = hnow(); t_down += q1 - q0; q0 = q1; }
-            cuda::hc_tc_up_mixed(hc_dm16_, up_ptr, hc_normed16_,
+            cuda::hc_tc_up_mixed(hc_dm16, up_ptr, hc_normed16,
                                  mixed_batch + (size_t)off * D_, m_sub, hc_fp16_acc, 0);
             if (hprof) { cudaStreamSynchronize(0); t_up += hnow() - q0; }
         }
@@ -109,7 +113,7 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
     }
     if (W_.is_gguf && hc.down.is_ggml() && hc.up.is_ggml() &&
         (!combine || hc.inject.is_ggml()) && H_ == 4 && D_ == 2048 && rank == 256 &&
-        hc_normed16_ && hc_down16_ && hc_up16_ && hc_dm16_) {
+        hc_down16_ && hc_up16_) {
         // GGUF HC projections are GGML-quantized: dequantize once for this call into the F16
         // scratch weights, then use the fused half-precision HC tensor-core path.
         cuda::ggml_dequant_to_f16(tensor_dev_ptr(hc.down.t), hc.down.t.ggml_type, 256 * 8192,
@@ -124,7 +128,12 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
                                       inj16, 0);
         }
         float* dinj_fused = combine ? alloc_f32(m * H_) : nullptr;
-        const int kMaxSubM = 640;
+        const int kMaxSubM = 1280;
+        const int hc_cap = std::min(m, kMaxSubM);
+        uint16_t* hc_normed16 = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)hc_cap * 8192 + 1) / 2)));
+        uint16_t* hc_dm16 = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)hc_cap * 256 + 1) / 2)));
         for (int off = 0; off < m; off += kMaxSubM) {
             const int m_sub = std::min(kMaxSubM, m - off);
             const float* ssub = streams_batch + (size_t)off * H_ * D_;
@@ -135,15 +144,15 @@ void GpuModel::hc_mix_prefill(const HCWeights& hc, const float* streams_batch, b
                 cuda::hc_tc_apply_rmsnorm_inject_half(
                     const_cast<float*>(ssub), apply_post + (size_t)off * H_,
                     apply_y + (size_t)off * D_, m_sub, tensor_dev_u16(hc.hc_norm),
-                    is_bf16(hc.hc_norm), inj16, false, hc_normed16_, dinj_sub,
+                    is_bf16(hc.hc_norm), inj16, false, hc_normed16, dinj_sub,
                     (float)W_.cfg.rms_norm_eps, 0);
             } else {
                 cuda::hc_tc_rmsnorm_inject_half(ssub, m_sub, tensor_dev_u16(hc.hc_norm),
-                                                is_bf16(hc.hc_norm), inj16, false, hc_normed16_,
+                                                is_bf16(hc.hc_norm), inj16, false, hc_normed16,
                                                 dinj_sub, (float)W_.cfg.rms_norm_eps, 0);
             }
-            cuda::hc_tc_down_silu(hc_normed16_, hc_down16_, hc_dm16_, m_sub, hc_fp16_acc, 0);
-            cuda::hc_tc_up_mixed(hc_dm16_, hc_up16_, hc_normed16_,
+            cuda::hc_tc_down_silu(hc_normed16, hc_down16_, hc_dm16, m_sub, hc_fp16_acc, 0);
+            cuda::hc_tc_up_mixed(hc_dm16, hc_up16_, hc_normed16,
                                  mixed_batch + (size_t)off * D_, m_sub, hc_fp16_acc, 0);
         }
         if (combine) cuda::hc_post_batch(dinj_fused, post_batch, m, H_, 0);
@@ -217,8 +226,7 @@ void GpuModel::apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch,
     if (hc.down.n_in != hc_dim) throw std::runtime_error("hc down shape");
     constexpr bool hc_fp16_acc = false;
     if (hc_tc_ && hc.down.is_raw() && hc.up.is_raw() && hc.inject.is_raw() &&
-        H_ == 4 && D_ == 2048 && rank == 256 && hc_normed16_ && hc_down16_ &&
-        hc_up16_ && hc_dm16_) {
+        H_ == 4 && D_ == 2048 && rank == 256 && hc_down16_ && hc_up16_) {
         const bool down_bf = is_bf16(hc.down.t);
         const bool up_bf = is_bf16(hc.up.t);
         const void* down_raw = tensor_dev_ptr(hc.down.t);
@@ -237,7 +245,12 @@ void GpuModel::apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch,
         const void* winj = tensor_dev_u16(hc.inject.t);
         const bool wi_bf = is_bf16(hc.inject.t);
         float* dinj_fused = alloc_f32(m * H_);
-        const int kMaxSubM = 640;
+        const int kMaxSubM = 1280;
+        const int hc_cap = std::min(m, kMaxSubM);
+        uint16_t* hc_normed16 = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)hc_cap * 8192 + 1) / 2)));
+        uint16_t* hc_dm16 = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)hc_cap * 256 + 1) / 2)));
         static const bool hprof2 = opts_.profile;
         auto hnow2 = []() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
         double t_rms2 = 0, t_down2 = 0, t_up2 = 0;
@@ -247,12 +260,12 @@ void GpuModel::apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch,
             cuda::hc_tc_apply_rmsnorm_inject_half(
                 streams_batch + (size_t)off * H_ * D_, post_in + (size_t)off * H_,
                 y_in + (size_t)off * D_, m_sub, tensor_dev_u16(hc.hc_norm),
-                is_bf16(hc.hc_norm), winj, wi_bf, hc_normed16_,
+                is_bf16(hc.hc_norm), winj, wi_bf, hc_normed16,
                 dinj_fused + (size_t)off * H_, (float)W_.cfg.rms_norm_eps, 0);
             if (hprof2) { cudaStreamSynchronize(0); double q1 = hnow2(); t_rms2 += q1 - q0; q0 = q1; }
-            cuda::hc_tc_down_silu(hc_normed16_, down_ptr, hc_dm16_, m_sub, hc_fp16_acc, 0);
+            cuda::hc_tc_down_silu(hc_normed16, down_ptr, hc_dm16, m_sub, hc_fp16_acc, 0);
             if (hprof2) { cudaStreamSynchronize(0); double q1 = hnow2(); t_down2 += q1 - q0; q0 = q1; }
-            cuda::hc_tc_up_mixed(hc_dm16_, up_ptr, hc_normed16_,
+            cuda::hc_tc_up_mixed(hc_dm16, up_ptr, hc_normed16,
                                  mixed_out + (size_t)off * D_, m_sub, hc_fp16_acc, 0);
             if (hprof2) { cudaStreamSynchronize(0); t_up2 += hnow2() - q0; }
         }
@@ -263,8 +276,7 @@ void GpuModel::apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch,
         return;
     }
     if (W_.is_gguf && hc.down.is_ggml() && hc.up.is_ggml() && hc.inject.is_ggml() &&
-        H_ == 4 && D_ == 2048 && rank == 256 && hc_normed16_ && hc_down16_ && hc_up16_ &&
-        hc_dm16_) {
+        H_ == 4 && D_ == 2048 && rank == 256 && hc_down16_ && hc_up16_) {
         cuda::ggml_dequant_to_f16(tensor_dev_ptr(hc.down.t), hc.down.t.ggml_type, 256 * 8192,
                                   reinterpret_cast<uint16_t*>(hc_down16_), 0);
         cuda::ggml_dequant_to_f16(tensor_dev_ptr(hc.up.t), hc.up.t.ggml_type, 8192 * 256,
@@ -273,16 +285,21 @@ void GpuModel::apply_hc_mix_prefill(const HCWeights& hc, float* streams_batch,
         cuda::ggml_dequant_to_f16(tensor_dev_ptr(hc.inject.t), hc.inject.t.ggml_type, 4 * 8192,
                                   inj16, 0);
         float* dinj_fused = alloc_f32(m * H_);
-        const int kMaxSubM = 640;
+        const int kMaxSubM = 1280;
+        const int hc_cap = std::min(m, kMaxSubM);
+        uint16_t* hc_normed16 = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)hc_cap * 8192 + 1) / 2)));
+        uint16_t* hc_dm16 = reinterpret_cast<uint16_t*>(
+            alloc_f32((int)(((size_t)hc_cap * 256 + 1) / 2)));
         for (int off = 0; off < m; off += kMaxSubM) {
             const int m_sub = std::min(kMaxSubM, m - off);
             cuda::hc_tc_apply_rmsnorm_inject_half(
                 streams_batch + (size_t)off * H_ * D_, post_in + (size_t)off * H_,
                 y_in + (size_t)off * D_, m_sub, tensor_dev_u16(hc.hc_norm),
-                is_bf16(hc.hc_norm), inj16, false, hc_normed16_,
+                is_bf16(hc.hc_norm), inj16, false, hc_normed16,
                 dinj_fused + (size_t)off * H_, (float)W_.cfg.rms_norm_eps, 0);
-            cuda::hc_tc_down_silu(hc_normed16_, hc_down16_, hc_dm16_, m_sub, hc_fp16_acc, 0);
-            cuda::hc_tc_up_mixed(hc_dm16_, hc_up16_, hc_normed16_,
+            cuda::hc_tc_down_silu(hc_normed16, hc_down16_, hc_dm16, m_sub, hc_fp16_acc, 0);
+            cuda::hc_tc_up_mixed(hc_dm16, hc_up16_, hc_normed16,
                                  mixed_out + (size_t)off * D_, m_sub, hc_fp16_acc, 0);
         }
         cuda::hc_post_batch(dinj_fused, post_out, m, H_, 0);
@@ -2928,7 +2945,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         }
         // GGUF dense projections scratch lives inside the activation arena; legacy EXL3 keeps
         // its lazy GEMM workspaces outside it, so only EXL3 needs the larger external margin.
-        const size_t margin = W_.is_gguf ? (32ull << 20) : (200ull << 20);
+        const size_t margin = W_.is_gguf ? (24ull << 20) : (200ull << 20);
         const size_t budget = (free_b > pref_bytes + margin) ? free_b - pref_bytes - margin : 0;
         size_t lo = 1, hi = total_new, s_fit = 1;
         if (budget > 0) {

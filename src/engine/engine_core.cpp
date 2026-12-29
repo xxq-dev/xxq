@@ -277,12 +277,7 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
 
     alloc_state();
     {
-        size_t hc_scratch = (640ull * 8192ull + 640ull * 256ull + 256ull * 8192ull +
-                             8192ull * 256ull) * sizeof(uint16_t);
-        cuda_ok(cudaMalloc(&hc_normed16_, 640ull * 8192ull * sizeof(uint16_t)),
-                 "cudaMalloc hc normed16");
-        cuda_ok(cudaMalloc(&hc_dm16_, 640ull * 256ull * sizeof(uint16_t)),
-                 "cudaMalloc hc dm16");
+        size_t hc_scratch = (256ull * 8192ull + 8192ull * 256ull) * sizeof(uint16_t);
         cuda_ok(cudaMalloc(&hc_down16_, 256ull * 8192ull * sizeof(uint16_t)),
                  "cudaMalloc hc down16");
         cuda_ok(cudaMalloc(&hc_up16_, 8192ull * 256ull * sizeof(uint16_t)),
@@ -830,8 +825,6 @@ GpuModel::~GpuModel() {
     if (inv_freq_dev_) cudaFree(inv_freq_dev_);
     if (mrope_buf_) cudaFree(mrope_buf_);
     if (ple_conv_state_) cudaFree(ple_conv_state_);
-    if (hc_normed16_) cudaFree(hc_normed16_);
-    if (hc_dm16_) cudaFree(hc_dm16_);
     if (hc_down16_) cudaFree(hc_down16_);
     if (hc_up16_) cudaFree(hc_up16_);
     if (kv_wb_pin_) cudaFreeHost(kv_wb_pin_);

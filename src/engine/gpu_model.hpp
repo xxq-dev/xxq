@@ -245,9 +245,7 @@ private:
     int inv_freq_len_ = 0;
 
     uint16_t* ple_conv_state_ = nullptr;
-    // Tensor-core HC scratch (fixed H=4,D=2048,rank=256; m_sub<=640).
-    uint16_t* hc_normed16_ = nullptr;  // [640][8192] f16
-    uint16_t* hc_dm16_ = nullptr;      // [640][256] f16
+    // Tensor-core HC scratch (fixed H=4,D=2048,rank=256; m_sub<=640).  // [640][8192] f16      // [640][256] f16
     uint16_t* hc_down16_ = nullptr;    // [256][8192] f16 scratch weights
     uint16_t* hc_up16_ = nullptr;      // [8192][256] f16 scratch weights
 
