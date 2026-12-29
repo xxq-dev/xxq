@@ -768,6 +768,12 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
 
 GpuModel::~GpuModel() {
     forecaster_.shutdown();
+    if (lmhead_host_thread_.joinable()) lmhead_host_thread_.join();
+    if (lmhead_host_) {
+        if (lmhead_host_pinned_) cudaFreeHost(lmhead_host_);
+        else free(lmhead_host_);
+        lmhead_host_ = nullptr;
+    }
     if (fc_swap_ev_) { cudaEventDestroy(fc_swap_ev_); fc_swap_ev_ = nullptr; }
     if (ple_prefetch_thread_.joinable()) ple_prefetch_thread_.join();
     if (ple_pf_thread_.joinable()) ple_pf_thread_.join();
@@ -1029,7 +1035,8 @@ bool GpuModel::ensure_mtp_kv_registered(int64_t block_needed) {
     return true;
 }
 
-void GpuModel::upload_section_to_vram(const std::string& name, uint8_t* dev, size_t size) {
+void GpuModel::upload_section_to_vram(const std::string& name, uint8_t* dev, size_t size,
+                                     bool keep_host_cache) {
     const SectionMeta& sec = W_.source.section(name);
     (void)size;
     std::vector<uint8_t> buf(8u << 20);
@@ -1054,19 +1061,20 @@ void GpuModel::upload_section_to_vram(const std::string& name, uint8_t* dev, siz
             done += n;
         }
         // Static sections live in VRAM for the whole session; drop their host page-cache pages
-        // so that memory is available to the expert page-cache tier.
-        (void)::posix_fadvise(W_.source.file_fd(t.src_file), (off_t)t.src_offset,
-                              (off_t)t.size, POSIX_FADV_DONTNEED);
+        // so that memory is available to the expert page-cache tier. lm_head is kept warm
+        // because long prefill temporarily releases its VRAM and reloads it per request.
+        if (!keep_host_cache)
+            (void)::posix_fadvise(W_.source.file_fd(t.src_file), (off_t)t.src_offset,
+                                  (off_t)t.size, POSIX_FADV_DONTNEED);
     }
 }
-
 void GpuModel::upload_sections() {
     auto upload = [&](const std::string& name, uint8_t** out_dev, size_t& out_size) {
         const SectionMeta& sec = W_.source.section(name);
         out_size = (size_t)sec.size;
         cuda_ok(cudaMalloc(out_dev, out_size), ("cudaMalloc section " + name).c_str());
         vram_bytes_ += out_size;
-        upload_section_to_vram(name, *out_dev, out_size);
+        upload_section_to_vram(name, *out_dev, out_size, name == "lm_head");
     };
     upload("dense", &dense_dev_, dense_size_);
     upload("lm_head", &lmhead_dev_, lmhead_size_);
@@ -1361,10 +1369,63 @@ void GpuModel::release_lmhead_vram() {
     cudaFree(lmhead_dev_);
     lmhead_dev_ = nullptr;
     vram_bytes_ -= lmhead_size_;
+    start_lmhead_host_prefetch();
+}
+
+void GpuModel::start_lmhead_host_prefetch() {
+    if (lmhead_size_ == 0 || lmhead_host_ != nullptr || lmhead_host_thread_.joinable()) return;
+    lmhead_host_err_.clear();
+    lmhead_host_ready_ = false;
+    lmhead_host_thread_ = std::thread([this]() {
+        void* p = nullptr;
+        bool pinned = true;
+        if (cudaHostAlloc(&p, lmhead_size_, cudaHostAllocDefault) != cudaSuccess) {
+            (void)cudaGetLastError();
+            pinned = false;
+            if (posix_memalign(&p, 4096, (lmhead_size_ + 4095) & ~(size_t)4095) != 0) {
+                lmhead_host_err_ = "lm_head host allocation failed";
+                return;
+            }
+        }
+        try {
+            const SectionMeta& sec = W_.source.section("lm_head");
+            uint8_t* dst = reinterpret_cast<uint8_t*>(p);
+            std::vector<uint8_t> scrape;
+            for (const auto& kv : sec.tensors) {
+                const TensorMeta& t = kv.second;
+                if (t.size == 0) continue;
+                if (t.host_blob) {
+                    auto bit = W_.source.raw_blobs.find("lm_head/" + t.name);
+                    if (bit == W_.source.raw_blobs.end() || bit->second.size() != t.size)
+                        throw std::runtime_error("missing host blob for tensor " + t.name);
+                    std::memcpy(dst + t.offset, bit->second.data(), t.size);
+                    continue;
+                }
+                uint64_t done = 0;
+                while (done < t.size) {
+                    const size_t n = (size_t)std::min<uint64_t>(16ull << 20, t.size - done);
+                    W_.source.read_at(t.src_file, dst + t.offset + done, n, t.src_offset + done);
+                    done += n;
+                }
+            }
+            lmhead_host_ = dst;
+            lmhead_host_pinned_ = pinned;
+            lmhead_host_ready_ = true;
+        } catch (const std::exception& e) {
+            lmhead_host_err_ = e.what();
+            if (pinned) cudaFreeHost(p);
+            else free(p);
+        } catch (...) {
+            lmhead_host_err_ = "lm_head prefetch failed";
+            if (pinned) cudaFreeHost(p);
+            else free(p);
+        }
+    });
 }
 
 void GpuModel::reload_lmhead_vram() {
     if (lmhead_dev_ || lmhead_size_ == 0) return;
+    if (lmhead_host_thread_.joinable()) lmhead_host_thread_.join();
     size_t free_b = 0, total_b = 0;
     cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo lmhead reload");
     const size_t need = lmhead_size_ + (16ull << 20);
@@ -1376,7 +1437,18 @@ void GpuModel::reload_lmhead_vram() {
     }
     cuda_ok(cudaMalloc(&lmhead_dev_, lmhead_size_), "cudaMalloc lmhead reload");
     vram_bytes_ += lmhead_size_;
-    upload_section_to_vram("lm_head", lmhead_dev_, lmhead_size_);
+    if (lmhead_host_ready_ && lmhead_host_ != nullptr) {
+        cuda_ok(cudaMemcpyAsync(lmhead_dev_, lmhead_host_, lmhead_size_,
+                                cudaMemcpyHostToDevice, 0),
+                 "reload lm_head from host mirror");
+        cuda_ok(cudaStreamSynchronize(0), "reload lm_head sync");
+        return;
+    }
+    if (!lmhead_host_err_.empty()) {
+        // Prefetch failed; fall back to a direct page-cache upload.
+        lmhead_host_err_.clear();
+    }
+    upload_section_to_vram("lm_head", lmhead_dev_, lmhead_size_, true);
 }
 
 void GpuModel::release_gpu_kv_mirror() {

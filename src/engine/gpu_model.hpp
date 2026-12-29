@@ -109,6 +109,7 @@ public:
     void unregister_kv_chunks();
     void release_lmhead_vram();
     void reload_lmhead_vram();
+    void start_lmhead_host_prefetch();
     void release_gpu_kv_mirror();
     void ensure_gpu_kv_mirror();
     void ram_release_after_copy(int rslot, int key);
@@ -174,6 +175,13 @@ private:
     size_t dense_size_ = 0;
     uint8_t* lmhead_dev_ = nullptr;
     size_t lmhead_size_ = 0;
+    // Host mirror of lm_head, filled asynchronously while a prefill runs so reloading the VRAM
+    // copy after releasing it for the prefill arena is a single pinned H2D copy.
+    uint8_t* lmhead_host_ = nullptr;
+    bool lmhead_host_pinned_ = false;
+    bool lmhead_host_ready_ = false;
+    std::string lmhead_host_err_;
+    std::thread lmhead_host_thread_;
     bool mirror_released_ = false;
     size_t mirror_freed_bytes_ = 0;
     bool mtp_probe_ = false;
@@ -436,7 +444,8 @@ private:
     const int32_t* mrope_ptr() const { return mrope_active_ ? mrope_buf_ : nullptr; }
 
     void upload_sections();
-    void upload_section_to_vram(const std::string& name, uint8_t* dev, size_t size);
+    void upload_section_to_vram(const std::string& name, uint8_t* dev, size_t size,
+                                bool keep_host_cache = false);
     void open_odirect_fds();
     void close_odirect_fds();
     bool using_odirect() const;
