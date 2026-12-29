@@ -6,7 +6,8 @@ is 248,320, so ids 248,077..248,319 are reserved slots filled with unique placeh
 Writes vocab.json, merges.txt, token_type.json, tokenizer.json (xxq serve tokenizer metadata) and
 copies the chat template given with --template.
 
-usage: build_tokenizer.py --model-dir DIR --template chat_template.jinja --out DIR
+usage: build_tokenizer.py --tokenizer-json FILE [--config-json FILE] --template chat_template.jinja --out DIR
+       build_tokenizer.py --model-dir DIR --template chat_template.jinja --out DIR
 """
 import argparse
 import json
@@ -16,18 +17,26 @@ import shutil
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--model-dir", default="")
+    ap.add_argument("--tokenizer-json", default="")
+    ap.add_argument("--config-json", default="")
     ap.add_argument("--template", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    md = pathlib.Path(a.model_dir)
+    md = pathlib.Path(a.model_dir) if a.model_dir else None
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    tj = json.loads((md / "tokenizer.json").read_text(encoding="utf-8"))
+    tj_path = pathlib.Path(a.tokenizer_json) if a.tokenizer_json else md / "tokenizer.json"
+    tj = json.loads(tj_path.read_text(encoding="utf-8"))
     m = tj["model"]
     vocab = m["vocab"]
     added = tj.get("added_tokens", [])
-    cfg = json.loads((md / "config.json").read_text(encoding="utf-8")).get("text_config", {})
+    cfg_path = pathlib.Path(a.config_json) if a.config_json else (md / "config.json" if md else None)
+    if cfg_path is not None and cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg = cfg.get("text_config", cfg)
+    else:
+        cfg = {}
     vocab_size = int(cfg.get("vocab_size", 248320))
     added_by_content = {x["content"]: int(x["id"]) for x in added}
     eos = added_by_content.get("<|im_end|>", int(cfg.get("eos_token_id", 248046)))

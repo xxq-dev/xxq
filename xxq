@@ -100,10 +100,22 @@ def ensure_python() -> str:
     die("Python 3.10+ is required for `xxq serve` (no extra packages needed). Install python3 or set XXQ_PYTHON.")
 
 
-def looks_like_model(p: Path) -> bool:
+def looks_like_exl3_model(p: Path) -> bool:
     return ((p / "config.json").is_file()
             and (p / "ngram_embedding.safetensors").is_file()
             and ((p / "model.safetensors.index.json").is_file() or (p / "model.safetensors").is_file()))
+
+
+def looks_like_gguf_model(p: Path) -> bool:
+    try:
+        return any(f.is_file() and f.suffix == ".gguf" and "mmproj" not in f.name.lower()
+                   for f in p.iterdir())
+    except OSError:
+        return False
+
+
+def looks_like_model(p: Path) -> bool:
+    return looks_like_exl3_model(p) or looks_like_gguf_model(p)
 
 
 def find_model_dir(explicit: str | None) -> tuple[Path | None, str]:
@@ -112,10 +124,10 @@ def find_model_dir(explicit: str | None) -> tuple[Path | None, str]:
     env = os.environ.get("XXQ_MODEL")
     if env:
         return Path(env).expanduser().resolve(), "XXQ_MODEL"
-    leaf = "Qwen4-35B-A3B-EXL3-v3-24GB"
-    for p in (Path.cwd(), Path.cwd() / leaf, Path.home() / "models" / leaf, Path.home() / leaf):
-        if looks_like_model(p):
-            return p.resolve(), "auto-detected"
+    for leaf in ("Qwen4-35B-A3B-GSQ-RCO-GGUF", "Qwen4-35B-A3B-EXL3-v3-24GB"):
+        for p in (Path.cwd() / leaf, Path.home() / "models" / leaf, Path.home() / leaf):
+            if looks_like_model(p):
+                return p.resolve(), "auto-detected"
     return None, ""
 
 
@@ -136,18 +148,22 @@ def cache_dir() -> Path:
 
 
 def ensure_tokenizer(py: str, server_dir: Path, model_dir: Path, cache: Path) -> Path:
-    tok_src = model_dir / "tokenizer.json"
+    tok_base = model_dir if (model_dir / "tokenizer.json").is_file() else model_dir / "tokenizer"
+    tok_src = tok_base / "tokenizer.json"
     if not tok_src.is_file():
         die(f"tokenizer.json not found in model directory {model_dir}")
     builder = server_dir / "build_tokenizer.py"
-    template = server_dir / "chat_template.jinja"
+    model_tmpl = tok_base / "chat_template.jinja"
+    template = model_tmpl if model_tmpl.is_file() else server_dir / "chat_template.jinja"
+    cfg_src = model_dir / "config.json"
     stamp = hashlib.sha256()
     st = tok_src.stat()
     stamp.update(f"{tok_src}:{st.st_size}:{st.st_mtime_ns}".encode())
     stamp.update(template.read_bytes())
-    for extra in (builder, model_dir / "config.json"):
+    for extra in (builder, cfg_src):
         try:
-            stamp.update(extra.read_bytes())
+            if extra.is_file():
+                stamp.update(extra.read_bytes())
         except OSError:
             pass
     digest = stamp.hexdigest()[:16]
@@ -155,10 +171,11 @@ def ensure_tokenizer(py: str, server_dir: Path, model_dir: Path, cache: Path) ->
     marker = out / ".stamp"
     if not (out / "vocab.json").is_file() or not marker.is_file() or marker.read_text().strip() != digest:
         out.mkdir(parents=True, exist_ok=True)
-        r = subprocess.run(
-            [py, str(builder), "--model-dir", str(model_dir), "--template", str(template), "--out", str(out)],
-            stdout=subprocess.DEVNULL,
-        )
+        cmd = [py, str(builder), "--tokenizer-json", str(tok_src), "--template", str(template),
+               "--out", str(out)]
+        if cfg_src.is_file():
+            cmd += ["--config-json", str(cfg_src)]
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL)
         if r.returncode != 0:
             die("could not build the tokenizer cache from tokenizer.json (see error above)")
         marker.write_text(digest + "\n")
@@ -168,7 +185,7 @@ def ensure_tokenizer(py: str, server_dir: Path, model_dir: Path, cache: Path) ->
 def cmd_serve(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="xxq serve", description="Start the xxq OpenAI/Anthropic compatible HTTP server.")
     ap.add_argument("--model", "-m",
-                    help="model directory (Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB); defaults to $XXQ_MODEL, "
+                    help="model directory (EXL3 or GSQ-RCO GGUF checkpoint); defaults to $XXQ_MODEL, "
                          "then the current directory, ./Qwen4-35B-A3B-EXL3-v3-24GB or ~/models/Qwen4-35B-A3B-EXL3-v3-24GB")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8097)
@@ -177,8 +194,8 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--ram-experts", type=int, default=0, help="pinned RAM expert cache slots (0 = auto)")
     ap.add_argument("--kv-file", default="", help="deprecated (ignored; xxq uses RAM KV only)")
     ap.add_argument("--gpu-kv-tokens", type=int, default=-1)
-    ap.add_argument("--mtp", nargs="?", const=1, type=int, default=1,
-                    help="greedy MTP draft width (default 1; pass --mtp 0 to disable)")
+    ap.add_argument("--mtp", nargs="?", const=1, type=int, default=0,
+                    help="optional greedy MTP draft width (default 0; pass --mtp 1 to enable)")
     ap.add_argument("--dflash2", default=os.environ.get("XXQ_DFLASH2", ""),
                     help="DFlash2 drafter dir or model.safetensors (replaces MTP; also XXQ_DFLASH2)")
     ap.add_argument("--draft-w", type=int, default=0,
@@ -194,6 +211,8 @@ def cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--engine", help="path to xxq-engine binary")
     ap.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=True,
                     help="warm expert caches with built-in calibration tokens at startup (default on; --no-warmup skips)")
+    ap.add_argument("--kv-fp16", action="store_true",
+                    help="use FP16 KV cache instead of default INT8 (exact greedy reference path)")
     ap.add_argument("--forecaster", default=os.environ.get("XXQ_FORECASTER", ""),
                     help="optional XXQF1 expert forecaster model (also XXQ_FORECASTER)")
     ap.add_argument("--log-level", choices=("error", "warn", "info", "debug"),
@@ -209,8 +228,9 @@ def cmd_serve(argv: list[str]) -> int:
         die("no model specified. Pass --model /path/to/Qwen4-35B-A3B-EXL3-v3-24GB or set XXQ_MODEL.\n"
             "Download the model with: hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB --local-dir ~/models/Qwen4-35B-A3B-EXL3-v3-24GB")
     if not looks_like_model(model_dir):
-        die(f"{model_dir} is not a complete original EXL3 model directory "
-            "(need config.json, model*-*.safetensors/index, ngram_embedding.safetensors)")
+        die(f"{model_dir} is not a complete model directory "
+            "(EXL3: config.json + safetensors + ngram_embedding.safetensors; "
+            "GGUF: main .gguf + ngram/*.gguf + tokenizer/)")
     if model_src == "auto-detected":
         sys.stderr.write(f"xxq: using auto-detected model {model_dir}\n")
 
@@ -230,6 +250,8 @@ def cmd_serve(argv: list[str]) -> int:
     ]
     if a.gpu_kv_tokens >= 0:
         args += ["--gpu-kv-tokens", str(a.gpu_kv_tokens)]
+    if a.kv_fp16:
+        args += ["--kv-fp16"]
     args += ["--mtp", str(max(0, int(a.mtp)))]
     if a.dflash2:
         args += ["--dflash2", str(Path(a.dflash2).expanduser().resolve())]

@@ -230,13 +230,13 @@ static void print_usage(const char* argv0) {
         "usage: %s --serve --model <model_dir> [options]\n"
         "\n"
         "options:\n"
-        "  --model DIR          Mia-AiLab Qwen4-35B-A3B-EXL3-v3 directory (safetensors + tokenizer)\n"
+        "  --model DIR          Qwen4-35B-A3B EXL3 checkpoint or GSQ-RCO GGUF directory\n"
         "  --max-context N      context capacity in tokens (default 200000)\n"
         "  --experts N          VRAM expert cache slots, 0 = auto (default 0)\n"
         "  --ram-experts N      pinned RAM expert cache slots, 0 = auto (default 0)\n"
         "  --kv-file PATH       deprecated (ignored; xxq uses RAM KV only)\n"
         "  --gpu-kv-tokens N    GPU KV mirror tokens (default auto, max 8192)\n"
-        "  --mtp W              greedy speculative decoding draft width (default 1; 0 = off)\n"
+        "  --mtp W              greedy speculative decoding draft width (default 0; opt-in)\n"
         "  --dflash2 PATH       DFlash2 drafter dir or model.safetensors (replaces MTP)\n"
         "  --draft-w N          DFlash2 max draft width 1..7 (default 3, or XXQ_DRAFT_W)\n"
         "  --vision             enable the built-in Qwen4 vision tower (default: on)\n"
@@ -254,45 +254,39 @@ static void print_usage(const char* argv0) {
 int main(int argc, char** argv) {
     bool serve = false;
     std::string model_dir;
-    int64_t max_context = 200000;
-    int experts = 0;
-    int ram_experts = 0;
-    int mtp_width = 1;
-    bool mtp_explicit = false;
-    std::string kv_file;
-    int gpu_kv_tokens = -1;
-    bool vision_enabled = true;
-    int64_t vision_max_pixels = 0;
-    std::string log_level, log_file, forecaster_path, dflash2_path;
-    int draft_w = 0;
+    EngineOptions opts;
+    opts.mtp_width = 0;
+    opts.vision = true;
+    opts.vision_max_pixels = 4194304;
     bool draft_w_explicit = false;
-    bool warmup_enabled = !(std::getenv("XXQ_WARMUP") && std::atoi(std::getenv("XXQ_WARMUP")) == 0);
+    std::string log_level, log_file;
+    bool warmup_enabled = true;
     int warmup_tokens = kWarmupTokenCount;
-    if (const char* wt = std::getenv("XXQ_WARMUP_TOKENS")) {
-        int v = std::atoi(wt);
-        if (v > 0) warmup_tokens = std::min(v, kWarmupTokenCount);
-    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { print_usage(argv[0]); return 0; }
         if (a == "--version") { std::printf("xxq-engine " XXQ_VERSION_STR "\n"); return 0; }
         if (a == "--serve") serve = true;
         else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
-        else if (a == "--max-context" && i + 1 < argc) max_context = std::atoll(argv[++i]);
-        else if (a == "--experts" && i + 1 < argc) experts = std::atoi(argv[++i]);
-        else if (a == "--ram-experts" && i + 1 < argc) ram_experts = std::atoi(argv[++i]);
-        else if (a == "--kv-file" && i + 1 < argc) kv_file = argv[++i];
-        else if (a == "--gpu-kv-tokens" && i + 1 < argc) gpu_kv_tokens = std::atoi(argv[++i]);
-        else if (a == "--mtp" && i + 1 < argc) { mtp_width = std::atoi(argv[++i]); mtp_explicit = true; }
-        else if (a == "--dflash2" && i + 1 < argc) dflash2_path = argv[++i];
-        else if (a == "--draft-w" && i + 1 < argc) { draft_w = std::atoi(argv[++i]); draft_w_explicit = true; }
-        else if (a == "--vision") vision_enabled = true;
-        else if (a == "--no-vision") vision_enabled = false;
-        else if (a == "--vision-max-pixels" && i + 1 < argc) vision_max_pixels = std::atoll(argv[++i]);
+        else if (a == "--max-context" && i + 1 < argc) opts.max_context = std::atoll(argv[++i]);
+        else if (a == "--experts" && i + 1 < argc) opts.expert_slots = std::atoi(argv[++i]);
+        else if (a == "--ram-experts" && i + 1 < argc) opts.ram_expert_slots = std::atoi(argv[++i]);
+        else if (a == "--no-ram-cache") opts.ram_cache_enabled = false;
+        else if (a == "--gpu-kv-tokens" && i + 1 < argc) opts.gpu_kv_tokens = std::atoi(argv[++i]);
+        else if (a == "--kv-fp16") opts.kv_fp16 = true;
+        else if (a == "--mtp" && i + 1 < argc) { opts.mtp_width = std::max(0, std::atoi(argv[++i])); }
+        else if (a == "--dflash2" && i + 1 < argc) opts.dflash2_path = argv[++i];
+        else if (a == "--draft-w" && i + 1 < argc) { opts.dflash2_draft_w = std::max(0, std::atoi(argv[++i])); draft_w_explicit = true; }
+        else if (a == "--vision") opts.vision = true;
+        else if (a == "--no-vision") opts.vision = false;
+        else if (a == "--vision-max-pixels" && i + 1 < argc) opts.vision_max_pixels = std::atoll(argv[++i]);
         else if (a == "--warmup") warmup_enabled = true;
         else if (a == "--no-warmup") warmup_enabled = false;
         else if (a == "--warmup-tokens" && i + 1 < argc) warmup_tokens = std::min(std::atoi(argv[++i]), kWarmupTokenCount);
-        else if (a == "--forecaster" && i + 1 < argc) forecaster_path = argv[++i];
+        else if (a == "--forecaster" && i + 1 < argc) opts.forecaster_path = argv[++i];
+        else if (a == "--trace" && i + 1 < argc) opts.trace_path = argv[++i];
+        else if (a == "--trace-prefill") opts.trace_prefill = true;
+        else if (a == "--profile") opts.profile = true;
         else if (a == "--log-level" && i + 1 < argc) log_level = argv[++i];
         else if (a == "--log-file" && i + 1 < argc) log_file = argv[++i];
         else {
@@ -305,65 +299,36 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 2;
     }
+    if (opts.vision_max_pixels < 65536) opts.vision_max_pixels = 4194304;
     if (!log_level.empty()) log_set_level(log_level.c_str());
     if (!log_file.empty()) log_set_file(log_file.c_str());
     try {
-        if (!vision_enabled) setenv("XXQ_NO_VISION", "1", 1);
-        if (!forecaster_path.empty()) setenv("XXQ_FORECASTER", forecaster_path.c_str(), 1);
-        if (!dflash2_path.empty()) setenv("XXQ_DFLASH2", dflash2_path.c_str(), 1);
-        const char* df_env = std::getenv("XXQ_DFLASH2");
-        const bool want_df = (df_env && *df_env);
-        if (!draft_w_explicit) {
-            if (const char* dw = std::getenv("XXQ_DRAFT_W")) draft_w = std::atoi(dw);
-            else if (want_df) draft_w = 3;
+        const bool want_df = !opts.dflash2_path.empty();
+        if (!draft_w_explicit && want_df) opts.dflash2_draft_w = 3;
+        if (want_df) {
+            opts.dflash2_draft_w = std::max(1, std::min(7, opts.dflash2_draft_w > 0 ? opts.dflash2_draft_w : 3));
+            opts.mtp_width = 0;
         }
-        if (want_df) draft_w = std::max(1, std::min(7, draft_w > 0 ? draft_w : 3));
         ModelWeights W;
         W.open(model_dir);
-        if (gpu_kv_tokens >= 0) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%d", gpu_kv_tokens);
-            setenv("XXQ_GPU_KV_TOKENS", buf, 1);
-        }
-        if (vision_max_pixels >= 65536) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%lld", (long long)vision_max_pixels);
-            setenv("XXQ_VISION_MAX_PIXELS", buf, 1);
-        }
-        if (!mtp_explicit) {
-            const char* em = std::getenv("XXQ_MTP_SPEC");
-            if (!em) em = std::getenv("XXQ_MTP");
-            if (em) {
-                const int v = std::atoi(em);
-                mtp_width = v > 0 ? v : 0;
-            }
-        }
-        if (want_df) {
-            mtp_width = 0;
-            unsetenv("XXQ_MTP_SPEC");
-        } else if (mtp_width > 0) {
-            setenv("XXQ_MTP_SPEC", "1", 1);
-        } else {
-            mtp_width = 0;
-            unsetenv("XXQ_MTP_SPEC");
-        }
-        GpuModel model(W, experts, max_context, ram_experts, kv_file);
+        GpuModel model(W, opts);
         model.reset();
-        if (warmup_enabled && max_context >= 64 && warmup_tokens > 0) {
-            const int n = (int)std::min<int64_t>(warmup_tokens, std::max<int64_t>(1, max_context - 16));
+        if (warmup_enabled && opts.max_context >= 64 && warmup_tokens > 0) {
+            const int n = (int)std::min<int64_t>(warmup_tokens, std::max<int64_t>(1, opts.max_context - 16));
             log_info("warming expert caches with %d calibration tokens ...", n);
             const double tw0 = now_ms();
             std::vector<int64_t> warm(kWarmupTokens, kWarmupTokens + n);
             model.forward_prefill(warm);
             model.reset();
+            model.fill_expert_cache_missing();
             log_info("expert cache warm complete in %.1fs", (now_ms() - tw0) / 1000.0);
         }
         log_info("engine ready: xxq-%s context=%lld vram_experts=%d ram_experts=%d kv=%s mtp=%d dflash2=%d vision=%d",
-                 XXQ_VERSION_STR, (long long)max_context, model.expert_cache_slots(),
+                 XXQ_VERSION_STR, (long long)opts.max_context, model.expert_cache_slots(),
                  model.ram_cache_slots(), model.kv_q8_enabled() ? "int8" : "fp16",
-                 (model.mtp_spec_enabled() && mtp_width > 0) ? mtp_width : 0,
-                 model.dflash2_enabled() ? std::min(draft_w, model.dflash2_max_draft_w()) : 0,
-                 (vision_enabled && model.has_vision_model()) ? 1 : 0);
+                 (model.mtp_spec_enabled() && opts.mtp_width > 0) ? opts.mtp_width : 0,
+                 model.dflash2_enabled() ? std::min(opts.dflash2_draft_w, model.dflash2_max_draft_w()) : 0,
+                 (opts.vision && model.has_vision_model()) ? 1 : 0);
 
         std::atomic<bool> stop_requested{false};
         std::mutex mu;
@@ -387,14 +352,14 @@ int main(int argc, char** argv) {
         });
         reader.detach();  // never joinable: unwind on a generation exception must not std::terminate
 
-        const bool vision_ready = vision_enabled && model.has_vision_model();
+        const bool vision_ready = opts.vision && model.has_vision_model();
         std::printf("INFO engine=xxq-" XXQ_VERSION_STR " kv=%s expert_slots=%d ram_expert_slots=%d mtp=%d dflash2=%d images=%d\n",
                     model.kv_q8_enabled() ? "int8" : "fp16",
                     model.expert_cache_slots(), model.ram_cache_slots(),
-                    (model.mtp_spec_enabled() && mtp_width > 0) ? mtp_width : 0,
-                    model.dflash2_enabled() ? std::min(draft_w, model.dflash2_max_draft_w()) : 0,
+                    (model.mtp_spec_enabled() && opts.mtp_width > 0) ? opts.mtp_width : 0,
+                    model.dflash2_enabled() ? std::min(opts.dflash2_draft_w, model.dflash2_max_draft_w()) : 0,
                     vision_ready ? 1 : 0);
-        std::printf("READY %lld stop\n", (long long)max_context);
+        std::printf("READY %lld stop\n", (long long)opts.max_context);
         std::fflush(stdout);
 
         std::vector<int> processed_tokens;  // tokens whose state is in the model
@@ -547,7 +512,7 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
-                const int64_t cells = max_context + 64;
+                const int64_t cells = opts.max_context + 64;
                 std::vector<int32_t> mrope((size_t)cells * 3, 0);
                 int64_t p = 0;
                 size_t ci = 0, gi = 0;
@@ -585,14 +550,14 @@ int main(int argc, char** argv) {
                 vision_mrope_cells = cells;
                 prompt.swap(expanded);
             }
-            if ((int64_t)prompt.size() >= max_context) {
-                std::printf("ERR prompt does not fit (%zu >= %lld)\n", prompt.size(), (long long)max_context);
+            if ((int64_t)prompt.size() >= opts.max_context) {
+                std::printf("ERR prompt does not fit (%zu >= %lld)\n", prompt.size(), (long long)opts.max_context);
                 std::fflush(stdout);
                 continue;
             }
             int left = max_new;
-            if ((int64_t)prompt.size() + left > max_context)
-                left = (int)std::max<int64_t>(0, max_context - (int64_t)prompt.size());
+            if ((int64_t)prompt.size() + left > opts.max_context)
+                left = (int)std::max<int64_t>(0, opts.max_context - (int64_t)prompt.size());
             {
                 std::string mem_err;
                 if (!model.check_ram_headroom((int64_t)prompt.size() + left, mem_err)) {
@@ -742,9 +707,9 @@ int main(int argc, char** argv) {
             auto t_gen0 = now_ms();
             int generated = 0;
             const char* finish = "length";
-            const bool use_df = model.dflash2_enabled() && draft_w > 0;
-            const int spec_w = use_df ? std::min(draft_w, model.dflash2_max_draft_w()) : mtp_width;
-            const bool greedy_spec = (use_df || (model.mtp_spec_enabled() && mtp_width > 0)) &&
+            const bool use_df = model.dflash2_enabled() && opts.dflash2_draft_w > 0;
+            const int spec_w = use_df ? std::min(opts.dflash2_draft_w, model.dflash2_max_draft_w()) : opts.mtp_width;
+            const bool greedy_spec = (use_df || (model.mtp_spec_enabled() && opts.mtp_width > 0)) &&
                                      st.temperature <= 0.0;
             if (greedy_spec && left > 0) {
                 auto emit_tok = [&](int tok) -> bool {
@@ -766,34 +731,19 @@ int main(int argc, char** argv) {
                 // again after a short window. High-acceptance workloads stay on the speculative path.
                 int acc_window_acc = 0, acc_window_draft = 0;
                 int pause_remaining = 0;
-                static const double kMinAccept = []() {
-                    const char* e = std::getenv("XXQ_MTP_MIN_ACCEPT");
-                    return e ? std::max(0.0, std::min(1.0, std::strtod(e, nullptr))) : 0.75;
-                }();
-                static const double kDfMinAccept = []() {
-                    const char* e = std::getenv("XXQ_DFLASH2_MIN_ACCEPT");
-                    return e ? std::max(0.0, std::min(1.0, std::strtod(e, nullptr))) : 0.0;
-                }();
-                static const bool kDfAdapt = []() {
-                    const char* e = std::getenv("XXQ_DFLASH2_ADAPT");
-                    return !(e && std::atoi(e) == 0);
-                }();
+                constexpr double kMinAccept = 0.75;
+                constexpr double kDfMinAccept = 0.0;
+                constexpr bool kDfAdapt = true;
                 int cur_df_w = spec_w;
                 const double min_accept = use_df ? kDfMinAccept : kMinAccept;
-                static const int kPauseSteps = []() {
-                    const char* e = std::getenv("XXQ_MTP_PAUSE");
-                    return e ? std::max(0, std::atoi(e)) : 32;
-                }();
-                static const int kAcceptWindow = []() {
-                    const char* e = std::getenv("XXQ_MTP_WINDOW");
-                    return e ? std::max(1, std::atoi(e)) : 8;
-                }();
+                constexpr int kPauseSteps = 32;
+                constexpr int kAcceptWindow = 8;
                 double sum_draft_ms = 0.0, sum_verify_ms = 0.0, sum_repair_ms = 0.0;
                 while (!stop_now) {
                     if (stop_requested.load()) { finish = "stopped"; break; }
                     const int rem = left - generated;
                     const int64_t K = model.cache_len();
-                    const int64_t room = max_context - K - 1;
+                    const int64_t room = opts.max_context - K - 1;
                     const int eff_w = (use_df && kDfAdapt) ? cur_df_w : spec_w;
                     int w = (int)std::min<int64_t>(eff_w, std::max<int64_t>(0, room));
                     const bool paused = pause_remaining > 0;
@@ -845,7 +795,7 @@ int main(int argc, char** argv) {
                     if (generated >= left) { finish = "length"; break; }
                     pending = rd.tokens.empty() ? pending : (int)rd.tokens.back();
                 }
-                if (spec_rounds > 0 && std::getenv("XXQ_SPEC_TIMING")) {
+                if (spec_rounds > 0 && opts.profile) {
                     log_info("spec timing: mode=%s w=%d rounds=%d acc=%d/%d (%.1f%%) avg_tok=%.2f "
                              "draft=%.2fms verify=%.2fms repair=%.2fms",
                              use_df ? "dflash2" : "mtp", spec_w, spec_rounds, drafts_accepted,
