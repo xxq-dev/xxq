@@ -987,6 +987,58 @@ void gdn_conv_chunk_bf16_kernel(const float* __restrict__ qkv, const uint16_t* _
     st[0] = s0; st[1] = s1; st[2] = s2; st[3] = s3;
 }
 
+// Token-tiled GDN depthwise causal conv (K=4). The scalar-per-channel kernel serializes all m
+// tokens in one thread (32 blocks total, low occupancy, ~half of HBM bandwidth). Convolution
+// needs only the previous 3 raw qkv inputs, so segments of 64 tokens are independent: the
+// steady-state window comes from qkv[t-3..t-1], and only segment 0 reads the carried state.
+// Persistent state is the last four raw qkv inputs (bf16-rounded), written once by the segment
+// that finishes the chunk. Per-element FMA/conversion order is unchanged (bit-exact).
+__global__ __launch_bounds__(256)
+void gdn_conv_chunk_parallel_kernel(const float* __restrict__ qkv,
+                                    const uint16_t* __restrict__ conv_w,
+                                    uint16_t* __restrict__ state, float* __restrict__ conv_out,
+                                    int m, int channels, int K) {
+    constexpr int T = 64;
+    const int c = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (c >= channels) return;
+    const int t0 = (int)blockIdx.y * T;
+    if (t0 >= m) return;
+    const int t1 = min(m, t0 + T);
+    uint16_t* st = state + (size_t)c * K;
+    uint16_t w1, w2, w3;
+    if (t0 == 0) {
+        w1 = st[1];
+        w2 = st[2];
+        w3 = st[3];
+    } else {
+        w1 = bf16b(qkv[(size_t)(t0 - 3) * channels + c]);
+        w2 = bf16b(qkv[(size_t)(t0 - 2) * channels + c]);
+        w3 = bf16b(qkv[(size_t)(t0 - 1) * channels + c]);
+    }
+    const float fw0 = bf16v(conv_w[(size_t)c * 4 + 0]);
+    const float fw1 = bf16v(conv_w[(size_t)c * 4 + 1]);
+    const float fw2 = bf16v(conv_w[(size_t)c * 4 + 2]);
+    const float fw3 = bf16v(conv_w[(size_t)c * 4 + 3]);
+    for (int t = t0; t < t1; ++t) {
+        const float q = qkv[(size_t)t * channels + c];
+        float acc = 0.0f;
+        acc = __fmaf_rn(fw0, bf16v(w1), acc);
+        acc = __fmaf_rn(fw1, bf16v(w2), acc);
+        acc = __fmaf_rn(fw2, bf16v(w3), acc);
+        acc = __fmaf_rn(fw3, q, acc);
+        acc *= sigmoid_d(acc);
+        conv_out[(size_t)t * channels + c] = bf16v(bf16b(acc));
+        w1 = w2;
+        w2 = w3;
+        w3 = bf16b(q);
+    }
+    if (t1 == m) {
+        // m >= 4 guaranteed by the dispatcher: four shifts replace the whole initial state.
+        for (int k = 0; k < 4; ++k)
+            st[k] = bf16b(qkv[(size_t)(m - 4 + k) * channels + c]);
+    }
+}
+
 // Packed-column GDN chunk recurrence: 64 threads/block, each owns 2 adjacent v columns stored as a
 // packed half2 uint32 word. Shared state is [kd][64] uint32 (conflict-free consecutive words per
 // warp), unrolled 4x for independent accumulator chains. math order per cell preserved exactly.
@@ -3055,8 +3107,14 @@ void gdn_beta_g_batch_f32a(const float* b, const float* a, const uint16_t* dt_bi
 void gdn_conv_chunk(const float* qkv, const uint16_t* conv_w, uint16_t* state, float* conv_out,
                     int m, int channels, int K, cudaStream_t s) {
     if (K != 4) throw std::runtime_error("gdn_conv_chunk: K must be 4");
-    gdn_conv_chunk_kernel<<<(channels + 255) / 256, 256, 0, s>>>(qkv, conv_w, state, conv_out, m,
-                                                                 channels, K);
+    if (m >= 4) {
+        dim3 grid((unsigned)((channels + 255) / 256), (unsigned)((m + 63) / 64), 1);
+        gdn_conv_chunk_parallel_kernel<<<grid, 256, 0, s>>>(qkv, conv_w, state, conv_out, m,
+                                                            channels, K);
+    } else {
+        gdn_conv_chunk_kernel<<<(channels + 255) / 256, 256, 0, s>>>(
+            qkv, conv_w, state, conv_out, m, channels, K);
+    }
     ck(cudaGetLastError(), "gdn_conv_chunk");
 }
 
