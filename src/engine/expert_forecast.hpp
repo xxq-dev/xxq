@@ -118,6 +118,7 @@ private:
     int n_topic_ = 0;
     int mlp_in_ = 0;
     bool use_rw_ = false;
+    bool use_route_ = false;
     float hl_min_ = 0.5f, hl_max_ = 4096.0f;
     std::atomic<float> w_r1_{1.0f}, w_r2_{0.25f}, w_r3_{0.05f}, w_r4_{0.0f};
 
@@ -125,6 +126,8 @@ private:
     std::vector<float> E_;          // [P, embed_dim]
     std::vector<float> b_;          // [P, 4]
     std::vector<float> U_;          // [4, ctx_dim, embed_dim]
+    std::vector<float> R_;          // [P, embed_dim] route co-occurrence keys (v3)
+    std::vector<float> route_mix_;  // [4, 5+1] horizon mix of EMAs + current share (v3)
     std::vector<float> alpha_;      // [P, 5] derived from theta
     std::vector<float> rank_log_;   // [P]
     std::vector<float> topic_step_; // [n_topic]
@@ -160,6 +163,7 @@ private:
 
     // Scratch buffers (worker thread only).
     std::vector<float> dirs_;       // [4 * embed_dim]
+    std::vector<float> route_dirs_; // [4 * embed_dim]
     std::vector<float> lin_scores_; // [P * 4]
     std::vector<float> f1_h_;       // [width]
     std::vector<float> film_g_;     // [2 * width]

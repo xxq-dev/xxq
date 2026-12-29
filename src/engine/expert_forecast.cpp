@@ -187,7 +187,7 @@ bool ExpertForecaster::load(const std::string& path, int expect_layers, int expe
         err_out = "truncated XXQF1 header";
         return false;
     }
-    if (ver != kModelVersion) { err_out = "unsupported XXQF1 version"; return false; }
+    if (ver != kModelVersion && ver != kModelVersion + 1) { err_out = "unsupported XXQF1 version"; return false; }
     if ((int)nl != expect_layers || (int)ne != expect_experts || (int)cd != expect_ctx_dim) {
         err_out = "XXQF1 dimensions mismatch model (got " + std::to_string(nl) + "x" +
                   std::to_string(ne) + "x" + std::to_string(cd) + ")";
@@ -246,6 +246,8 @@ bool ExpertForecaster::load(const std::string& path, int expect_layers, int expe
     width_ = (int)w;
     n_topic_ = (int)nt;
     use_rw_ = (flags & 1u) != 0;
+    use_route_ = (flags & 2u) != 0;
+    if (use_route_ && ver < 3u) { err_out = "XXQF1 v2 cannot set route feature flag"; return false; }
     hl_min_ = hl_min;
     hl_max_ = hl_max;
     const int n_pair_feat = kNEma + 4 + (use_rw_ ? kNEma + 1 : 0);
@@ -269,6 +271,12 @@ bool ExpertForecaster::load(const std::string& path, int expect_layers, int expe
         !take("film_c2.weight", film2_w_, {2 * w, w}) ||
         !take("film_c2.bias", film2_b_, {2 * w})) {
         return false;
+    }
+    if (use_route_) {
+        if (!take("R", R_, {(uint32_t)n_pairs_, ed}) ||
+            !take("route_mix", route_mix_, {kNRanges, kNEma + 1})) {
+            return false;
+        }
     }
 
     mlp0_wt_.resize((size_t)mlp_in_ * (size_t)width_);
@@ -316,6 +324,7 @@ bool ExpertForecaster::load(const std::string& path, int expect_layers, int expe
     stamp_ = 0;
 
     dirs_.assign((size_t)kNRanges * (size_t)embed_dim_, 0.0f);
+    route_dirs_.assign((size_t)kNRanges * (size_t)embed_dim_, 0.0f);
     lin_scores_.assign((size_t)n_pairs_ * kNRanges, 0.0f);
     f1_h_.assign((size_t)width_, 0.0f);
     film_g_.assign((size_t)2 * width_, 0.0f);
@@ -339,9 +348,9 @@ bool ExpertForecaster::load(const std::string& path, int expect_layers, int expe
     }
     loaded_ = true;
     worker_ = std::thread([this]() { worker_loop(); });
-    log_info("forecaster loaded: %s (%dx%d ctx=%d ed=%d w=%d rw=%d, %.2f MiB)",
+    log_info("forecaster loaded: %s (%dx%d ctx=%d ed=%d w=%d rw=%d route=%d, %.2f MiB)",
              path.c_str(), n_layers_, n_experts_, ctx_dim_, embed_dim_, width_, use_rw_ ? 1 : 0,
-             (double)buf.size() / (1024.0 * 1024.0));
+             use_route_ ? 1 : 0, (double)buf.size() / (1024.0 * 1024.0));
     return true;
 }
 
@@ -473,6 +482,30 @@ void ExpertForecaster::run_step(const uint8_t* sel, const float* rw, int rows, i
         if (use_rw_) last_rw_[(size_t)midx] = rwv;
     }
 
+    if (use_route_) {
+        const int rk = kNEma + 1;
+        std::fill(route_dirs_.begin(), route_dirs_.end(), 0.0f);
+        for (int r = 0; r < kNRanges; ++r) {
+            const float* mixr = route_mix_.data() + (size_t)r * rk;
+            float* rd = route_dirs_.data() + (size_t)r * embed_dim_;
+            for (int p = 0; p < n_pairs_; ++p) {
+                const float* ep = ema_.data() + (size_t)p * kNEma;
+                float w = mixr[kNEma] * share_[(size_t)p];
+                for (int k = 0; k < kNEma; ++k) w += mixr[k] * ep[k];
+                if (w == 0.0f) continue;
+                const float* rp = R_.data() + (size_t)p * embed_dim_;
+                const __m256 vw = _mm256_set1_ps(w);
+                int d = 0;
+                for (; d + 8 <= embed_dim_; d += 8) {
+                    __m256 acc = _mm256_loadu_ps(rd + d);
+                    acc = _mm256_fmadd_ps(vw, _mm256_loadu_ps(rp + d), acc);
+                    _mm256_storeu_ps(rd + d, acc);
+                }
+                for (; d < embed_dim_; ++d) rd[d] += w * rp[d];
+            }
+        }
+    }
+
     // Shared context + topic shift.
     req_age_ = (new_req || req_age_ < 0) ? 0 : req_age_ + 1;
     std::fill(topic_shift_.begin(), topic_shift_.end(), 0.0f);
@@ -563,6 +596,8 @@ void ExpertForecaster::run_step(const uint8_t* sel, const float* rw, int rows, i
         float sc[4];
         for (int r = 0; r < kNRanges; ++r) {
             sc[r] = dot_f32(Ep, dirs_.data() + (size_t)r * (size_t)embed_dim_, embed_dim_);
+            if (use_route_)
+                sc[r] += dot_f32(Ep, route_dirs_.data() + (size_t)r * (size_t)embed_dim_, embed_dim_);
         }
         const float* ep = ema_.data() + (size_t)p * kNEma;
         for (int k = 0; k < kNEma; ++k) x_in_[(size_t)k] = ep[k];
