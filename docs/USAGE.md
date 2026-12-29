@@ -63,7 +63,7 @@ xxq serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF \
   --forecaster ~/models/Qwen4-35B-A3B-EXL3-v3-24GB-FORECASTER/qwen4-35b-a3b-exl3-v3-24gb-forecaster.xxqf1
 ```
 
-The XXQF1 v3 model predicts per-layer expert use over the next 64 decode steps from routing/topic context. The engine runs it asynchronously on CPU (no VRAM) and uses scores only for cache admission and proactive VRAM/RAM placement; weights, routing math, and generated tokens are unchanged. The published model card includes validation metrics and usage.
+The XXQF1 v3 model predicts per-layer expert use over the next 64 decode steps from routing/topic context. The engine runs it asynchronously on CPU (no VRAM) and uses scores only for cache admission and proactive VRAM/RAM placement; weights, routing math, and generated tokens are unchanged. The published checkpoint is a v4 warm-expanded fine-tune (same format; validation weighted BCE `0.10110`, R1 top-8 recall `0.4988`, future-capture@512/1024 `0.5235 / 0.6978`, ~3.5 ms/window CPU); the model card includes full metrics and usage. Future-routing prediction is inherently uncertain, so capture is far from 100%.
 
 ## MTP speculative decoding
 
