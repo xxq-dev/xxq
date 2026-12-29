@@ -4,6 +4,25 @@ All notable changes to **xxq** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **GSQ-RCO IQ3_XXS GGUF support**: in-place GGUF reader/source, exact GGML quant codecs (all 11 expert/dense types plus Q8_0 PLE rows), direct GGML GEMV decode, grouped tensor-core prefill with batched dequantization, folded-norm/GDN/MTP handling, and packed per-layer VRAM+RAM expert caches.
+- **Adaptive top-down prefill planner**: activation target and streaming chunk size derived from actual free VRAM after KV/workspace reservations; short prompts also split into mirror-resident chunks when the largest chunk does not fit.
+- **XXQF1 v3 route forecaster**: route co-occurrence features, tuned placement policy (margin 0.05, 24 swaps/token, threshold 0.015), updated published model card; placement only, output tokens unchanged.
+- **Quality gates**: `xxq-test-ggml` (quant codecs/GGUF), `xxq-test-ggml-gpu` (GEMV, batched dequant, grouped MoE, fused HC parity), `xxq-test-prefill --greedy` (prefill vs token-loop greedy token equality), `xxq-test-mtp-spec` token equality.
+- **Single-table benchmark**: `benchmark/bench.py` drives the real HTTP server with fixed coding/prose corpora and context-specific server restarts.
+
+### Changed
+- **Engine refactor**: monolithic `gpu_model.cpp` split into core/decode/prefill/dense/experts/spec/vision modules with a typed `EngineOptions` surface and generic `ModelSource`/`ModelWeights` views for EXL3 v3 and GGUF.
+- **Runtime defaults**: MTP speculation is opt-in (`--mtp 0` default); optional `--kv-fp16` exposed by launcher; EXL3 auto cache reserve raised for workspace safety.
+- **Docs**: README, MODELS, USAGE, BUILD rewritten for both checkpoints, forecaster, and current options.
+
+### Fixed
+- **Short-prompt prefill arena overlap**: HC apply scratch could overwrite attention-phase inputs for prompts under 9 tokens (corrupting PLE/GDN state); attention buffers now stay alive through HC apply.
+- **Packed RAM eviction at long context**: per-layer RAM victim selection sampled the global LRU tail and could miss the target layer, failing with "no eligible slot"; now scans the layer pool directly.
+- **EXL3 prefill/verify sizing**: prefill bump-arena headroom prevents underestimation; legacy auto cache leaves workspace headroom for lazy EXL3 GEMM workspaces.
+
 ## [0.1.1] - 2026-12-27
 
 Bit-exact decode and long-context QSA optimizations, vision kernel optimizations, and a critical MTP verify race fix.
