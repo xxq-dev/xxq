@@ -486,6 +486,40 @@ __global__ void gather_rows_f32_to_f16_kernel(const float* __restrict__ src, int
         d[i] = __half_as_ushort(__float2half_rn(s[i]));
 }
 
+__global__ void gather_group_f32_to_f16_kernel(const float* __restrict__ src, int dim,
+                                               const int32_t* __restrict__ token_ids,
+                                               uint16_t* __restrict__ dst, GatherGroup g) {
+    const int r = (int)blockIdx.x;
+    int ei = 0;
+    while (ei + 1 < g.ne && r >= g.e[ei + 1].local) ++ei;
+    const GatherGroupEntry en = g.e[ei];
+    const int tok = token_ids[en.row_start + (r - en.local)];
+    const float* s = src + (size_t)tok * (size_t)dim;
+    uint16_t* d = dst + (size_t)r * (size_t)dim;
+    const int tid = (int)threadIdx.x;
+    const bool vec = (dim & 7) == 0 && ((reinterpret_cast<uintptr_t>(s) & 15u) == 0u) &&
+                     ((reinterpret_cast<uintptr_t>(d) & 15u) == 0u);
+    if (vec) {
+        for (int i = tid * 8; i < dim; i += (int)blockDim.x * 8) {
+            const float4 v0 = *reinterpret_cast<const float4*>(s + i);
+            const float4 v1 = *reinterpret_cast<const float4*>(s + i + 4);
+            const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
+            const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
+            const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
+            const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
+            uint4 p;
+            std::memcpy(&p.x, &h0, 4);
+            std::memcpy(&p.y, &h1, 4);
+            std::memcpy(&p.z, &h2, 4);
+            std::memcpy(&p.w, &h3, 4);
+            *reinterpret_cast<uint4*>(d + i) = p;
+        }
+    } else {
+        for (int i = tid; i < dim; i += (int)blockDim.x)
+            d[i] = __half_as_ushort(__float2half_rn(s[i]));
+    }
+}
+
 }  // namespace
 
 void gather_rows_f32_to_f16(const float* src, int dim, const int32_t* idx, void* dst16,
@@ -497,6 +531,20 @@ void gather_rows_f32_to_f16(const float* src, int dim, const int32_t* idx, void*
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(std::string("gather_rows_f32_to_f16: ") + cudaGetErrorString(err));
+}
+
+void gather_group_f32_to_f16(const float* src, int dim, const int32_t* token_ids, void* dst16,
+                             const GatherGroup& g, cudaStream_t s) {
+    if (g.ne <= 0 || g.ne > 10) throw std::runtime_error("gather_group_f32_to_f16: bad ne");
+    int rows = 0;
+    for (int i = 0; i < g.ne; ++i) rows = std::max(rows, g.e[i].local + g.e[i].rows);
+    if (rows <= 0 || dim <= 0) return;
+    gather_group_f32_to_f16_kernel<<<rows, 256, 0, s>>>(
+        src, dim, token_ids, reinterpret_cast<uint16_t*>(dst16), g);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("gather_group_f32_to_f16: ") +
+                                 cudaGetErrorString(err));
 }
 
 void f16_gemm_tc_tasks(const F16GemmTask* tasks_dev, int n_tasks, int total_blocks,

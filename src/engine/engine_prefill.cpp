@@ -2161,10 +2161,16 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                 }
                 if (g + 1 < groups.size())
                     stage_ready[buf ^ 1] = issue_stage_copies(groups[g + 1], buf ^ 1);
-                for (int gi = 0; gi < ne; ++gi) {
-                    const auto& en = grp.entries[(size_t)gi];
-                    cuda::gather_rows_f32_to_f16(x_batch, H, tid_dev + en.row_start,
-                                                 Abuf + (size_t)en.local * H, en.rows, 0);
+                {
+                    cuda::GatherGroup gg{};
+                    gg.ne = std::min(ne, 10);
+                    for (int gi = 0; gi < gg.ne; ++gi) {
+                        const auto& en = grp.entries[(size_t)gi];
+                        gg.e[gi] = {en.row_start, en.local, en.rows};
+                    }
+                    if (gg.ne != ne)
+                        throw std::runtime_error("gather group exceeds task capacity");
+                    cuda::gather_group_f32_to_f16(x_batch, H, tid_dev, Abuf, gg, 0);
                 }
                 if (use_fused_quant) {
                     std::vector<cuda::F16QuantGemmTask> gu128, gu256, gu_alt128, gu_alt256,

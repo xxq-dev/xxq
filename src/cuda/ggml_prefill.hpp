@@ -30,6 +30,19 @@ void f16_gemm_tc_tasks(const F16GemmTask* tasks_dev, int n_tasks, int total_bloc
 // Gather rows idx[r] from src (float [rows][dim]) and convert to FP16 bits dst [n_rows][dim].
 void gather_rows_f32_to_f16(const float* src, int dim, const int32_t* idx, void* dst16,
                             int n_rows, cudaStream_t s = 0);
+// Batched grouped-MoE row gather: one launch handles all experts in a group whose rows live
+// sequentially in dst16; token ids are indexed by each entry's row_start in token_ids.
+struct GatherGroupEntry {
+    int row_start;
+    int local;
+    int rows;
+};
+struct GatherGroup {
+    int ne;
+    GatherGroupEntry e[10];
+};
+void gather_group_f32_to_f16(const float* src, int dim, const int32_t* token_ids, void* dst16,
+                             const GatherGroup& g, cudaStream_t s = 0);
 
 // Fused quantized-weight prefill GEMM: Y[M][N] = A(F16)[M][K] * W(quantized)[N][K]^T.
 // W is read directly in its GGML IQ block layout (256-element blocks, contiguous 8 values per
