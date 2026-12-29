@@ -253,6 +253,12 @@ void GpuModel::gather_qsa_q8_kv_to_device(int slot, const int32_t* tokens, int n
              "qsa gather vs h2d");
 }
 
+void GpuModel::qsa_kv_cache_reset() {
+    for (int& n : qsa_slab_n_) n = 0;
+    for (int i = 0; i < (int)qsa_layer_slab_.size(); ++i) qsa_layer_slab_[(size_t)i] = i;
+    qsa_free_slab_ = qsa_cache_slabs_ > 0 ? (int)qsa_cache_slabs_ - 1 : 0;
+}
+
 void GpuModel::flush_kv_disk() {
     bool any = (kv_deferred_pos_ >= 0);
     for (int64_t b : pooled_pending_block_)
@@ -483,6 +489,7 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
     }
 
     if (dprof) { cudaStreamSynchronize(0); double t = dnow(); dt_sel = t - dt0; dt0 = t; }
+
     float* o_pre = alloc_f32(qdim);
     float* asc = alloc_f32(qh * n_tokens);
     float* aprobs = alloc_f32(qh * n_tokens);
@@ -496,14 +503,36 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
             if (n_tokens > gather_cap_tokens_) throw std::runtime_error("QSA gather token capacity");
             if (kv_gpu_mapped_) {
                 const int64_t slot_block_base = (int64_t)slot * (int64_t)kv_.max_blocks();
-                cuda::kv_gather_planar_q8(kv_map_dev_, slot_block_base, indices_dev, n_tokens,
-                                          gather_kq_dev_, gather_vq_dev_, gather_ks_dev_,
-                                          gather_vs_dev_, kvdim, kvh, 0);
-                kq_src = gather_kq_dev_;
-                vq_src = gather_vq_dev_;
-                ks_src = gather_ks_dev_;
-                vs_src = gather_vs_dev_;
-                q8_indices = nullptr;
+                if (qsa_cache_kq_ && qsa_cache_slabs_ > 0 && sparse &&
+                    (size_t)n_tokens <= qsa_cache_cap_ && slot >= 0 &&
+                    slot < (int)qsa_layer_slab_.size()) {
+                    const int prev_slab = qsa_layer_slab_[(size_t)slot];
+                    const int cur_slab = qsa_free_slab_;
+                    const int prev_n = qsa_slab_n_[(size_t)prev_slab];
+                    cuda::kv_gather_planar_q8_cached(
+                        kv_map_dev_, slot_block_base, indices_dev, n_tokens,
+                        qsa_slab_idx(prev_slab), prev_n, qsa_slab_kq(prev_slab),
+                        qsa_slab_vq(prev_slab), qsa_slab_ks(prev_slab), qsa_slab_vs(prev_slab),
+                        qsa_slab_kq(cur_slab), qsa_slab_vq(cur_slab), qsa_slab_ks(cur_slab),
+                        qsa_slab_vs(cur_slab), qsa_slab_idx(cur_slab), kvdim, kvh, 0);
+                    qsa_slab_n_[(size_t)cur_slab] = n_tokens;
+                    qsa_layer_slab_[(size_t)slot] = cur_slab;
+                    qsa_free_slab_ = prev_slab;
+                    kq_src = qsa_slab_kq(cur_slab);
+                    vq_src = qsa_slab_vq(cur_slab);
+                    ks_src = qsa_slab_ks(cur_slab);
+                    vs_src = qsa_slab_vs(cur_slab);
+                    q8_indices = nullptr;
+                } else {
+                    cuda::kv_gather_planar_q8(kv_map_dev_, slot_block_base, indices_dev, n_tokens,
+                                              gather_kq_dev_, gather_vq_dev_, gather_ks_dev_,
+                                              gather_vs_dev_, kvdim, kvh, 0);
+                    kq_src = gather_kq_dev_;
+                    vq_src = gather_vq_dev_;
+                    ks_src = gather_ks_dev_;
+                    vs_src = gather_vs_dev_;
+                    q8_indices = nullptr;
+                }
             } else {
                 std::vector<int32_t> host_tokens((size_t)n_tokens);
                 if (!sparse) {
@@ -729,7 +758,19 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
             return admit_k == 0 ||
                    (uint64_t)(exp_freq_[(size_t)midx] + 8u) >= (uint64_t)victim_f * admit_k;
         };
+        decode_stage_slot_ = 0;
         if (zero_copy) {
+            // Protect every RAM slot selected by this layer up front so promotions/evictions
+            // triggered while classifying the same layer cannot displace a selected source.
+            for (int k = 0; k < K; ++k) {
+                const int midx = layer_idx * E + sel[k];
+                if (midx < 0 || midx >= (int)ram_map_.size()) continue;
+                const int rs = ram_map_[(size_t)midx];
+                if (rs >= 0 && !(ram_protected_[(size_t)rs] & 2u)) {
+                    ram_protected_[(size_t)rs] |= 2u;
+                    zc_pin_slots_.push_back(rs);
+                }
+            }
             for (int k = 0; k < K; ++k) {
                 const int midx = layer_idx * E + sel[k];
                 const int slot = (midx >= 0 && midx < (int)exp_map_.size()) ? exp_map_[(size_t)midx] : -1;
@@ -739,14 +780,18 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
                 } else if (midx >= 0 && midx < (int)ram_map_.size() &&
                            ram_map_[(size_t)midx] >= 0) {
                     if (admitted(midx)) {
+                        const int rs = ram_map_[(size_t)midx];
+                        if (rs >= 0 && (ram_protected_[(size_t)rs] & 2u))
+                            ram_protected_[(size_t)rs] &= (uint8_t)~2u;
                         bases[k] = demote_on ? promote_expert_demote(layer_idx, sel[k])
                                              : expert_slot_base(layer_idx, sel[k]);
                         if (!bases[k]) bases[k] = decode_expert_ptr(layer_idx, sel[k]);
-                        miss_k.push_back(k);
                     } else {
-                        bases[k] = decode_expert_ptr(layer_idx, sel[k]);
-                        hit_k.push_back(k);
+                        uint8_t* src = decode_expert_ptr(layer_idx, sel[k]);
+                        uint8_t* stg = stage_ram_expert_vram(layer_idx, sel[k]);
+                        bases[k] = stg ? stg : src;
                     }
+                    hit_k.push_back(k);
                 } else {
                     file_k.push_back(k);
                 }
@@ -829,6 +874,7 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
         };
         // Start VRAM/RAM-hit and zero-copy experts immediately; then prefetch file misses while hit
         // kernels execute, queue their async copies, and append miss kernel work after copies.
+        if (zero_copy && expert_copies_pending_) finish_expert_copies(layer_idx);
         run_subset(hit_k);
         if (zero_copy && !file_k.empty()) {
             int32_t fsel[64];
@@ -836,12 +882,41 @@ void GpuModel::moe_layer_gpu(const LayerWeights& lw, int layer_idx, const float*
             prefetch_experts_host_decode(layer_idx, fsel, (int)file_k.size());
             for (int k : file_k) {
                 const int midx = layer_idx * E + sel[k];
+                const int e = sel[k];
+                uint8_t* staged = nullptr;
+                for (int i = 0; i < exp_stage_count_; ++i) {
+                    if (exp_stage_meta_[i].layer == layer_idx && exp_stage_meta_[i].expert == e) {
+                        staged = exp_stage_buf_ + (size_t)i * (size_t)exp_record_size_;
+                        break;
+                    }
+                }
+                const bool admit_ram =
+                    !use_fc_admit || !packed_experts_ ||
+                    forecaster_.score(midx) >= peek_ram_victim_score(layer_idx);
                 if (admitted(midx)) {
-                    bases[k] = demote_on ? promote_expert_demote(layer_idx, sel[k])
-                                         : expert_slot_base(layer_idx, sel[k]);
-                    if (!bases[k]) bases[k] = decode_expert_ptr(layer_idx, sel[k]);
+                    bases[k] = demote_on ? promote_expert_demote(layer_idx, e)
+                                         : expert_slot_base(layer_idx, e);
+                    if (!bases[k]) bases[k] = decode_expert_ptr(layer_idx, e);
+                } else if (staged && !admit_ram) {
+                    // Reuse the prefetched record without copying it into and evicting a RAM cache
+                    // slot. Prefer a DMA H2D copy into the per-layer VRAM stage so the expert GEMV
+                    // reads at VRAM bandwidth; fall back to zero-copy from the pinned staging
+                    // buffer when no stage slot is free. The next layer's route flag cannot complete
+                    // until this layer's MoE kernels finish, so the staging slot is safe to reuse.
+                    staged_expert_used(layer_idx, e);
+                    uint8_t* dst = nullptr;
+                    if (decode_stage_dev_ && aux_stream_ &&
+                        decode_stage_slot_ < kDecodeStageSlots) {
+                        dst = decode_stage_dev_ +
+                              (size_t)decode_stage_slot_++ * (size_t)exp_record_size_;
+                        cuda_ok(cudaMemcpyAsync(dst, staged, expert_rec_bytes(layer_idx),
+                                                cudaMemcpyHostToDevice, aux_stream_),
+                                "decode file expert stage H2D");
+                        expert_copies_pending_ = true;
+                    }
+                    bases[k] = dst ? dst : staged;
                 } else {
-                    bases[k] = decode_expert_ptr(layer_idx, sel[k]);
+                    bases[k] = decode_expert_ptr(layer_idx, e);
                 }
                 miss_k.push_back(k);
             }
@@ -1068,22 +1143,56 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
     float* mixer_post = alloc_f32(H_);
     float* final_mixed = alloc_f32(D_);
     hc_mix_gpu(W_.mixer, streams, false, mixer_post, final_mixed);
-    if ((trace_writer_.enabled() || forecaster_.loaded()) && !in_prefill_) {
-        cuda_ok(cudaMemcpyAsync(trace_hidden_f32_.data(), final_mixed,
+    const bool need_hidden =
+        (trace_writer_.enabled() || forecaster_.loaded()) && !in_prefill_;
+    if (need_hidden) {
+        if (!decode_hidden_pin_) {
+            void* p = nullptr;
+            cuda_ok(cudaHostAlloc(&p, (size_t)D_ * sizeof(float), cudaHostAllocDefault),
+                    "cudaHostAlloc decode hidden");
+            decode_hidden_pin_ = reinterpret_cast<float*>(p);
+        }
+        if (!decode_hidden_ev_) {
+            cuda_ok(cudaEventCreateWithFlags(&decode_hidden_ev_, cudaEventDisableTiming),
+                    "create decode hidden event");
+        }
+        cuda_ok(cudaMemcpyAsync(decode_hidden_pin_, final_mixed,
                                 (size_t)D_ * sizeof(float), cudaMemcpyDeviceToHost, 0),
                 "trace decode hidden d2h");
-        cuda_ok(cudaStreamSynchronize(0), "trace decode hidden sync");
+        cuda_ok(cudaEventRecord(decode_hidden_ev_, 0), "record decode hidden event");
+    }
+    // Queue lm_head behind the hidden D2H copy before the host waits, so GPU work is not gated
+    // on the CPU reading hidden state and submitting the forecaster window.
+    float* logits = nullptr;
+    if (opt.compute_logits) {
+        logits = alloc_f32(cfg.vocab_size);
+        dense_gemv(W_.lm_head, final_mixed, logits, 1);
+        if (opt.argmax_only) {
+            if (!argmax_scratch_) {
+                const size_t am_scratch =
+                    (size_t)cuda::kArgmaxBlocks * 2 * sizeof(float);
+                cuda_ok(cudaMalloc(&argmax_scratch_, am_scratch), "cudaMalloc decode argmax scratch");
+                cuda_ok(cudaMalloc(&argmax_out_dev_, sizeof(int32_t)), "cudaMalloc decode argmax out");
+                cuda_ok(cudaHostAlloc(&argmax_pin_, sizeof(int32_t), cudaHostAllocDefault),
+                        "cudaHostAlloc decode argmax pin");
+                vram_bytes_ += am_scratch + sizeof(int32_t);
+            }
+            cuda::argmax_rows(logits, 1, cfg.vocab_size, argmax_out_dev_, argmax_scratch_, 0);
+        }
+    }
+    if (need_hidden) {
+        cuda_ok(cudaEventSynchronize(decode_hidden_ev_), "decode hidden sync");
+        const float* h = decode_hidden_pin_;
         if (trace_writer_.enabled()) {
             for (int d = 0; d < D_; ++d)
-                trace_hidden_f16_[(size_t)d] = TraceWriter::float_to_f16(trace_hidden_f32_[(size_t)d]);
+                trace_hidden_f16_[(size_t)d] = TraceWriter::float_to_f16(h[d]);
             trace_writer_.write_record(1, 1, trace_new_req_, trace_hidden_f16_.data(),
                                        trace_dec_sel_.data(), trace_dec_rw_.data());
             trace_new_req_ = false;
         }
         if (forecaster_.loaded()) {
             forecaster_.submit_window(trace_dec_sel_.data(), nullptr, 1, cfg.num_experts_per_tok,
-                                      trace_hidden_f32_.data(), false);
-            forecast_swap_step();
+                                      h, false);
         }
     }
     ev_mark("hc");
@@ -1091,12 +1200,17 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
     if (opt.trace) res.trace.final_mixed = cvt(final_mixed, D_);
 
     if (opt.compute_logits) {
-        float* logits = alloc_f32(cfg.vocab_size);
-        dense_gemv(W_.lm_head, final_mixed, logits, 1);
-        res.logits.resize((size_t)cfg.vocab_size);
-        cuda_ok(cudaMemcpy(res.logits.data(), logits, res.logits.size() * sizeof(float),
-                           cudaMemcpyDeviceToHost),
-                 "copy logits");
+        if (opt.argmax_only) {
+            cuda_ok(cudaMemcpy(argmax_pin_, argmax_out_dev_, sizeof(int32_t),
+                               cudaMemcpyDeviceToHost),
+                     "copy argmax");
+            res.argmax_token = argmax_pin_[0];
+        } else {
+            res.logits.resize((size_t)cfg.vocab_size);
+            cuda_ok(cudaMemcpy(res.logits.data(), logits, res.logits.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost),
+                     "copy logits");
+        }
     }
     ev_mark("head");
     sync_if_prof(); t_head = pnow() - th0;

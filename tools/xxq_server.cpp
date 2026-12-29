@@ -593,6 +593,8 @@ int main(int argc, char** argv) {
             auto t_start = now_ms();
             double t_prefill0 = now_ms();
             std::vector<float> logits;
+            int32_t greedy_argmax = -1;
+            const bool greedy_only = (st.temperature <= 0.0);
             bool cancelled = false;
             int prompt_read_new = 0;  // new prompt tokens actually read (excludes the reused prefix)
             if (reused > 0) {
@@ -628,8 +630,10 @@ int main(int argc, char** argv) {
                     GpuModelOptions o;
                     o.compute_logits = true;
                     o.trace = false;
+                    o.argmax_only = greedy_only;
                     auto res = model.forward(prompt.back(), o);
-                    logits = std::move(res.logits);
+                    if (greedy_only) greedy_argmax = res.argmax_token;
+                    else logits = std::move(res.logits);
                     processed_tokens.push_back(prompt.back());
                     prompt_read_new = total_new;
                     double el = (now_ms() - t_prefill0) / 1000.0;
@@ -720,7 +724,7 @@ int main(int argc, char** argv) {
                     if (!st.ignore_eos && eos_ids.count(tok)) { finish = "stop"; return false; }
                     return true;
                 };
-                int pending = sample_token(logits, st, chat_history, rng);
+                int pending = greedy_only ? greedy_argmax : sample_token(logits, st, chat_history, rng);
                 bool stop_now = !emit_tok(pending);
                 if (!stop_now && generated >= left) { finish = "length"; stop_now = true; }
                 GpuModelOptions o;
@@ -750,9 +754,11 @@ int main(int argc, char** argv) {
                     if (paused) --pause_remaining;
                     if (paused || w < 1 || rem <= 1) {
                         // Tail/context fallback: ordinary exact greedy step (also advances drafter state).
+                        o.argmax_only = greedy_only;
                         auto res = model.forward((int64_t)pending, o);
                         processed_tokens.push_back(pending);
-                        int t = sample_token(res.logits, st, chat_history, rng);
+                        int t = greedy_only ? res.argmax_token
+                                            : sample_token(res.logits, st, chat_history, rng);
                         if (!emit_tok(t)) stop_now = true;
                         else if (generated >= left) { finish = "length"; stop_now = true; }
                         pending = t;
@@ -806,9 +812,11 @@ int main(int argc, char** argv) {
                              sum_repair_ms / spec_rounds);
                 }
             } else {
+                int next_greedy = greedy_argmax;
                 for (int g = 0; g < left; ++g) {
                     if (stop_requested.load()) { finish = "stopped"; break; }
-                    int tok = sample_token(logits, st, chat_history, rng);
+                    int tok = greedy_only ? next_greedy
+                                          : sample_token(logits, st, chat_history, rng);
                     std::printf("T %d\n", tok);
                     std::fflush(stdout);
                     generated++;
@@ -820,9 +828,11 @@ int main(int argc, char** argv) {
                     GpuModelOptions o;
                     o.compute_logits = true;
                     o.trace = false;
+                    o.argmax_only = greedy_only;
                     auto res = model.forward(tok, o);
                     processed_tokens.push_back(tok);
-                    logits = std::move(res.logits);
+                    if (greedy_only) next_greedy = res.argmax_token;
+                    else logits = std::move(res.logits);
                 }
             }
             double decode_ms = now_ms() - t_gen0;

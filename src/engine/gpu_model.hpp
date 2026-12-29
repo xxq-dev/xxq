@@ -36,10 +36,12 @@ struct GpuTrace {
 struct GpuModelOptions {
     bool trace = false;
     bool compute_logits = true;
+    bool argmax_only = false;  // greedy sampling: return argmax token instead of vocab logits
 };
 struct GpuModelResult {
     std::vector<float> logits;
     std::vector<int64_t> logits_rows;  // empty => full vocab
+    int32_t argmax_token = -1;
     GpuTrace trace;
 };
 struct SpecRoundOutput {
@@ -309,6 +311,11 @@ private:
     // Decode decode-phase batched host prefetch staging (K<=8 selected experts per layer).
     uint8_t* exp_stage_buf_ = nullptr;
     bool exp_stage_pinned_ = false;
+    // VRAM staging for per-layer RAM-resident expert H2D copies (decode); GPU reads the staged
+    // copy at VRAM bandwidth instead of streaming pointed-to host memory through the SMs.
+    uint8_t* decode_stage_dev_ = nullptr;
+    int decode_stage_slot_ = 0;
+    static constexpr int kDecodeStageSlots = 8;
     static constexpr int kExpStageSlots = 32;
     struct ExpStageEntry { int layer = -1; int expert = -1; };
     ExpStageEntry exp_stage_meta_[kExpStageSlots];
@@ -399,6 +406,19 @@ private:
     uint16_t* gather_ks_pin_ = nullptr;
     uint16_t* gather_vs_pin_ = nullptr;
     int32_t* indices_pin_ = nullptr;       // pinned int32 staging for sparse indices
+    // Selected QSA KV slab cache: one slab per QSA layer plus one rotating free slab. Each slab
+    // stores token-major q8 K/V rows + scales and the selected token indices in selection order,
+    // letting the next decode token reuse rows selected by the previous token without PCIe copies.
+    int8_t* qsa_cache_kq_ = nullptr;
+    int8_t* qsa_cache_vq_ = nullptr;
+    uint16_t* qsa_cache_ks_ = nullptr;
+    uint16_t* qsa_cache_vs_ = nullptr;
+    int32_t* qsa_cache_idx_ = nullptr;
+    size_t qsa_cache_slabs_ = 0;
+    size_t qsa_cache_cap_ = 0;
+    std::vector<int> qsa_layer_slab_;
+    std::vector<int> qsa_slab_n_;
+    int qsa_free_slab_ = 0;
     int32_t* ntok_dev_ = nullptr;          // 1-int device scratch for batched decode attention
     float* qsa_idx_maxnorm_ = nullptr;     // [n_qsa] running max pooled key norm for certified TC indexer
     std::vector<int> qsa_idx_tracked_;     // blocks already folded into qsa_idx_maxnorm_
@@ -527,6 +547,9 @@ private:
     void sync_expert_copies();
     void finish_expert_copies(int layer_idx);
     uint8_t* decode_expert_ptr(int layer, int expert);
+    void staged_expert_used(int layer, int expert);
+    float peek_ram_victim_score(int layer) const;
+    uint8_t* stage_ram_expert_vram(int layer, int expert);
     uint8_t* promote_expert_demote(int layer, int expert);
     int ram_find_victim() const;
     uint32_t peek_vram_victim_freq(int protect_layer) const;
@@ -537,6 +560,7 @@ private:
     void init_ram_cache_meta();
     void select_prefill_admit(int layer);
     void fill_hot_ram_from_prefetch(int layer, bool do_select);
+    void refresh_prefix_expert_cache();
     void gemv_exl3_ptrs(const uint16_t* tr, const uint16_t* suh, const uint16_t* svh, int kt, int nt,
                         int words16, const float* x, float* y, int round_half_out);
     void dense_gemv(const LinearWeight& w, const float* x, float* y, bool round_half_out);
@@ -590,6 +614,22 @@ private:
                        float* out);
     void gather_qsa_kv_to_device(int slot, const int32_t* tokens, int n_tokens);
     void gather_qsa_q8_kv_to_device(int slot, const int32_t* tokens, int n_tokens);
+    void qsa_kv_cache_reset();
+    int8_t* qsa_slab_kq(int slab) const {
+        return qsa_cache_kq_ + (size_t)slab * qsa_cache_cap_ * (size_t)kv_dim_;
+    }
+    int8_t* qsa_slab_vq(int slab) const {
+        return qsa_cache_vq_ + (size_t)slab * qsa_cache_cap_ * (size_t)kv_dim_;
+    }
+    uint16_t* qsa_slab_ks(int slab) const {
+        return qsa_cache_ks_ + (size_t)slab * qsa_cache_cap_ * (size_t)kv_scale_count_;
+    }
+    uint16_t* qsa_slab_vs(int slab) const {
+        return qsa_cache_vs_ + (size_t)slab * qsa_cache_cap_ * (size_t)kv_scale_count_;
+    }
+    int32_t* qsa_slab_idx(int slab) const {
+        return qsa_cache_idx_ + (size_t)slab * qsa_cache_cap_;
+    }
     size_t kv_token_bytes() const {
         return kv_q8_ ? (size_t)(2 * kv_dim_ + 4 * kv_scale_count_) : (size_t)(4 * kv_dim_);
     }
@@ -640,6 +680,8 @@ private:
     int trace_pf_bsub_ = 0;
     std::vector<float> trace_hidden_f32_;
     std::vector<uint16_t> trace_hidden_f16_;
+    float* decode_hidden_pin_ = nullptr;
+    cudaEvent_t decode_hidden_ev_ = nullptr;
 
     // Optional async CPU/AVX2 MoE expert forecaster (--forecaster / XXQ_FORECASTER).
     ExpertForecaster forecaster_;
@@ -650,6 +692,7 @@ private:
     bool fc_swap_pending_ = false;
     cudaEvent_t fc_swap_ev_ = nullptr;
     std::vector<int> fc_pin_slots_;
+
 
     // Optional DFlash2 block-diffusion speculative drafter (--dflash2 / XXQ_DFLASH2).
     DFlash2Drafter dflash2_;

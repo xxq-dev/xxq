@@ -50,7 +50,20 @@ void read_gguf_expert_record(const ModelSource& src, int layer, int expert, uint
                 el.down_tensor + idx * el.down_bytes);
 }
 void fadvise_expert_drop(const ModelSource& src, int layer, int expert) {
-    if (src.format == ModelSource::Format::Gguf) return;
+    if (src.format == ModelSource::Format::Gguf) {
+        if (layer < 0 || layer >= (int)src.gguf_expert.size() || expert < 0) return;
+        const GgufExpertLayout& el = src.gguf_expert[(size_t)layer];
+        if (el.file < 0 || el.file >= src.source_file_count()) return;
+        const int fd = src.file_fd(el.file);
+        const uint64_t idx = (uint64_t)expert;
+        (void)::posix_fadvise(fd, (off_t)(el.gate_tensor + idx * el.gate_bytes),
+                              (off_t)el.gate_bytes, POSIX_FADV_DONTNEED);
+        (void)::posix_fadvise(fd, (off_t)(el.up_tensor + idx * el.up_bytes),
+                              (off_t)el.up_bytes, POSIX_FADV_DONTNEED);
+        (void)::posix_fadvise(fd, (off_t)(el.down_tensor + idx * el.down_bytes),
+                              (off_t)el.down_bytes, POSIX_FADV_DONTNEED);
+        return;
+    }
     const ExpertBlock& blk = src.expert_block(layer, expert);
     (void)::posix_fadvise(src.file_fd(blk.file), (off_t)blk.offset, (off_t)blk.bytes,
                           POSIX_FADV_DONTNEED);
@@ -403,7 +416,10 @@ void GpuModel::load_expert_record(uint8_t* dst, int layer, int expert, bool use_
             return;
         }
     }
-    if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer) {
+    const bool pf_skipped =
+        exp_prefetch_skip_layer_ == layer && expert >= 0 &&
+        expert < (int)exp_prefetch_skip_.size() && exp_prefetch_skip_[(size_t)expert] != 0;
+    if (exp_prefetch_ready_buf_ && exp_prefetch_ready_layer_ == layer && !pf_skipped) {
         const size_t rec = expert_rec_bytes(layer);
         std::memcpy(dst, exp_prefetch_ready_buf_ + (size_t)expert * (size_t)exp_record_size_, rec);
         return;
@@ -1012,6 +1028,84 @@ void GpuModel::fill_hot_ram_from_prefetch(int layer, bool do_select) {
     }
 }
 
+// Rebuild both expert tiers from the just-finished prompt's routing counts. Used when the
+// combined tiers cannot hold every layer's experts: a cache pre-warmed on unrelated calibration
+// tokens would otherwise force every decode token to page in cold experts. Counts rank hot
+// experts per layer; the top slices go to VRAM (fastest tier) and the next slice to pinned RAM.
+void GpuModel::refresh_prefix_expert_cache() {
+    const int L = W_.cfg.num_hidden_layers;
+    const int E = W_.cfg.num_experts;
+    if (W_.source.format != ModelSource::Format::Gguf || L <= 0 || E <= 0 ||
+        prefill_counts_.size() < (size_t)L * (size_t)E || exp_stage_buf_ == nullptr ||
+        !exp_stage_pinned_ || exp_slots_ <= 0) {
+        return;
+    }
+    init_expert_cache_meta();
+    init_ram_cache_meta();
+    for (int key = 0; key < L * E; ++key) {
+        exp_freq_[(size_t)key] = prefill_counts_[(size_t)key];
+        if ((int)ram_freq_.size() > key) ram_freq_[(size_t)key] = prefill_counts_[(size_t)key];
+    }
+    if (packed_experts_) {
+        for (int l = 0; l < L; ++l) {
+            const int nv_cap = exp_layer_slots_[(size_t)l];
+            const int nr_cap = ram_slots_ > 0 && ram_pinned_
+                ? (l < (int)ram_layer_slots_.size() ? ram_layer_slots_[(size_t)l] : 0) : 0;
+            const uint32_t* counts = prefill_counts_.data() + (size_t)l * (size_t)E;
+            std::vector<int> ord((size_t)E);
+            for (int e = 0; e < E; ++e) ord[(size_t)e] = e;
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                if (counts[a] != counts[b]) return counts[a] > counts[b];
+                return a < b;
+            });
+            std::vector<int8_t> dest((size_t)E, -1);
+            int nv = std::min(nv_cap, E);
+            int nr = std::min(nr_cap, E - nv);
+            for (int i = 0; i < nv; ++i) dest[(size_t)ord[(size_t)i]] = 0;
+            for (int i = nv; i < nv + nr; ++i) dest[(size_t)ord[(size_t)i]] = 1;
+            // Read selected experts in ascending expert order so each tensor stream is sequential.
+            std::vector<int> sel;
+            sel.reserve((size_t)(nv + nr));
+            for (int e = 0; e < E; ++e)
+                if (dest[(size_t)e] >= 0) sel.push_back(e);
+            const size_t rec = expert_rec_bytes(l);
+            const int stage_cap = kExpStageSlots;
+            for (size_t mi = 0; mi < sel.size(); mi += (size_t)stage_cap) {
+                const int n = (int)std::min<size_t>((size_t)stage_cap, sel.size() - mi);
+                prefetch_experts_host_decode(l, sel.data() + mi, n);
+                for (int j = 0; j < n; ++j) {
+                    const int e = sel[mi + (size_t)j];
+                    const int key = l * E + e;
+                    const uint8_t* src = exp_stage_buf_ + (size_t)j * (size_t)exp_record_size_;
+                    if (dest[(size_t)e] == 0) {
+                        const int slot = exp_take_free(l);
+                        if (slot < 0) break;
+                        exp_slot_mapidx_[(size_t)slot] = key;
+                        exp_map_[(size_t)key] = slot;
+                        lru_push_front(slot, exp_prev_, exp_next_, exp_head_, exp_tail_);
+                        exp_loaded_++;
+                        cuda_ok(cudaMemcpyAsync(exp_slot_ptr(slot), src, rec,
+                                                cudaMemcpyHostToDevice, aux_stream_),
+                                "refresh vram expert h2d");
+                    } else if (dest[(size_t)e] == 1) {
+                        const int rslot = ram_take_free(l);
+                        if (rslot < 0) break;
+                        ram_slot_mapidx_[(size_t)rslot] = key;
+                        ram_map_[(size_t)key] = rslot;
+                        ram_protected_[(size_t)rslot] = 0;
+                        lru_push_front(rslot, ram_prev_, ram_next_, ram_head_, ram_tail_);
+                        std::memcpy(ram_slot_ptr(rslot), src, rec);
+                    }
+                }
+                cuda_ok(cudaStreamSynchronize(aux_stream_), "refresh batch sync");
+            }
+        }
+    }
+    for (int i = 0; i < kExpStageSlots; ++i) exp_stage_meta_[i] = {-1, -1};
+    exp_stage_count_ = 0;
+    sync_expert_copies();
+}
+
 void GpuModel::sync_expert_copies() {
     if (aux_stream_ && expert_copies_pending_) {
         cuda_ok(cudaStreamSynchronize(aux_stream_), "sync expert copies");
@@ -1198,25 +1292,51 @@ uint8_t* GpuModel::promote_expert_demote(int layer, int expert) {
 // tail sample (the classic scan-resistant choice).
 int GpuModel::ram_find_victim(int layer) const {
     if (ram_tail_ < 0) return -1;
+    const bool fc = forecaster_.ready();
     if (packed_experts_ && layer >= 0) {
         // Packed tiers have a dedicated slot pool per layer; scan that pool directly instead of
         // sampling the global LRU tail, which may miss the layer entirely at many layers/contexts.
-        int best_dup = -1;
-        uint32_t best_dup_f = UINT32_MAX;
-        int best = -1;
-        uint32_t best_f = UINT32_MAX;
-        for (int s = 0; s < ram_slots_; ++s) {
-            if (ram_slot_layer_[(size_t)s] != layer || ram_protected_[(size_t)s]) continue;
+        // Collect the minimum predicted future-use expert (duplicates in VRAM are dropped first).
+        const int s0 = (layer < (int)ram_layer_off_.size() - 1) ? ram_layer_off_[(size_t)layer] : 0;
+        const int s1 = (layer < (int)ram_layer_off_.size() - 1) ? ram_layer_off_[(size_t)layer + 1]
+                                                                : ram_slots_;
+        int best_dup = -1, best = -1;
+        float best_dup_s = 1e30f, best_s = 1e30f;
+        uint32_t best_dup_f = UINT32_MAX, best_f = UINT32_MAX;
+        for (int s = s0; s < s1; ++s) {
+            if (ram_protected_[(size_t)s]) continue;
             const int k = ram_slot_mapidx_[(size_t)s];
             if (k < 0) continue;
-            const uint32_t f = ram_freq_[(size_t)k];
-            if (exp_map_[(size_t)k] >= 0) {
-                if (best_dup < 0 || f < best_dup_f || (f == best_dup_f && s < best_dup)) {
-                    best_dup = s; best_dup_f = f;
+            const bool dup = exp_map_[(size_t)k] >= 0;
+            if (dup) {
+                if (!fc) {
+                    const uint32_t f = ram_freq_[(size_t)k];
+                    if (best_dup < 0 || f < best_dup_f ||
+                        (f == best_dup_f && s < best_dup)) {
+                        best_dup = s;
+                        best_dup_f = f;
+                    }
+                } else {
+                    const float sc = forecaster_.score(k);
+                    if (best_dup < 0 || sc < best_dup_s ||
+                        (sc == best_dup_s && s < best_dup)) {
+                        best_dup = s;
+                        best_dup_s = sc;
+                    }
                 }
             }
-            if (best < 0 || f < best_f || (f == best_f && s < best)) {
-                best = s; best_f = f;
+            if (!fc) {
+                const uint32_t f = ram_freq_[(size_t)k];
+                if (best < 0 || f < best_f || (f == best_f && s < best)) {
+                    best = s;
+                    best_f = f;
+                }
+            } else {
+                const float sc = forecaster_.score(k);
+                if (best < 0 || sc < best_s || (sc == best_s && s < best)) {
+                    best = s;
+                    best_s = sc;
+                }
             }
         }
         return best_dup >= 0 ? best_dup : best;
@@ -1230,10 +1350,23 @@ int GpuModel::ram_find_victim(int layer) const {
         if (exp_map_[(size_t)k] < 0) continue;
         const uint32_t f = ram_freq_[(size_t)k];
         if (best_dup < 0 || f < best_dup_f || (f == best_dup_f && s < best_dup)) {
-            best_dup = s; best_dup_f = f;
+            best_dup = s;
+            best_dup_f = f;
         }
     }
     if (best_dup >= 0) return best_dup;
+    if (fc) {
+        float best_s = 1e30f;
+        int best = -1;
+        for (int s = 0; s < ram_slots_; ++s) {
+            if (ram_protected_[(size_t)s]) continue;
+            const int k = ram_slot_mapidx_[(size_t)s];
+            if (k < 0) continue;
+            const float sc = forecaster_.score(k);
+            if (best < 0 || sc < best_s || (sc == best_s && s < best)) { best = s; best_s = sc; }
+        }
+        if (best >= 0) return best;
+    }
     constexpr int kSample = 48;
     int best = -1;
     uint32_t best_f = UINT32_MAX;
@@ -1426,6 +1559,53 @@ uint8_t* GpuModel::decode_expert_ptr(int layer, int expert) {
     }
     exp_load_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count();
     return rbuf;
+}
+
+float GpuModel::peek_ram_victim_score(int layer) const {
+    if (!forecaster_.ready() || !packed_experts_ || layer < 0 ||
+        layer + 1 >= (int)ram_layer_off_.size())
+        return -1e30f;
+    const int s0 = ram_layer_off_[(size_t)layer];
+    const int s1 = ram_layer_off_[(size_t)layer + 1];
+    float best = 1e30f;
+    for (int s = s0; s < s1; ++s) {
+        if (ram_protected_[(size_t)s]) continue;
+        const int k = ram_slot_mapidx_[(size_t)s];
+        if (k < 0) continue;
+        const float sc = forecaster_.score(k);
+        if (sc < best) best = sc;
+    }
+    return best < 1e29f ? best : 1e30f;
+}
+
+uint8_t* GpuModel::stage_ram_expert_vram(int layer, int expert) {
+    if (!decode_stage_dev_ || !aux_stream_ || decode_stage_slot_ >= kDecodeStageSlots) return nullptr;
+    const int E = W_.cfg.num_experts;
+    const int midx = layer * E + expert;
+    if (midx < 0 || midx >= (int)ram_map_.size()) return nullptr;
+    const int rslot = ram_map_[(size_t)midx];
+    if (rslot < 0) return nullptr;
+    const size_t rec = expert_rec_bytes(layer);
+    uint8_t* dst = decode_stage_dev_ +
+                   (size_t)decode_stage_slot_++ * (size_t)exp_record_size_;
+    cuda_ok(cudaMemcpyAsync(dst, ram_slot_ptr(rslot), rec, cudaMemcpyHostToDevice, aux_stream_),
+            "decode RAM expert stage H2D");
+    expert_copies_pending_ = true;
+    return dst;
+}
+
+void GpuModel::staged_expert_used(int layer, int expert) {
+    const int E = W_.cfg.num_experts;
+    const int midx = layer * E + expert;
+    tick_freq();
+    auto bump = [&](std::vector<uint32_t>& f) {
+        const uint32_t old = f[(size_t)midx];
+        if (old < UINT32_MAX - 8u) f[(size_t)midx] = old + 8u; else f[(size_t)midx] = UINT32_MAX;
+    };
+    bump(exp_freq_);
+    if ((int)ram_freq_.size() > midx) bump(ram_freq_);
+    exp_misses_++;
+    ram_misses_++;
 }
 
 uint8_t* GpuModel::expert_slot_base(int layer, int expert) {

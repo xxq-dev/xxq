@@ -374,6 +374,45 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
         cuda_ok(cudaHostAlloc(&indices_pin_, (size_t)gather_cap_tokens_ * sizeof(int32_t),
                               cudaHostAllocDefault), "cudaHostAlloc indices");
     }
+    if (kv_q8_ && n_qsa_ > 0) {
+        const size_t slabs = (size_t)n_qsa_ + 1;
+        const size_t cap = (size_t)gather_cap_tokens_;
+        const size_t kbytes = slabs * cap * (size_t)kv_dim_;
+        const size_t sbytes = slabs * cap * (size_t)kv_scale_count_ * sizeof(uint16_t);
+        bool ok = true;
+        ok &= cudaMalloc(&qsa_cache_kq_, kbytes) == cudaSuccess;
+        if (!ok) (void)cudaGetLastError();
+        ok &= cudaMalloc(&qsa_cache_vq_, kbytes) == cudaSuccess;
+        if (!ok) (void)cudaGetLastError();
+        ok &= cudaMalloc(&qsa_cache_ks_, sbytes) == cudaSuccess;
+        if (!ok) (void)cudaGetLastError();
+        ok &= cudaMalloc(&qsa_cache_vs_, sbytes) == cudaSuccess;
+        if (!ok) (void)cudaGetLastError();
+        ok &= cudaMalloc(&qsa_cache_idx_, slabs * cap * sizeof(int32_t)) == cudaSuccess;
+        if (!ok) (void)cudaGetLastError();
+        if (ok) {
+            qsa_cache_slabs_ = slabs;
+            qsa_cache_cap_ = cap;
+            vram_bytes_ += kbytes * 2 + sbytes * 2 + slabs * cap * sizeof(int32_t);
+            qsa_layer_slab_.resize((size_t)n_qsa_);
+            qsa_slab_n_.assign(slabs, 0);
+            qsa_free_slab_ = n_qsa_;
+            for (int i = 0; i < n_qsa_; ++i) qsa_layer_slab_[(size_t)i] = i;
+            log_info("QSA selected-KV cache: %d slabs x %zu tokens (%.1f MiB VRAM)", (int)slabs, cap,
+                     (double)(kbytes * 2 + sbytes * 2 + slabs * cap * sizeof(int32_t)) /
+                         (1024.0 * 1024.0));
+        } else {
+            if (qsa_cache_kq_) cudaFree(qsa_cache_kq_);
+            if (qsa_cache_vq_) cudaFree(qsa_cache_vq_);
+            if (qsa_cache_ks_) cudaFree(qsa_cache_ks_);
+            if (qsa_cache_vs_) cudaFree(qsa_cache_vs_);
+            if (qsa_cache_idx_) cudaFree(qsa_cache_idx_);
+            qsa_cache_kq_ = qsa_cache_vq_ = nullptr;
+            qsa_cache_ks_ = qsa_cache_vs_ = nullptr;
+            qsa_cache_idx_ = nullptr;
+            qsa_cache_slabs_ = qsa_cache_cap_ = 0;
+        }
+    }
 
     exp_record_size_ = W_.source.expert_record_size;
     if (exp_record_size_ == 0) throw std::runtime_error("expert record size missing");
@@ -455,7 +494,7 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
             const size_t total_ram = read_mem_total_bytes();
             const size_t kv_ram = kv_.memory_bytes() + (mtp_spec_ ? mtp_kv_bytes_ : 0) +
                                   (dflash2_.loaded() ? dflash2_.host_bytes() : 0);
-            const size_t cap = total_ram ? (total_ram * 65u / 100u) : 0;
+            const size_t cap = total_ram ? (total_ram * 68u / 100u) : 0;
             const size_t kRamReserve = 1ull << 30;
             const size_t avail_cap = (avail > kRamReserve) ? avail - kRamReserve : 0;
             const size_t total_budget = total_ram ? std::min(cap, avail_cap) : avail_cap;
@@ -594,7 +633,7 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
                 const size_t total_ram = read_mem_total_bytes();
                 const size_t kv_ram = kv_.memory_bytes() + (mtp_spec_ ? mtp_kv_bytes_ : 0) +
                                       (dflash2_.loaded() ? dflash2_.host_bytes() : 0);
-                const size_t cap = total_ram ? (total_ram * 65u / 100u) : 0;
+                const size_t cap = total_ram ? (total_ram * 68u / 100u) : 0;
                 const size_t kRamReserve = 1ull << 30;
                 const size_t avail_cap = (avail > kRamReserve) ? avail - kRamReserve : 0;
                 const size_t total_budget = total_ram ? std::min(cap, avail_cap) : avail_cap;
@@ -705,6 +744,15 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
                 exp_stage_buf_ = reinterpret_cast<uint8_t*>(q);
         }
     }
+    if (packed_experts_ && exp_record_size_ > 0) {
+        const size_t dsb = (size_t)kDecodeStageSlots * (size_t)exp_record_size_;
+        if (cudaMalloc(&decode_stage_dev_, dsb) == cudaSuccess) {
+            vram_bytes_ += dsb;
+        } else {
+            (void)cudaGetLastError();
+            decode_stage_dev_ = nullptr;
+        }
+    }
     pin_ring_ev_.resize(kPinRingSlots);
     for (auto& ev : pin_ring_ev_) {
         cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate pin ring");
@@ -763,6 +811,8 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
 
 GpuModel::~GpuModel() {
     forecaster_.shutdown();
+    if (decode_hidden_ev_) { cudaEventDestroy(decode_hidden_ev_); decode_hidden_ev_ = nullptr; }
+    if (decode_hidden_pin_) { cudaFreeHost(decode_hidden_pin_); decode_hidden_pin_ = nullptr; }
     if (lmhead_host_thread_.joinable()) lmhead_host_thread_.join();
     if (lmhead_host_) {
         if (lmhead_host_pinned_) cudaFreeHost(lmhead_host_);
@@ -881,6 +931,10 @@ GpuModel::~GpuModel() {
         else free(exp_stage_buf_);
         exp_stage_buf_ = nullptr;
     }
+    if (decode_stage_dev_) {
+        cudaFree(decode_stage_dev_);
+        decode_stage_dev_ = nullptr;
+    }
     if (pin_ring_) cudaFreeHost(pin_ring_);
     for (auto ev : pin_ring_ev_) if (ev) cudaEventDestroy(ev);
     if (route_kernel_ev_) cudaEventDestroy(route_kernel_ev_);
@@ -911,6 +965,11 @@ GpuModel::~GpuModel() {
     if (gather_vs_pin_) cudaFreeHost(gather_vs_pin_);
     if (indices_pin_) cudaFreeHost(indices_pin_);
     if (ntok_dev_) cudaFree(ntok_dev_);
+    if (qsa_cache_kq_) cudaFree(qsa_cache_kq_);
+    if (qsa_cache_vq_) cudaFree(qsa_cache_vq_);
+    if (qsa_cache_ks_) cudaFree(qsa_cache_ks_);
+    if (qsa_cache_vs_) cudaFree(qsa_cache_vs_);
+    if (qsa_cache_idx_) cudaFree(qsa_cache_idx_);
     if (qsa_idx_maxnorm_) cudaFree(qsa_idx_maxnorm_);
     if (pref_k_) cudaFree(pref_k_);
     if (pref_v_) cudaFree(pref_v_);
@@ -1152,6 +1211,7 @@ void GpuModel::reset() {
                      "zero mtp target hidden");
     }
     kv_.reset_session();
+    qsa_kv_cache_reset();
     if (qsa_idx_maxnorm_ && n_qsa_ > 0)
         cuda_ok(cudaMemsetAsync(qsa_idx_maxnorm_, 0, (size_t)n_qsa_ * sizeof(float), 0),
                 "reset qsa indexer maxnorm");

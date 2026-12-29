@@ -698,6 +698,16 @@ void GpuModel::ple_prepare_emb_batch(const int64_t* tokens, int m, float* emb_de
     if (ple_pf_tokens_ && tokens >= ple_pf_tokens_ &&
         tokens + (size_t)m <= ple_pf_tokens_ + (size_t)ple_pf_len_ && ple_pf_buf_) {
         const size_t rel = (size_t)(tokens - ple_pf_tokens_);
+        if (rel % 4096 == 0 && m > 12288) {
+            // The raw-row prefetch worker fills 4096-token batches; consume a large chunk in
+            // prefetched tiles instead of falling back to a synchronous read of every ngram row.
+            for (int sub = 0; sub < m; sub += 4096) {
+                const int len = std::min(4096, m - sub);
+                ple_prepare_emb_batch(tokens + sub, len,
+                                      emb_dev + (size_t)sub * (size_t)cfg.ple_embed_dim);
+            }
+            return;
+        }
         if (rel % 4096 == 0 && m <= 12288 && total_rows <= (int)ple_ident_map_rows_) {
             const int bi = (int)(rel / 4096);
             const int last_bi = (int)((rel + (size_t)m - 1) / 4096);
@@ -1698,6 +1708,17 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
     double p_t2 = pnow(); p_load += p_t2 - p_load_start;
     std::thread hot_copy_thread;
     if (W_.source.format == ModelSource::Format::Gguf) {
+        const GgufExpertLayout& el = W_.source.gguf_expert.at((size_t)layer_idx);
+        const bool use_fused_quant =
+            cuda::quant_gemm_type_supported(el.gate_type) &&
+            cuda::quant_gemm_type_supported(el.up_type) &&
+            cuda::quant_gemm_type_supported(el.down_type) && (H % 256) == 0 &&
+            (I % 256) == 0 && (I % 32) == 0 && (H % 32) == 0;
+        const size_t rec_pf = (size_t)exp_record_size_;
+        const bool pf_ready = exp_prefetch_ready_buf_ != nullptr &&
+                              exp_prefetch_ready_layer_ == layer_idx;
+        const bool pf_mask_valid = exp_prefetch_skip_layer_ == layer_idx &&
+                                   (int)exp_prefetch_skip_.size() == E;
         if (prefill_ram_fill_ && prefill_defer_fill_ && layer_idx > 0 &&
             !prefill_admit_done_.empty() &&
             layer_idx < W_.cfg.num_hidden_layers &&
@@ -1722,12 +1743,26 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
                 return prefill_ram_fill_ && key >= 0 && key < (int)prefill_admit_.size() &&
                        prefill_admit_[(size_t)key] != 0;
             };
+            // Only reserve experts that fit in the current free slots of each tier. Counting
+            // room up front prevents over-filling a layer past its free slots (which would make
+            // prefill_expert_ptr evict an expert already staged for this same layer and leave
+            // stale pointers in exp_ptr).
+            const int li = packed_experts_ ? layer_idx : 0;
+            int vram_room = (li >= 0 && li < (int)exp_free_layers_.size())
+                                ? (int)exp_free_layers_[(size_t)li].size() : 0;
+            int ram_room = (ram_slots_ > 0 && ram_pinned_ && li >= 0 &&
+                            li < (int)ram_free_layers_.size())
+                               ? (int)ram_free_layers_[(size_t)li].size() : 0;
             std::vector<int32_t> to_cache;
-            to_cache.reserve((size_t)E);
+            to_cache.reserve((size_t)(vram_room + ram_room));
             for (int e : missing) {
-                const bool can_ram = admit_flag(e) && ram_layer_has_free(layer_idx);
-                const bool can_vram = !can_ram && exp_layer_has_free(layer_idx);
-                if (can_ram || can_vram) to_cache.push_back(e);
+                if (admit_flag(e) && ram_room > 0) {
+                    to_cache.push_back(e);
+                    ram_room--;
+                } else if (vram_room > 0) {
+                    to_cache.push_back(e);
+                    vram_room--;
+                }
             }
             size_t mi = 0;
             while (mi < to_cache.size()) {
@@ -1743,20 +1778,21 @@ void GpuModel::moe_layer_prefill(const LayerWeights& lw, int layer_idx, const fl
             for (int e = 0; e < E; ++e) {
                 if (cnt[(size_t)e] == 0 || exp_ptr[(size_t)e]) continue;
                 const int key = layer_idx * E + e;
-                if (exp_map_[(size_t)key] >= 0 || ram_map_[(size_t)key] >= 0)
+                if (exp_map_[(size_t)key] >= 0 || ram_map_[(size_t)key] >= 0) {
                     exp_ptr[(size_t)e] = prefill_expert_ptr(layer_idx, e, false);
+                } else if (pf_ready && use_fused_quant && pf_mask_valid &&
+                           exp_prefetch_skip_[(size_t)e] == 0) {
+                    // Missing expert already staged in the pinned layer prefetch buffer: feed it
+                    // through the async host->device group staging path instead of a disk read.
+                    exp_ptr[(size_t)e] =
+                        exp_prefetch_ready_buf_ + (size_t)e * rec_pf;
+                }
             }
             sync_expert_copies();
             double p_t2b = pnow(); p_load += p_t2b - p_t2; p_t2 = p_t2b;
         }
-        const GgufExpertLayout& el = W_.source.gguf_expert.at((size_t)layer_idx);
         static_assert(sizeof(cuda::F16QuantGemmTask) == sizeof(cuda::F16GemmTask),
                       "task ring buffer is shared between fused and dequant prefill paths");
-        const bool use_fused_quant =
-            cuda::quant_gemm_type_supported(el.gate_type) &&
-            cuda::quant_gemm_type_supported(el.up_type) &&
-            cuda::quant_gemm_type_supported(el.down_type) && (H % 256) == 0 &&
-            (I % 256) == 0 && (I % 32) == 0 && (H % 32) == 0;
         // Streaming finalize accumulates routed expert outputs per token as each expert group
         // completes, so no [m*K][H] FP32 activation buffer is needed (the main long-context
         // prefill arena consumer). Out_batch holds the per-token accumulator.
@@ -2647,7 +2683,17 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     constexpr int kSuperShort = 8192;  // short-path stream tile (VRAM-resident KV chunks)
     const size_t total_new = tokens.size();
     const bool prefill_start_empty = (cache_len_ == 0);
+    const size_t total_experts_all0 =
+        (size_t)cfg.num_hidden_layers * (size_t)cfg.num_experts;
+    const bool refresh_prompt_cache =
+        prefill_start_empty && W_.is_gguf && tokens.size() >= (size_t)cfg.num_experts &&
+        ((size_t)exp_slots_ + (size_t)ram_slots_ < total_experts_all0);
     prefill_track_counts_ = prefill_start_empty;
+    if (refresh_prompt_cache) {
+        if (prefill_counts_.size() < total_experts_all0)
+            prefill_counts_.assign(total_experts_all0, 0u);
+        std::fill(prefill_counts_.begin(), prefill_counts_.end(), 0u);
+    }
     prefill_defer_fill_ = false;
     // Once the pinned RAM expert cache has been filled (e.g. by startup warmup), keep its
     // hot set stable across prompts instead of re-admitting and evicting records each prefill.
@@ -2660,7 +2706,6 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     }
     // Worst-case dense projection scratch allocated by dense_gemv_rows' TC conversion path for
     // the attention phase (GDN/QSA projections) and the MoE phase (gate/shared expert).
-    const bool gguf_dense = W_.is_gguf;
     size_t attn_proj_we = 0, attn_proj_nin = 0, moe_proj_we = 0, moe_proj_nin = 0;
     size_t qsa_out_we = 0, qsa_out_nin = 0, gdn_cache_floats = 0;
     size_t shared_cache_floats = 0;
@@ -2853,8 +2898,14 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     const bool ple_raw_pf = true;      // io_uring raw-row prefetch overlaps PLE lookups with layer compute
     const bool will_long_ctx = cross_mirror;
     const bool prefetch_double_static = false;  // low-RAM default: one layer staging buffer
-    const bool layer_prefetch =
-        will_long_ctx && !packed_experts_ && cfg.num_experts > 0 && exp_record_size_ > 0;
+    const size_t total_experts_all =
+        (size_t)cfg.num_hidden_layers * (size_t)cfg.num_experts;
+    const bool cache_cant_cover_all =
+        (size_t)exp_slots_ + (size_t)ram_slots_ < total_experts_all;
+    const bool layer_prefetch = will_long_ctx && cfg.num_experts > 0 && exp_record_size_ > 0 &&
+                                (!packed_experts_ || cache_cant_cover_all);
+    const bool gguf_layer_prefetch =
+        layer_prefetch && W_.source.format == ModelSource::Format::Gguf;
     if (layer_prefetch && !exp_prefetch_buf_) {
         const size_t pbytes = (size_t)cfg.num_experts * (size_t)exp_record_size_;
         void* pbuf = nullptr;
@@ -2897,18 +2948,22 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
             dst = exp_prefetch_buf2_;
         exp_prefetch_dst_buf_ = dst;
         exp_prefetch_target_ = layer;
-        // Snapshot which experts are already resident in the pinned RAM cache: their file pages
-        // may have been dropped, so the prefetch thread skips them and the layer preload copies
-        // them straight from pinned RAM to VRAM.
+        // Snapshot experts already resident in VRAM or the pinned RAM cache: their file pages
+        // may have been dropped, so the prefetch thread skips them and the layer preload uses
+        // the resident copy / pinned RAM directly.
         exp_prefetch_skip_layer_ = -1;
-        if (W_.source.format == ModelSource::Format::Gguf && ram_pinned_ && ram_slots_ > 0 &&
-            layer >= 0 && layer < cfg.num_hidden_layers) {
+        if (W_.source.format == ModelSource::Format::Gguf &&
+            layer >= 0 && layer < cfg.num_hidden_layers &&
+            ((ram_pinned_ && ram_slots_ > 0) || exp_slots_ > 0)) {
             const int E = cfg.num_experts;
             exp_prefetch_skip_.assign((size_t)E, 0);
             for (int e = 0; e < E; ++e) {
                 const int key = layer * E + e;
-                if (key >= 0 && key < (int)ram_map_.size() && ram_map_[(size_t)key] >= 0)
-                    exp_prefetch_skip_[(size_t)e] = 1;
+                const bool in_ram = key >= 0 && key < (int)ram_map_.size() &&
+                                    ram_map_[(size_t)key] >= 0;
+                const bool in_vram = key >= 0 && key < (int)exp_map_.size() &&
+                                     exp_map_[(size_t)key] >= 0;
+                if (in_ram || in_vram) exp_prefetch_skip_[(size_t)e] = 1;
             }
             exp_prefetch_skip_layer_ = layer;
         }
@@ -2944,6 +2999,17 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         exp_prefetch_target_ = -1;
         exp_prefetch_error_.clear();
         exp_prefetch_dst_buf_ = nullptr;
+        exp_prefetch_skip_layer_ = -1;
+        // The layer prefetch buffer is only needed while a streaming prefill is running; release
+        // its pinned host memory so decode can use it as page cache.
+        if (exp_prefetch_buf_) {
+            if (exp_prefetch_pinned_) cudaFreeHost(exp_prefetch_buf_);
+            else free(exp_prefetch_buf_);
+            exp_prefetch_buf_ = nullptr;
+            exp_prefetch_pinned_ = false;
+        }
+        if (exp_prefetch_buf2_) { cudaFreeHost(exp_prefetch_buf2_); exp_prefetch_buf2_ = nullptr; }
+        if (exp_prefetch_bounce_) { free(exp_prefetch_bounce_); exp_prefetch_bounce_ = nullptr; }
     };
     // Top-down prefill planner: derive the streaming chunk size from the VRAM available after
     // reserving layer KV staging, activation arena, and a safety margin. No context threshold is
@@ -2951,6 +3017,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     const bool long_only = (cache_len_ == 0 && total_new > (size_t)gpu_kv_cap_);
     size_t super_long = total_new;
     const int saved_exp_slots = exp_slots_;
+    const size_t saved_exp_cache_bytes = exp_cache_bytes_;
     bool shrunk_experts = false;
     if (cross_mirror) {
         size_t free_b = 0, total_b = 0;
@@ -2968,9 +3035,14 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         release_lmhead_vram();
         release_gpu_kv_mirror();
         cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill plan freed");
-        if (!packed_experts_ && need_pref > free_b && exp_slots_ > (int)cfg.num_experts) {
-            // Streaming needs one full expert layer staged at a time; the rest of VRAM buys a
-            // larger superchunk (fewer full weight sweeps) and is restored after prefill.
+        // Streaming prefill sweeps all layer experts once per superchunk. When activation
+        // buffering (not expert residency) limits the superchunk, trading expert-cache VRAM for a
+        // larger superchunk cuts disk/H2D weight sweeps far more than the cache loss costs; the
+        // cache is restored after prefill. Packed (GGUF) caches are resized to one layer's worth.
+        const bool pack_resize = packed_experts_ && exp_slots_ > (int)cfg.num_experts &&
+                                 cache_cant_cover_all && total_new > (size_t)cfg.num_experts;
+        if ((pack_resize || (!packed_experts_ && need_pref > free_b)) &&
+            exp_slots_ > (int)cfg.num_experts) {
             resize_expert_cache(cfg.num_experts);
             shrunk_experts = true;
             cuda_ok(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo prefill plan 2");
@@ -3113,6 +3185,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         start_ple_prefetch_chunk(tokens.data() + o, len, id0, id1);
     };
     bool ple_pf_started = false;
+    bool gguf_pf_event_valid = false;
     bool pf_moe_pending = false;
     float* pf_pending_post = nullptr;
     float* pf_pending_y = nullptr;
@@ -3243,7 +3316,11 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                          (long long)pos_chunk0, S, long_ctx ? 1 : 0, el);
             std::fflush(stderr);
         }
-        if (layer_prefetch) launch_prefetch(0, nullptr);
+        if (layer_prefetch) {
+            launch_prefetch(0, (gguf_layer_prefetch && gguf_pf_event_valid)
+                                   ? exp_prefetch_buf_ev_
+                                   : nullptr);
+        }
         arena_used_ = 0;
         float* streams = alloc_f32((size_t)S * H_ * D_);
         const int persist_end = (int)arena_used_;
@@ -3377,7 +3454,7 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                     prefetch_ple_pages(tokens.data() + off, S, pf_id0, pf_id1);
                 });
             }
-            if (layer_prefetch) {
+            if (layer_prefetch && !gguf_layer_prefetch) {
                 double pw0 = pnow();
                 wait_prefetch_for(i);
                 double pw1 = pnow();
@@ -3603,9 +3680,21 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
                 const bool defer_moe =
                     can_defer_moe && (i + 1 < cfg.num_hidden_layers) &&
                     !(W_.has_ple && cfg.ple_before_layer(i + 1));
+                if (gguf_layer_prefetch) {
+                    double pw0 = pnow();
+                    wait_prefetch_for(i);
+                    tp_prefwait += pnow() - pw0;
+                }
                 moe_layer_prefill(lw, i, mixed2_all, batch_tokens, mlp_out_all,
                                   defer_moe ? nullptr : batch_streams,
                                   defer_moe ? nullptr : post2_all);
+                if (gguf_layer_prefetch && exp_prefetch_buf_ev_) {
+                    cuda_ok(cudaEventRecord(exp_prefetch_buf_ev_, aux_stream_),
+                            "record gguf prefetch buf event");
+                    gguf_pf_event_valid = true;
+                    if (i + 1 < cfg.num_hidden_layers)
+                        launch_prefetch(i + 1, exp_prefetch_buf_ev_);
+                }
                 if (defer_moe) {
                     pf_moe_pending = true;
                     pf_pending_post = post2_all;
@@ -3804,29 +3893,67 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
     if (layer_prefetch) cleanup_prefetch();
     if (!lmhead_dev_ && cache_len_ >= 0) reload_lmhead_vram();
     if (shrunk_experts) {
-        int target_slots = saved_exp_slots;
-        if (mirror_released_ && mirror_freed_bytes_ > (32ull << 20)) {
-            const int extra = (int)((mirror_freed_bytes_ - (32ull << 20)) /
-                                    (size_t)exp_record_size_);
-            const int max_keys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
-            target_slots = std::min(max_keys, saved_exp_slots + extra);
-        }
-        // Clamp target_slots to what actually fits after lm_head and prefetch cleanup.
+        const int max_keys = W_.cfg.num_hidden_layers * W_.cfg.num_experts;
+        int target_slots = std::min(max_keys, saved_exp_slots);
+        // After a streaming prefill the prefetch staging buffer is freed and the GPU KV mirror
+        // stays released for host-mapped KV; all remaining VRAM can serve the decode expert cache.
+        // Keep headroom for lm_head and for restoring the mirror if a later short request needs it.
         size_t free_b = 0, total_b = 0;
         if (exp_record_size_ > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const size_t old_bytes = (size_t)exp_slots_ * (size_t)exp_record_size_;
+            const size_t old_bytes = exp_cache_bytes_;
             const size_t avail = free_b + old_bytes;
-            const size_t reserve = 64ull << 20;
-            const int fit_slots = avail > reserve
-                ? (int)((avail - reserve) / (size_t)exp_record_size_) : 256;
-            target_slots = std::max(exp_slots_, std::min(target_slots, fit_slots));
+            size_t reserve = 64ull << 20;
+            if (mirror_released_ && mirror_freed_bytes_ > reserve) reserve = mirror_freed_bytes_;
+            size_t target_bytes = saved_exp_slots * (size_t)exp_record_size_;
+            if (packed_experts_) target_bytes = saved_exp_cache_bytes;
+            if (avail > reserve && avail - reserve > target_bytes) target_bytes = avail - reserve;
+            target_slots = (int)std::min<size_t>((size_t)max_keys,
+                                                 target_bytes / (size_t)exp_record_size_);
         }
         if (target_slots > exp_slots_) {
-            resize_expert_cache(target_slots);
-            warm_vram_from_ram();
+            while (target_slots > exp_slots_) {
+                try {
+                    resize_expert_cache(target_slots);
+                    break;
+                } catch (const std::exception&) {
+                    if (target_slots - exp_slots_ <= 32) {
+                        target_slots = exp_slots_;
+                        break;
+                    }
+                    const int step = std::max(32, (target_slots - exp_slots_) / 8);
+                    target_slots = std::max(exp_slots_, target_slots - step);
+                }
+            }
+            if (refresh_prompt_cache) {
+                refresh_prefix_expert_cache();
+            } else {
+                warm_vram_from_ram();
+            }
+        }
+    }
+    if (kv_wb_pin_) {
+        cudaFreeHost(kv_wb_pin_);
+        kv_wb_pin_ = nullptr;
+        kv_wb_pin_bytes_ = 0;
+    }
+    if (qsa_load_pin_) {
+        cudaFreeHost(qsa_load_pin_);
+        qsa_load_pin_ = nullptr;
+        qsa_load_pin_bytes_ = 0;
+    }
+    for (int i = 0; i < kScatterPinSlots; ++i) {
+        if (scatter_ev_used_[i]) {
+            cudaEventSynchronize(scatter_ev_[i]);
+            scatter_ev_used_[i] = false;
+        }
+        if (scatter_pin_[i]) {
+            cudaFreeHost(scatter_pin_[i]);
+            scatter_pin_[i] = nullptr;
+            scatter_pin_bytes_[i] = 0;
         }
     }
     dedup_tiers();
+    log_info("post-prefill expert cache: %d VRAM slots, %d RAM slots", exp_slots_, ram_slots_);
     {
         // After prefill, decode expert misses use buffered reads so the OS page cache becomes a
         // third (clean, reclaimable) expert tier: repeated misses become memory reads with no SSD I/O.
