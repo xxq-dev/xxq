@@ -19,8 +19,8 @@ Qwen4-35B-A3B-GSQ-RCO-GGUF/
 ```
 
 - `mmproj-Qwen4-35B-A3B-Q8_0.gguf` is optional and not loaded by this build (GGUF models are text-only; use the EXL3 checkpoint for built-in vision).
-- `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` is optional; MTP weights are read from the main GGUF's `blk.40` layer when present.
-- The PLE (`ngram/`) GGUF is required; it is memory-mapped/read through the generic model source.
+- MTP weights are read from the main GGUF's final `blk.40` layer (`nextn_predict_layers=1`); the separate `MTP/dflash-...gguf` draft file is not loaded by this build.
+- The PLE (`ngram/`) GGUF is required; rows are read on demand through the generic model source.
 
 ## EXL3 v3
 

@@ -79,6 +79,8 @@ See the header comments in `tools/xxq_test_*.cpp` for arguments and output. KV c
 From a checkout:
 
 ```bash
+./xxq serve --model /path/to/Qwen4-35B-A3B-GSQ-RCO-GGUF
+# or
 ./xxq serve --model /path/to/Qwen4-35B-A3B-EXL3-v3-24GB
 ```
 
@@ -86,7 +88,7 @@ Jinja2 and MarkupSafe are vendored in `server/vendor/` under BSD-3-Clause licens
 
 ## Model data
 
-xxq reads original EXL3 safetensors checkpoints directly; there is no conversion or repacking step. Download `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` from Hugging Face (see the README). Supported checkpoints are listed in the README.
+xxq reads original EXL3 safetensors checkpoints and GSQ-RCO GGUF directories directly; there is no conversion or repacking step. Download links and required files are in [MODELS.md](../MODELS.md).
 
 ## Release packaging
 
