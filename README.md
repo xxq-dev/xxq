@@ -8,7 +8,7 @@ Native C++/CUDA inference engine for running Qwen4-35B-A3B on a 6 GB laptop GPU 
 
 | Model | Architecture | Modalities | Quantization | Checkpoint |
 |---|---|---|---|---|
-| [Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 35B total / 3B active MoE, 40 layers | Text | IQ3_XXS GGUF (GSQ-RCO, RCO allocation) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*.gguf` (~15 GiB) |
+| [Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 35B total / 3B active MoE, 40 layers | Text + image (separate mmproj GGUF, auto-detected when colocated) | IQ3_XXS GGUF (GSQ-RCO, RCO allocation) | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-*.gguf` (~15 GiB) |
 | [Qwen4-35B-A3B-EXL3-v3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB) | 35B total / 3B active MoE, 40 layers | Text + image (BF16 vision tower) | EXL3 v3 | `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` (~29 GiB) |
 
 <sub>See [MODELS.md](MODELS.md) for download and directory requirements.</sub>

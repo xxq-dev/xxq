@@ -25,7 +25,7 @@ From a source checkout, use `./xxq`. The server listens on `http://127.0.0.1:809
 | `--mtp [W]` | `0` (off) | Optional greedy MTP speculative draft width; accepted output is identical to greedy decode. |
 | `--dflash2 PATH` / `--draft-w N` | off | Optional DFlash2 drafter (replaces MTP). |
 | `--forecaster PATH` | off (`XXQ_FORECASTER`) | Optional XXQF1 expert-placement forecaster. |
-| `--vision` / `--no-vision` | on | Built-in vision tower (EXL3 checkpoint; `--no-vision` skips). |
+| `--vision [PATH]` / `--no-vision` | on | Enable Qwen4 vision. Without `PATH`, uses the built-in EXL3 tower or auto-detects a colocated `mmproj-*.gguf` next to a GGUF model; with `PATH`, uses that mmproj GGUF (file or directory). `--no-vision` disables image input. |
 | `--vision-max-pixels N` | `4194304` | Image pixel cap, max 16M. |
 | `--warmup` / `--no-warmup` | on | Warm expert caches with 512 calibration tokens at startup. |
 | `--log-level LEVEL` | `info` | `error`, `warn`, `info`, `debug`. |
@@ -81,7 +81,9 @@ The checkpoint MTP layer drafts tokens that are verified against the target mode
 
 ## Vision
 
-Vision is built into the EXL3 checkpoint (BF16 vision tower; no mmproj or external encoder). `--no-vision` disables image input; GGUF checkpoints are text-only. Images are accepted as OpenAI `image_url` parts (base64 data URL, `http(s)` URL, local path) or Anthropic image blocks. `--vision-max-pixels` caps input pixels (default 4M); the first image allocates the persistent vision cache (~900 MiB VRAM) and later images reuse it. Encoded embeddings and repeated prompt/image prefixes are cached by the server.
+Vision uses Qwen4's BF16 vision tower. The EXL3 checkpoint has it built in. GGUF checkpoints use the separate `mmproj-Qwen4-35B-A3B-*.gguf` projector: if it is in the same directory as the main GGUF, `--vision` auto-detects it; `--vision PATH` selects a specific projector file (or a directory containing one). `--no-vision` disables image input. Q8_0/F16/F32/BF16 projector tensors are converted to the vision tower's canonical BF16 layout on read.
+
+Images are accepted as OpenAI `image_url` parts (base64 data URL, `http(s)` URL, local path) or Anthropic image blocks. `--vision-max-pixels` caps input pixels (default 4M). When VRAM allows, the first image builds a persistent weight cache (~900 MiB VRAM); on small-VRAM setups without room for the cache, weights stream from the vision file per image. Encoded embeddings and repeated prompt/image prefixes are cached by the server.
 
 ## Direct engine mode
 

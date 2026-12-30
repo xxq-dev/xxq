@@ -2,7 +2,7 @@
 
 | Model | Checkpoint | Architecture | Modalities | Quant | Size |
 |---|---|---|---|---|---|
-| Qwen4-35B-A3B (GGUF) | [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 35B total / 3B active MoE, 40 layers | Text | IQ3_XXS GGUF (GSQ-RCO) | ~15 GiB |
+| Qwen4-35B-A3B (GGUF) | [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 35B total / 3B active MoE, 40 layers | Text + image (separate mmproj GGUF) | IQ3_XXS GGUF (GSQ-RCO) | ~15 GiB (+0.6 GiB mmproj) |
 | Qwen4-35B-A3B (EXL3) | [Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB) | 35B total / 3B active MoE, 40 layers | Text + image (built-in BF16 vision tower) | EXL3 v3 | ~29 GiB |
 
 Both checkpoints are loaded in place; no conversion, repacking or re-quantization.
@@ -14,11 +14,12 @@ Download the GGUF files from the model repository into a directory with this lay
 ```text
 Qwen4-35B-A3B-GSQ-RCO-GGUF/
   Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf   # main weights (qwen4exp)
+  mmproj-Qwen4-35B-A3B-Q8_0.gguf                     # optional vision projector (Qwen4 mmproj GGUF)
   ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf                # PLE n-gram table
   tokenizer/                                          # tokenizer.json, vocab/merges, chat_template.jinja
 ```
 
-- `mmproj-Qwen4-35B-A3B-Q8_0.gguf` is optional and not loaded by this build (GGUF models are text-only; use the EXL3 checkpoint for built-in vision).
+- The Qwen4 `mmproj-*.gguf` vision projector is optional. If it sits next to the main GGUF, `--vision` auto-detects it; pass `--vision PATH` to use a projector elsewhere, or `--no-vision` to disable image input. Use `--vision` for the EXL3 checkpoint's built-in vision tower.
 - MTP weights are read from the main GGUF's final `blk.40` layer (`nextn_predict_layers=1`); the separate `MTP/dflash-...gguf` draft file is not loaded by this build.
 - The PLE (`ngram/`) GGUF is required; rows are read on demand through the generic model source.
 
