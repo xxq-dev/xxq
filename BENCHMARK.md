@@ -37,6 +37,23 @@ python3 benchmark/bench.py \
 
 The 512k row is from revision `5a58ca7`; the 4k–200k rows above were not re-run after that revision. The 512k run used the published v4 forecaster checkpoint at the same model path, auto caches (2,292 VRAM / 4,396 RAM slots), `--mtp 0`, greedy.
 
+## Settings matrix (200k–512k, coding)
+
+Fresh runs at revision `1665760` (same model/caches/GPU, one measured request per context, `max_tokens=192`, greedy, `--no-vision`). Prefill / decode in tok/s; the last column is VRAM expert-cache hit rate at 200k / 300k / 512k.
+
+| Setting | 200k prefill / decode | 300k prefill / decode | 512k prefill / decode | VRAM hit |
+|---|---:|---:|---:|---:|
+| no forecaster | 1507 / **24.9** | 1566 / **23.3** | 1579 / **19.6** | 66.3 / 65.8 / 63.3% |
+| **forecaster** | 1492 / **39.6** | 1558 / **35.7** | 1568 / **29.1** | **87.4 / 87.3 / 87.4%** |
+| MTP 1 | 1489 / 21.6 | 1532 / 19.7 | 1555 / 13.2 | 58.9 / 55.2 / 58.9% |
+| MTP 1 + forecaster | 1477 / 29.5 | 1543 / 23.9 | 1546 / 20.7 | 79.2 / 70.4 / 81.4% |
+| DFlash2 (default adaptive width) | 1509 / 11.0 | 1567 / 9.8 | 1561 / 9.9 | 74.9 / 73.5 / 76.3% |
+| DFlash2 + forecaster | 1525 / 15.4 | 1590 / 14.6 | 1547 / 12.3 | 85.5 / 86.4 / 88.2% |
+
+- **Forecaster is the dominant win**: +59% / +53% / +49% decode at 200k / 300k / 512k versus off, raising VRAM expert hits from ~63–66% to ~87% and cutting RAM misses (e.g. 512k 4,488 → 1,473).
+- **Speculation is slower on this GGUF setup**: MTP1 still has 54–67% draft acceptance and DFlash2 52–66%, but each verify batch multiplies expert work/misses and spec buffers shrink VRAM/RAM cache slots (512k startup: 2,259 VRAM / 4,513 RAM baseline and forecaster vs 2,152 / 3,650 MTP1 and 1,736 / 4,289 DFlash2). With forecaster, decode falls 39.6 → 29.5 (MTP1) / 15.4 (DFlash2) at 200k, 35.7 → 23.9 / 14.6 at 300k, and 29.1 → 20.7 / 12.3 at 512k. Prefill is essentially unchanged across all combinations.
+- The earlier full two-domain run with forecaster (`0eaa38b`) showed the same forecaster advantage in prose: 200k 39.7, 300k 36.3, 512k 29.0 decode tok/s. The settings matrix itself was run on coding only.
+
 ## Notes
 
 - Each `Max ctx` row is a fresh server with that exact `--max-context`; VRAM/RAM slot counts are from the engine log. Smaller contexts leave more room for the activation arena and therefore larger prefill chunks: the planner derives chunk sizes from actual free VRAM after KV/workspace reservations rather than a context threshold.
@@ -45,5 +62,5 @@ The 512k row is from revision `5a58ca7`; the 4k–200k rows above were not re-ru
 - `5a58ca7` also speeds up the decode path used by smaller contexts (bit-exact codec loads, staged experts, prompt-count cache refresh, greedy argmax-only path), but the 512k row is the verified long-context result for this revision.
 - The 2k prefill / 40+ decode stretch targets were not reached. Dense FP16 TC GEMM is already ~90% of the RTX 4050 FP32-accumulate tensor-core ceiling (~25.6 TFLOPS), and fused quant expert GEMM is ~19.3 TFLOPS (75%); decode at 200k remains bounded by VRAM capacity/SSD misses (2.75k VRAM + 6.19k RAM expert slots).
 - `coding` corpora are unique source text at every length (`unique_ratio=1.00`); `prose` wraps beyond ~119k unique repo-doc tokens (see `benchmark/README.md`).
-- Decode is non-speculative (`--mtp 0`): on GGUF, MTP verification currently costs more than accepted drafts save. MTP remains available as an opt-in (`--mtp 1`) with greedy token equality verified separately (`xxq-test-mtp-spec`: tokens_same=1, 4/4 accepted drafts, but 14.9 vs 20.2 tok/s on the small check).
+- Decode is non-speculative (`--mtp 0`): on GGUF, MTP and DFlash2 verification cost more than accepted drafts save at 200k–512k (see settings matrix). MTP remains available as an opt-in with greedy token equality verified (`xxq-test-mtp-spec`: tokens_same=1; 4k DFlash2 greedy parity also verified at `1665760`).
 - Quality validation is separate from this speed table: see `CHANGELOG.md` and `docs/BUILD.md` for the GGML codec/GEMV/fused-GEMM/grouped-MoE/HC parity tests, prefill-vs-token-loop checks, independent llama.cpp reference comparison, MTP token-equality checks, and forecaster parity/validation.
