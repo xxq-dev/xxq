@@ -88,7 +88,7 @@ Jinja2 and MarkupSafe are vendored in `server/vendor/` under BSD-3-Clause licens
 
 ## Model data
 
-xxq reads original EXL3 safetensors checkpoints and GSQ-RCO GGUF directories directly; there is no conversion or repacking step. Download links and required files are in the [Models table](../README.md#models).
+xxq reads original EXL3 safetensors checkpoints and GSQ-RCO GGUF directories directly; there is no conversion or repacking step. Download links are in the [Models table](../README.md#models); required files are listed in [docs/USAGE.md](USAGE.md).
 
 ## Release packaging
 

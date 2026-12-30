@@ -24,7 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Engine refactor**: monolithic `gpu_model.cpp` split into core/decode/prefill/dense/experts/spec/vision modules with a typed `EngineOptions` surface and generic `ModelSource`/`ModelWeights` views for EXL3 v3 and GGUF.
 - **Runtime defaults**: MTP speculation is opt-in (`--mtp 0` default); optional `--kv-fp16` exposed by launcher; EXL3 auto cache reserve raised for workspace safety.
-- **Docs**: README, MODELS, USAGE, BUILD rewritten for both checkpoints, forecaster, and current options.
+- **Docs**: model catalog consolidated into README (MODELS.md removed); USAGE and BUILD updated; BENCHMARK rewritten for 256k/512k with vision on/off.
 
 ### Fixed
 - **DFlash2 greedy verify argmax buffer overrun (`1665760`)**: single-token greedy decode allocated a 1-row argmax output/scratch pair, and lazy verify-buffer setup only checked the scratch pointer, so DFlash2 verify batches (`draft_w+1` rows) overran it and failed with `fatal: verify argmax d2h: invalid argument`. Added a capacity-aware shared argmax buffer helper used by decode/MTP/verify, and allocate/account DFlash2 verify buffers at startup; 4k DFlash2 greedy content + reasoning match non-spec exactly. Other tests remain `tokens_same=1`, ggml 118/118, ggml-gpu 116/116, gpu-ops Pass, prefill150 Pass.

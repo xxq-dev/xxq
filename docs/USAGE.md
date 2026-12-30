@@ -7,7 +7,13 @@ xxq serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF
 xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB
 ```
 
-From a source checkout, use `./xxq`. The server listens on `http://127.0.0.1:8097` (API base `http://127.0.0.1:8097/v1`, chat page `/`). `--model` is optional when `XXQ_MODEL` is set or a supported checkpoint is in the current directory or `~/models/<name>`. See the [Models table](../README.md#models) for downloads and the required directory layout. Tokenizer caches are built on first launch under `~/.cache/xxq/` (`$XDG_CACHE_HOME/xxq`).
+From a source checkout, use `./xxq`. The server listens on `http://127.0.0.1:8097` (API base `http://127.0.0.1:8097/v1`, chat page `/`). `--model` is optional when `XXQ_MODEL` is set or a supported checkpoint is in the current directory or `~/models/<name>`. Download links are in the [Models table](../README.md#models).
+
+Checkpoint layout:
+- **GGUF:** main `*.gguf` (qwen4exp), `ngram/*.gguf` Q8_0 PLE table, `tokenizer/`; optional colocated `mmproj-*.gguf`.
+- **EXL3:** `config.json`, safetensors shards + index, `ngram_embedding.safetensors`, `tokenizer.json`.
+
+Tokenizer caches are built on first launch under `~/.cache/xxq/` (`$XDG_CACHE_HOME/xxq`).
 
 ### Server options
 
