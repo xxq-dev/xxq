@@ -231,7 +231,7 @@ static void print_usage(const char* argv0) {
         "\n"
         "options:\n"
         "  --model DIR          Qwen4-35B-A3B EXL3 checkpoint or GSQ-RCO GGUF directory\n"
-        "  --max-context N      context capacity in tokens (default 200000)\n"
+        "  --max-context N      context capacity in tokens (default 256000)\n"
         "  --experts N          VRAM expert cache slots, 0 = auto (default 0)\n"
         "  --ram-experts N      pinned RAM expert cache slots, 0 = auto (default 0)\n"
         "  --kv-file PATH       deprecated (ignored; xxq uses RAM KV only)\n"

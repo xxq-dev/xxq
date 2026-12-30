@@ -23,7 +23,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **Engine refactor**: monolithic `gpu_model.cpp` split into core/decode/prefill/dense/experts/spec/vision modules with a typed `EngineOptions` surface and generic `ModelSource`/`ModelWeights` views for EXL3 v3 and GGUF.
-- **Runtime defaults**: MTP speculation is opt-in (`--mtp 0` default); optional `--kv-fp16` exposed by launcher; EXL3 auto cache reserve raised for workspace safety.
+- **Runtime defaults**: default context raised from 200K to 256K tokens; MTP speculation is opt-in (`--mtp 0` default); optional `--kv-fp16` exposed by launcher; EXL3 auto cache reserve raised for workspace safety.
 - **Docs**: README simplified to one Qwen4-35B-A3B model section with separate GSQ-RCO IQ3_XXS and EXL3 v3 24GB tables (MODELS.md removed); USAGE and BUILD updated; BENCHMARK rewritten for 256k/512k with vision on/off.
 
 ### Fixed

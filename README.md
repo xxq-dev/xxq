@@ -46,7 +46,7 @@ Native C++/CUDA inference engine for running Qwen4-35B-A3B on a 6 GB laptop GPU 
 curl -fsSL --connect-timeout 15 --max-time 120 \
   https://github.com/xxq-dev/xxq/releases/latest/download/install.sh -o install.sh && sh install.sh
 
-xxq serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF --max-context 200000
+xxq serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF
 ```
 
 From a source checkout use `./xxq`. Server default: `http://127.0.0.1:8097`. See [docs/USAGE.md](docs/USAGE.md) for model layout, forecaster, vision, MTP/DFlash2 and all options.

@@ -22,7 +22,7 @@ Tokenizer caches are built on first launch under `~/.cache/xxq/` (`$XDG_CACHE_HO
 | `--model DIR` | auto-detected | EXL3 checkpoint or GSQ-RCO GGUF directory. |
 | `--host HOST` | `127.0.0.1` | Bind address. |
 | `--port PORT` | `8097` | HTTP port. |
-| `--max-context N` | `200000` | Context capacity in tokens. |
+| `--max-context N` | `256000` | Context capacity in tokens. |
 | `--experts N` | `0` (auto) | VRAM expert cache slot budget; auto uses all safe free VRAM. |
 | `--ram-experts N` | `0` (auto) | Pinned RAM expert cache slot budget; auto uses available RAM. |
 | `--kv-file PATH` | ignored | Deprecated; RAM-only KV. |
@@ -60,7 +60,7 @@ Experts are tiered across VRAM and pinned host RAM (with the checkpoint files as
 - **Auto sizing:** VRAM budget is derived from real free VRAM after static weights/KV reservations and keeps safety headroom for workspaces and prefill. The pinned RAM cache uses up to 65% of total RAM, capped at `MemAvailable − 1 GiB`, after reserving KV and host drafter memory. Explicit positive `--experts` / `--ram-experts` override sizing.
 - **Startup warmup:** default warmup runs 512 calibration tokens (`--no-warmup` to skip); it fills hot expert slots and makes first-request cache statistics representative.
 - **Adaptive prefill planner:** the activation arena and streaming chunk size are computed top-down from the VRAM actually free after reservations; long-context prefill reserves a single-layer K/V staging buffer and splits into the largest chunks that fit, so smaller contexts continuously get larger chunks.
-- **KV:** RAM-only (no disk/mmap KV writes). Default INT8 per-token, per-KV-head, per-32-dim-block with FP16 scales; FP16 is opt-in (`--kv-fp16`). Rough KV RAM: 200K ≈ 2.1 GiB, 512K ≈ 5.4 GiB (INT8).
+- **KV:** RAM-only (no disk/mmap KV writes). Default INT8 per-token, per-KV-head, per-32-dim-block with FP16 scales; FP16 is opt-in (`--kv-fp16`). Rough KV RAM: 200K ≈ 2.1 GiB, 256K ≈ 2.6 GiB, 512K ≈ 5.4 GiB (INT8).
 
 ## Expert forecaster
 
@@ -94,7 +94,7 @@ Images are accepted as OpenAI `image_url` parts (base64 data URL, `http(s)` URL,
 ## Direct engine mode
 
 ```bash
-xxq engine --serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF --max-context 200000
+xxq engine --serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF
 ```
 
 The engine prints `READY <max_context> stop`, reads `GEN <max_new> [key=value ...] <ids,...>`, `STOP` or `QUIT`, and replies with `T <token>` lines then `DONE ...`. Additional engine-only diagnostic options include `--profile`, `--trace PATH`, `--warmup-tokens N`, `--experts`, `--ram-experts`, `--gpu-kv-tokens`, `--kv-fp16`, `--no-ram-cache`.

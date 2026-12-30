@@ -9,7 +9,7 @@ namespace xxq {
 
 struct EngineOptions {
     // Server / model lifecycle
-    int64_t max_context = 200000;
+    int64_t max_context = 256000;
     int expert_slots = 0;          // <= 0: auto-size from free VRAM
     int ram_expert_slots = 0;      // <= 0: auto-size from available RAM
     bool ram_cache_enabled = true; // false forces the RAM expert tier off

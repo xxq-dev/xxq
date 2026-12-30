@@ -215,7 +215,7 @@ def cmd_serve(argv: list[str]) -> int:
                          "then the current directory, ./Qwen4-35B-A3B-EXL3-v3-24GB or ~/models/Qwen4-35B-A3B-EXL3-v3-24GB")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8097)
-    ap.add_argument("--max-context", type=int, default=200000)
+    ap.add_argument("--max-context", type=int, default=256000)
     ap.add_argument("--experts", type=int, default=0, help="VRAM expert cache slots (0 = auto)")
     ap.add_argument("--ram-experts", type=int, default=0, help="pinned RAM expert cache slots (0 = auto)")
     ap.add_argument("--kv-file", default="", help="deprecated (ignored; xxq uses RAM KV only)")
