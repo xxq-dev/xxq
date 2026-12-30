@@ -17,7 +17,7 @@ python3 benchmark/bench.py --model DIR --contexts 4k,32k,200k --domains coding,p
 
 - Profiles: `quick` = `4k,32k`; `standard` = `4k,32k,128k,200k`; `full` = `4k,32k,128k,200k,300k,512k`.
 - Each context restarts the server with that exact `--max-context`, so KV and expert-cache sizing reflect it.
-- `--mtp` defaults to `0` (off; matching the server default). `--forecaster`, `--dflash2`, `--draft-w`, `--experts`, `--ram-experts`, `--kv-fp16`, `--prose-file`, `--json`, `--dry-run` are supported.
+- `--mtp` defaults to `0` (off; matching the server default). `--forecaster`, `--dflash2`, `--draft-w`, `--experts`, `--ram-experts`, `--kv-fp16`, `--vision`, `--vision-path PATH`, `--image PATH`, `--prose-file`, `--json`, `--dry-run` are supported. Text runs use `--no-vision` unless `--vision`/`--vision-path` is passed; `--image PATH` enables vision and adds one image request per context.
 - One unmeasured warm request runs before measured requests to settle tokenizer/page cache. `decode-tok/s` is engine decode time for the requested greedy tokens; `prefill-tok/s` is engine prefill time for the full prompt; `TTFT` and `Wall` include tokenization/HTTP.
 - Corpora are built from the local source/prose corpus with xxq's tokenizer; `coding` is unique at all profiled lengths (`unique_ratio=1.00`), `prose` wraps beyond ~119k unique tokens unless `--prose-file` is supplied.
 - Results are saved under `/tmp/xxq-bench/results/<timestamp>-<label>/` (`summary.md`, `summary.json`, per-context server logs and metrics JSONL).

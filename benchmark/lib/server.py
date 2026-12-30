@@ -76,6 +76,7 @@ class XxqServer:
                  kv_fp16: bool = False, forecaster: str = "", dflash2: str = "",
                  draft_w: int = 0, experts: int = 0, ram_experts: int = 0,
                  warmup: bool = True, log_file: Path, metrics_file: Path,
+                 vision: bool = False, vision_path: str = "",
                  extra_args: list[str] | None = None) -> None:
         self.model_dir = model_dir
         self.max_context = max_context
@@ -88,6 +89,8 @@ class XxqServer:
         self.experts = experts
         self.ram_experts = ram_experts
         self.warmup = warmup
+        self.vision = vision
+        self.vision_path = vision_path
         self.log_file = log_file
         self.metrics_file = metrics_file
         self.extra_args = extra_args or []
@@ -111,10 +114,15 @@ class XxqServer:
             "--host", "127.0.0.1", "--port", str(self.port),
             "--max-context", str(self.max_context),
             "--experts", str(self.experts), "--ram-experts", str(self.ram_experts),
-            "--no-vision",
             "--mtp", str(self.mtp),
             "--log-level", "info", "--log-file", str(self.log_file),
         ]
+        if self.vision or self.vision_path:
+            cmd.append("--vision")
+            if self.vision_path:
+                cmd.append(str(self.vision_path))
+        else:
+            cmd.append("--no-vision")
         if self.warmup:
             cmd.append("--warmup")
         else:

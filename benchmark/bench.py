@@ -9,8 +9,10 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import json
+import mimetypes
 import sys
 import time
 import urllib.error
@@ -83,8 +85,9 @@ def render_md(title: str, meta: dict, hw: dict, buckets: list[dict]) -> str:
     lines += hardware_md(hw)
     lines.append(f"- **xxq:** {hw.get('xxq_version', '?')} ({hw.get('commit', '?')}"
                  f"{' dirty' if hw.get('dirty') else ''})")
+    vision = "on" if meta.get("vision") else "off"
     lines.append(f"- **Model:** `{meta['model']}` · forecaster `{Path(meta['forecaster']).name if meta.get('forecaster') else 'off'}` · "
-                 f"MTP `{meta['mtp']}` · decode cap `{meta['decode_tokens']}` tok · greedy · `--no-vision`")
+                 f"MTP `{meta['mtp']}` · decode cap `{meta['decode_tokens']}` tok · greedy · vision `{vision}`")
     lines.append("")
     lines.append("| Max ctx | Domain | Prompt tok | Prefill tok/s | Decode tok/s | TTFT s | Wall s | VRAM hit | Draft accept |")
     lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
@@ -115,6 +118,12 @@ def main() -> int:
     ap.add_argument("--decode-tokens", type=int, default=192, help="max_tokens per measured request")
     ap.add_argument("--mtp", type=int, default=0, help="greedy MTP draft width (default 0 = off)")
     ap.add_argument("--forecaster", default="")
+    ap.add_argument("--vision", action="store_true",
+                    help="enable vision (auto-detects colocated mmproj next to a GGUF model)")
+    ap.add_argument("--vision-path", default="",
+                    help="explicit mmproj GGUF path; implies --vision")
+    ap.add_argument("--image", type=Path, default=None,
+                    help="also run one image request per context using this image (implies --vision)")
     ap.add_argument("--dflash2", default="")
     ap.add_argument("--draft-w", type=int, default=0)
     ap.add_argument("--experts", type=int, default=0)
@@ -139,6 +148,16 @@ def main() -> int:
     model_dir = Path(args.model).expanduser().resolve()
     if not model_dir.is_dir():
         raise SystemExit(f"model directory not found: {model_dir}")
+    vision_on = bool(args.vision or args.vision_path or args.image)
+    vision_path = str(Path(args.vision_path).expanduser().resolve()) if args.vision_path else ""
+    image_path = args.image.expanduser().resolve() if args.image else None
+    if image_path is not None and not image_path.is_file():
+        raise SystemExit(f"image not found: {image_path}")
+    image_b64 = ""
+    image_mime = ""
+    if image_path is not None:
+        image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        image_mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
     hw = collect_hardware()
     tok = load_tokenizer(model_dir)
     if tok is None:
@@ -154,7 +173,7 @@ def main() -> int:
     print("=" * 78)
     print(f"xxq benchmark · {hw.get('gpu', '?')} {hw.get('vram_mib', '?')} MiB · {hw.get('ram_mib', '?')} MiB RAM")
     print(f"profile={args.profile} contexts={contexts} domains={domains} repeats={repeats} "
-          f"decode={args.decode_tokens} mtp={args.mtp}")
+          f"decode={args.decode_tokens} mtp={args.mtp} vision={int(vision_on)}")
     print("=" * 78, flush=True)
 
     if args.dry_run:
@@ -179,6 +198,7 @@ def main() -> int:
         with XxqServer(model_dir=model_dir, max_context=max_ctx, port=args.port, mtp=args.mtp,
                        kv_fp16=args.kv_fp16, forecaster=args.forecaster, dflash2=args.dflash2,
                        draft_w=args.draft_w, experts=args.experts, ram_experts=args.ram_experts,
+                       vision=vision_on, vision_path=vision_path,
                        warmup=True, log_file=log_file, metrics_file=metrics_file) as srv:
             info = engine_log_info(log_file)
             print(f"\n[{ctx_label}] server ready in {srv.startup_s:.1f}s "
@@ -236,10 +256,47 @@ def main() -> int:
                           f"· TTFT {row['ttft_ms'] / 1000:.1f}s · wall {wall_ms / 1000:.1f}s "
                           f"· draft {row.get('drafts_accepted', 0)}/{row.get('drafts_offered', 0)}", flush=True)
 
+            if image_path is not None:
+                before = metric_lines(metrics_file)
+                t0 = time.monotonic()
+                print(f"  -> {ctx_label}/image r0 ({image_path.name}) ...", flush=True)
+                try:
+                    resp = post_json(args.port, "/v1/chat/completions", {
+                        "model": "qwen4-35b-a3b-xxq",
+                        "messages": [{"role": "user", "content": [
+                            {"type": "image_url", "image_url": {
+                                "url": f"data:{image_mime};base64,{image_b64}"}},
+                            {"type": "text", "text": "Describe the image in one short sentence."},
+                        ]}],
+                        "max_tokens": args.decode_tokens,
+                        "temperature": 0,
+                    }, timeout=args.timeout)
+                except urllib.error.HTTPError as exc:
+                    body = exc.read().decode("utf-8", "replace")[:500]
+                    raise SystemExit(f"image request failed HTTP {exc.code}: {body}")
+                wall_ms = (time.monotonic() - t0) * 1000.0
+                new_rows = read_metrics(metrics_file, before)
+                if not new_rows:
+                    raise SystemExit("engine metrics row missing for image request (check server log)")
+                row = new_rows[-1]
+                row.update({"context": ctx_label, "max_context": max_ctx, "domain": "image",
+                            "repeat": 0, "wall_ms": round(wall_ms, 1), "unique_ratio": 1.0,
+                            "reply_preview": str(resp.get("choices", [{}])[0].get("message", {}).get("content", ""))[:120]})
+                json_rows.append(row)
+                print(f"     prefill {row['prefill_tok_s']:.1f} tok/s · decode {row['decode_tok_s']:.1f} tok/s "
+                      f"· TTFT {row['ttft_ms'] / 1000:.1f}s · wall {wall_ms / 1000:.1f}s "
+                      f"· prompt {row.get('prompt_tokens', '?')} tok", flush=True)
+
         for dom in domains:
             rows = [x for x in json_rows if x["max_context"] == max_ctx and x["domain"] == dom]
             if rows:
                 buckets.append({"context": ctx_label, "max_context": max_ctx, "domain": dom,
+                                "summary": summarize(rows), "rows": rows,
+                                "engine": engine_log_info(log_file)})
+        if image_path is not None:
+            rows = [x for x in json_rows if x["max_context"] == max_ctx and x["domain"] == "image"]
+            if rows:
+                buckets.append({"context": ctx_label, "max_context": max_ctx, "domain": "image",
                                 "summary": summarize(rows), "rows": rows,
                                 "engine": engine_log_info(log_file)})
 
@@ -247,6 +304,8 @@ def main() -> int:
         meta = {
             "hardware": hw, "model": model_dir.name, "model_path": str(model_dir),
             "profile": args.profile, "mtp": args.mtp, "forecaster": args.forecaster,
+            "vision": vision_on, "vision_path": vision_path,
+            "image": str(image_path) if image_path else "",
             "decode_tokens": args.decode_tokens, "output_dir": str(out_dir),
         }
         md = render_md(f"xxq Benchmark — {args.label}", meta, hw, buckets)
