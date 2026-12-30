@@ -553,21 +553,32 @@ void GpuModel::ensure_verify_buffers() {
     cuda_ok(cudaHostAlloc(&verify_rw_pin_,
                           (size_t)max_verify_rows_ * (size_t)cfg.num_experts_per_tok * sizeof(float),
                           cudaHostAllocDefault), "verify rw pin");
-    if (!argmax_scratch_) {
-        const size_t am_scratch = (size_t)max_verify_rows_ * cuda::kArgmaxBlocks * 2 * sizeof(float);
-        cuda_ok(cudaMalloc(&argmax_scratch_, am_scratch), "cudaMalloc argmax scratch");
-        cuda_ok(cudaMalloc(&argmax_out_dev_, (size_t)max_verify_rows_ * sizeof(int32_t)),
-                 "cudaMalloc argmax out");
-        cuda_ok(cudaHostAlloc(&argmax_pin_, (size_t)max_verify_rows_ * sizeof(int32_t),
-                              cudaHostAllocDefault), "argmax pin");
-        vram_bytes_ += am_scratch + (size_t)max_verify_rows_ * sizeof(int32_t);
-    }
+    ensure_argmax_buffers(max_verify_rows_);
     vram_bytes_ += snap_gdn_bytes_ + snap_ple_bytes_ +
                    (size_t)max_verify_rows_ * hc * sizeof(float) * 2 +
                    (size_t)n_gdn_layers_ * (size_t)max_verify_rows_ * D_ * sizeof(float) +
                    (size_t)n_qsa_ * raw_slot_bytes +
                    (size_t)n_qsa_ * (size_t)max_verify_rows_ * cfg.indexer_head_dim * 2;
     verify_buffers_allocated_ = true;
+}
+
+void GpuModel::ensure_argmax_buffers(int rows) {
+    const int want = std::max(rows, max_verify_rows_);
+    if (argmax_scratch_ && argmax_capacity_rows_ >= want) return;
+    const size_t per_row = (size_t)cuda::kArgmaxBlocks * 2 * sizeof(float) + sizeof(int32_t);
+    const size_t old_bytes = (size_t)argmax_capacity_rows_ * per_row;
+    if (argmax_scratch_) { cudaFree(argmax_scratch_); argmax_scratch_ = nullptr; }
+    if (argmax_out_dev_) { cudaFree(argmax_out_dev_); argmax_out_dev_ = nullptr; }
+    if (argmax_pin_) { cudaFreeHost(argmax_pin_); argmax_pin_ = nullptr; }
+    const size_t am_scratch = (size_t)want * cuda::kArgmaxBlocks * 2 * sizeof(float);
+    cuda_ok(cudaMalloc(&argmax_scratch_, am_scratch), "cudaMalloc argmax scratch");
+    cuda_ok(cudaMalloc(&argmax_out_dev_, (size_t)want * sizeof(int32_t)),
+             "cudaMalloc argmax out");
+    cuda_ok(cudaHostAlloc(&argmax_pin_, (size_t)want * sizeof(int32_t), cudaHostAllocDefault),
+             "argmax pin");
+    const size_t new_bytes = (size_t)want * per_row;
+    vram_bytes_ = vram_bytes_ + new_bytes - old_bytes;
+    argmax_capacity_rows_ = want;
 }
 
 void GpuModel::replay_target_state(int k, const int64_t* tokens, const int64_t saved_ple_ids[2]) {
@@ -1463,15 +1474,7 @@ int32_t GpuModel::mtp_argmax_from_head(const float* stack_half_dev) {
     hc_mix_gpu(W_.mtp.mixer, stack_half_dev, false, mpost, final_mixed);
     float* logits = alloc_f32(cfg.vocab_size);
     dense_gemv(W_.lm_head, final_mixed, logits, 1);
-    if (!argmax_scratch_) {
-        const size_t am_scratch = (size_t)max_verify_rows_ * cuda::kArgmaxBlocks * 2 * sizeof(float);
-        cuda_ok(cudaMalloc(&argmax_scratch_, am_scratch), "cudaMalloc mtp argmax scratch");
-        cuda_ok(cudaMalloc(&argmax_out_dev_, (size_t)max_verify_rows_ * sizeof(int32_t)),
-                 "cudaMalloc mtp argmax out");
-        cuda_ok(cudaHostAlloc(&argmax_pin_, (size_t)max_verify_rows_ * sizeof(int32_t),
-                              cudaHostAllocDefault), "mtp argmax pin");
-        vram_bytes_ += am_scratch + (size_t)max_verify_rows_ * sizeof(int32_t);
-    }
+    ensure_argmax_buffers(1);
     cuda::argmax_rows(logits, 1, cfg.vocab_size, argmax_out_dev_, argmax_scratch_, 0);
     cuda_ok(cudaMemcpyAsync(argmax_pin_, argmax_out_dev_, sizeof(int32_t),
                             cudaMemcpyDeviceToHost, 0), "mtp argmax d2h");

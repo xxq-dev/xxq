@@ -239,9 +239,10 @@ private:
     size_t exl3_preh_bytes_ = 0;
     uint16_t* exl3_multi_ws_ = nullptr;  // fixed 8-row multi-row exact GEMV workspace
     size_t exl3_multi_ws_bytes_ = 0;
-    float* argmax_scratch_ = nullptr;    // [max_verify_rows * kArgmaxBlocks * 2] floats/ints
-    int32_t* argmax_out_dev_ = nullptr;  // [max_verify_rows] device argmax results
-    int32_t* argmax_pin_ = nullptr;      // pinned host [max_verify_rows] argmax results
+    float* argmax_scratch_ = nullptr;    // [argmax_capacity_rows_ * kArgmaxBlocks * 2] floats/ints
+    int32_t* argmax_out_dev_ = nullptr;  // [argmax_capacity_rows_] device argmax results
+    int32_t* argmax_pin_ = nullptr;      // pinned host [argmax_capacity_rows_] argmax results
+    int argmax_capacity_rows_ = 0;
 
     float* inv_freq_dev_ = nullptr;
     int inv_freq_len_ = 0;
@@ -651,6 +652,7 @@ private:
     void init_mtp_spec_fields();
     void free_mtp_spec_buffers();
     void ensure_verify_buffers();
+    void ensure_argmax_buffers(int rows);
 
     void mtp_prepare_kv_batch(const int64_t* tokens, const float* hidden_batch_dev, int64_t pos0,
                               int m, bool update_len);

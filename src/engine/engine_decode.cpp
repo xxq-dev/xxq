@@ -1178,15 +1178,7 @@ GpuModelResult GpuModel::forward(int64_t token, const GpuModelOptions& opt) {
         logits = alloc_f32(cfg.vocab_size);
         dense_gemv(W_.lm_head, final_mixed, logits, 1);
         if (opt.argmax_only) {
-            if (!argmax_scratch_) {
-                const size_t am_scratch =
-                    (size_t)cuda::kArgmaxBlocks * 2 * sizeof(float);
-                cuda_ok(cudaMalloc(&argmax_scratch_, am_scratch), "cudaMalloc decode argmax scratch");
-                cuda_ok(cudaMalloc(&argmax_out_dev_, sizeof(int32_t)), "cudaMalloc decode argmax out");
-                cuda_ok(cudaHostAlloc(&argmax_pin_, sizeof(int32_t), cudaHostAllocDefault),
-                        "cudaHostAlloc decode argmax pin");
-                vram_bytes_ += am_scratch + sizeof(int32_t);
-            }
+            ensure_argmax_buffers(1);
             cuda::argmax_rows(logits, 1, cfg.vocab_size, argmax_out_dev_, argmax_scratch_, 0);
         }
     }

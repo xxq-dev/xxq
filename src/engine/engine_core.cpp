@@ -229,6 +229,9 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
         cuda_ok(cudaMalloc(&exl3_multi_ws_, exl3_multi_ws_bytes_), "cudaMalloc exl3 multi ws");
         cuda_ok(cudaMemset(exl3_multi_ws_, 0, exl3_multi_ws_bytes_), "zero exl3 multi ws");
         vram_bytes_ += exl3_multi_ws_bytes_;
+        // DFlash2 verification shares the batch verify buffers with MTP; allocate them up
+        // front so startup cache sizing accounts for them.
+        ensure_verify_buffers();
     }
     if (mtp_probe_ || mtp_spec_) {
         const SectionMeta& msec = W_.source.section("mtp");
@@ -1067,6 +1070,7 @@ void GpuModel::free_mtp_spec_buffers() {
     if (argmax_scratch_) { cudaFree(argmax_scratch_); argmax_scratch_ = nullptr; }
     if (argmax_out_dev_) { cudaFree(argmax_out_dev_); argmax_out_dev_ = nullptr; }
     if (argmax_pin_) { cudaFreeHost(argmax_pin_); argmax_pin_ = nullptr; }
+    argmax_capacity_rows_ = 0;
     verify_buffers_allocated_ = false;
 }
 
