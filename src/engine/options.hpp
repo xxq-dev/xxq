@@ -20,6 +20,7 @@ struct EngineOptions {
     int dflash2_draft_w = 0;       // 0 = drafter default
     bool vision = true;
     int64_t vision_max_pixels = 4194304;
+    std::string vision_path;       // optional external mmproj GGUF (GGUF main models)
     std::string forecaster_path;
 
     // Diagnostics (explicit CLI options, never hidden environment switches)

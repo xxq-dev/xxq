@@ -144,8 +144,8 @@ public:
     PleWeights ple;
     MtpWeights mtp;
 
-    void open(const std::string& model_dir) {
-        source.open(model_dir);
+    void open(const std::string& model_dir, const std::string& vision_path = std::string()) {
+        source.open(model_dir, vision_path);
         cfg = ModelConfig::from_manifest(source.manifest);
         embed = resolve("embed", "model.language_model.embed_tokens.weight");
         mixer = load_hc("model.language_model.hyper_connection_mixer", false);

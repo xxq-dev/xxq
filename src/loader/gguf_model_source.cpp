@@ -15,11 +15,69 @@
 namespace xxq {
 namespace fs = std::filesystem;
 
-void ModelSource::open_gguf(const std::string& dir) {
+namespace {
+
+struct VisionTensorSpec {
+    std::string target;
+    std::string src;
+    std::string src2;
+    bool patch_embed = false;
+    std::vector<int64_t> shape;
+};
+
+uint64_t shape_elems(const std::vector<int64_t>& shape) {
+    uint64_t n = 1;
+    for (int64_t d : shape) n *= (uint64_t)d;
+    return n;
+}
+
+std::vector<VisionTensorSpec> vision_tensor_specs() {
+    constexpr int kBlocks = 27, kHidden = 1152, kMlp = 4304, kMerger = 4608, kProj = 2048;
+    std::vector<VisionTensorSpec> specs;
+    specs.reserve((size_t)kBlocks * 12 + 9);
+    auto add = [&](const std::string& target, const std::string& src,
+                   const std::string& src2, bool patch, std::vector<int64_t> shape) {
+        specs.push_back({target, src, src2, patch, std::move(shape)});
+    };
+    for (int i = 0; i < kBlocks; ++i) {
+        const std::string vp = "v.blk." + std::to_string(i) + ".";
+        const std::string cp = "model.visual.blocks." + std::to_string(i) + ".";
+        add(cp + "attn.qkv.weight", vp + "attn_qkv.weight", "", false, {3 * kHidden, kHidden});
+        add(cp + "attn.qkv.bias", vp + "attn_qkv.bias", "", false, {3 * kHidden});
+        add(cp + "attn.proj.weight", vp + "attn_out.weight", "", false, {kHidden, kHidden});
+        add(cp + "attn.proj.bias", vp + "attn_out.bias", "", false, {kHidden});
+        add(cp + "mlp.linear_fc1.weight", vp + "ffn_up.weight", "", false, {kMlp, kHidden});
+        add(cp + "mlp.linear_fc1.bias", vp + "ffn_up.bias", "", false, {kMlp});
+        add(cp + "mlp.linear_fc2.weight", vp + "ffn_down.weight", "", false, {kHidden, kMlp});
+        add(cp + "mlp.linear_fc2.bias", vp + "ffn_down.bias", "", false, {kHidden});
+        add(cp + "norm1.weight", vp + "ln1.weight", "", false, {kHidden});
+        add(cp + "norm1.bias", vp + "ln1.bias", "", false, {kHidden});
+        add(cp + "norm2.weight", vp + "ln2.weight", "", false, {kHidden});
+        add(cp + "norm2.bias", vp + "ln2.bias", "", false, {kHidden});
+    }
+    add("model.visual.patch_embed.proj.weight", "v.patch_embd.weight",
+        "v.patch_embd.weight.1", true, {kHidden, 1536});
+    add("model.visual.patch_embed.proj.bias", "v.patch_embd.bias", "", false, {kHidden});
+    add("model.visual.pos_embed.weight", "v.position_embd.weight", "", false, {2304, kHidden});
+    add("model.visual.merger.norm.weight", "v.post_ln.weight", "", false, {kHidden});
+    add("model.visual.merger.norm.bias", "v.post_ln.bias", "", false, {kHidden});
+    add("model.visual.merger.linear_fc1.weight", "mm.0.weight", "", false, {kMerger, kMerger});
+    add("model.visual.merger.linear_fc1.bias", "mm.0.bias", "", false, {kMerger});
+    add("model.visual.merger.linear_fc2.weight", "mm.2.weight", "", false, {kProj, kMerger});
+    add("model.visual.merger.linear_fc2.bias", "mm.2.bias", "", false, {kProj});
+    return specs;
+}
+
+}  // namespace
+
+void ModelSource::open_gguf(const std::string& dir, const std::string& vision_path) {
     format = Format::Gguf;
     sections.clear();
     raw_blobs.clear();
     gguf_expert.clear();
+    external_vision = false;
+    vision_file = -1;
+    vision_tensors.clear();
     file_paths.clear(); file_sizes.clear(); fds_.clear();
     total_source_bytes = 0;
     model_dir = dir;
@@ -66,6 +124,92 @@ void ModelSource::open_gguf(const std::string& dir) {
     if (!ngram_path.empty()) {
         gguf_ngram.open(ngram_path);
         ple_file = add_file(ngram_path);
+    }
+
+    // --- optional external vision tower (mmproj GGUF, colocated or explicit --vision PATH) ---
+    std::string chosen_vision = vision_path;
+    if (chosen_vision.empty()) {
+        std::vector<std::string> cands;
+        for (auto& ent : fs::directory_iterator(model_dir)) {
+            if (!ent.is_regular_file() || ent.path().extension() != ".gguf") continue;
+            const std::string p = ent.path().string();
+            if (p == main_path || p == ngram_path) continue;
+            try {
+                ggml::GgufFile cand;
+                cand.open(p);
+                if (cand.has("general.architecture") &&
+                    cand.get_str("general.architecture") == "clip" &&
+                    cand.has("clip.has_vision_encoder") &&
+                    cand.get_bool("clip.has_vision_encoder"))
+                    cands.push_back(p);
+            } catch (...) {
+            }
+        }
+        std::sort(cands.begin(), cands.end());
+        if (!cands.empty()) chosen_vision = cands.front();
+    }
+    if (!chosen_vision.empty()) {
+        gguf_vision.open(chosen_vision);
+        const auto& gv = gguf_vision;
+        if (!gv.has("general.architecture") || gv.get_str("general.architecture") != "clip" ||
+            !gv.has("clip.has_vision_encoder") || !gv.get_bool("clip.has_vision_encoder"))
+            throw std::runtime_error("vision file is not a Qwen4 vision projector: " + chosen_vision);
+        if (gv.has("clip.projector_type") && gv.get_str("clip.projector_type") != "qwen3vl_merger")
+            throw std::runtime_error("unsupported vision projector type: " + gv.get_str("clip.projector_type"));
+        auto require_meta = [&](const char* key, int64_t want) {
+            if (!gv.has(key) || gv.get_i64(key) != want)
+                throw std::runtime_error(std::string("vision projector metadata mismatch: ") + key);
+        };
+        require_meta("clip.vision.block_count", 27);
+        require_meta("clip.vision.embedding_length", 1152);
+        require_meta("clip.vision.feed_forward_length", 4304);
+        require_meta("clip.vision.attention.head_count", 16);
+        require_meta("clip.vision.projection_dim", 2048);
+        require_meta("clip.vision.patch_size", 16);
+        require_meta("clip.vision.spatial_merge_size", 2);
+        if (gv.has("clip.vision.is_deepstack_layers")) {
+            for (int64_t v : gv.get_i64_array("clip.vision.is_deepstack_layers"))
+                if (v != 0) throw std::runtime_error("deepstack vision projectors are not supported");
+        }
+        vision_file = add_file(chosen_vision);
+        SectionMeta sec;
+        sec.name = "vision";
+        const auto& gvt = gv.tensors();
+        for (const auto& spec : vision_tensor_specs()) {
+            const uint64_t out_elems = shape_elems(spec.shape);
+            const uint64_t src_elems = spec.patch_embed ? out_elems / 2 : out_elems;
+            auto check_src = [&](const std::string& name) {
+                auto it = gvt.find(name);
+                if (it == gvt.end())
+                    throw std::runtime_error("vision projector missing tensor: " + name);
+                const auto& t = it->second;
+                if (!ggml::type_valid(t.type))
+                    throw std::runtime_error("unsupported vision tensor type in " + name);
+                if (shape_elems(t.shape) != src_elems)
+                    throw std::runtime_error("vision tensor shape mismatch: " + name);
+            };
+            check_src(spec.src);
+            if (spec.patch_embed) check_src(spec.src2);
+            const uint64_t bytes = out_elems * 2;
+            uint64_t off = (sec.size + 255ull) & ~255ull;
+            TensorMeta tm;
+            tm.name = spec.target;
+            tm.dtype = "BF16";
+            tm.shape = spec.shape;
+            tm.offset = off;
+            tm.size = bytes;
+            tm.src_file = -1;
+            tm.src_offset = 0;
+            tm.ggml_type = -1;
+            tm.host_blob = true;
+            sec.tensors[spec.target] = std::move(tm);
+            sec.size = off + bytes;
+            vision_tensors[spec.target] = VisionTensorSource{
+                spec.src, spec.src2, spec.patch_embed, bytes};
+        }
+        sec.offset = 0;
+        sections["vision"] = std::move(sec);
+        external_vision = true;
     }
 
     const auto& gm = gguf_main;
@@ -550,6 +694,68 @@ void ModelSource::open_gguf(const std::string& dir) {
         ple_bytes = nt.size;
         ple_q8 = true;
         (void)::posix_fadvise(file_fd(ple_file), 0, 0, POSIX_FADV_RANDOM);
+    }
+}
+
+void ModelSource::read_external_vision(const std::string& name, void* dst, uint64_t bytes) const {
+    if (!external_vision || vision_file < 0)
+        throw std::runtime_error("model has no external vision projector");
+    auto mit = vision_tensors.find(name);
+    if (mit == vision_tensors.end())
+        throw std::runtime_error("vision tensor missing: " + name);
+    const VisionTensorSource& vm = mit->second;
+    if (!dst || bytes != vm.out_bytes)
+        throw std::runtime_error("vision tensor size mismatch: " + name);
+    const auto& gvt = gguf_vision.tensors();
+
+    auto read_f32 = [&](const std::string& src) -> std::vector<float> {
+        auto it = gvt.find(src);
+        if (it == gvt.end()) throw std::runtime_error("vision source tensor missing: " + src);
+        const auto& t = it->second;
+        const uint64_t elems = shape_elems(t.shape);
+        std::vector<float> out((size_t)elems);
+        if (t.size == 0) return out;
+        std::vector<uint8_t> raw = read_at(vision_file, t.abs_offset, (size_t)t.size);
+        if (t.type == ggml::kF32) {
+            if (raw.size() != elems * 4) throw std::runtime_error("bad F32 vision tensor size: " + src);
+            std::memcpy(out.data(), raw.data(), (size_t)elems * 4);
+        } else if (t.type == ggml::kF16) {
+            if (raw.size() != elems * 2) throw std::runtime_error("bad F16 vision tensor size: " + src);
+            const auto* p = reinterpret_cast<const uint16_t*>(raw.data());
+            for (uint64_t i = 0; i < elems; ++i) out[(size_t)i] = f16_to_f32(p[i]);
+        } else if (t.type == ggml::kBF16) {
+            if (raw.size() != elems * 2) throw std::runtime_error("bad BF16 vision tensor size: " + src);
+            const auto* p = reinterpret_cast<const uint16_t*>(raw.data());
+            for (uint64_t i = 0; i < elems; ++i) out[(size_t)i] = bf16_to_f32(p[i]);
+        } else {
+            if (!ggml::type_valid(t.type))
+                throw std::runtime_error("unsupported vision source type in " + src);
+            ggml::dequant_row(t.type, raw.data(), (size_t)elems, out.data());
+        }
+        return out;
+    };
+
+    uint16_t* out = reinterpret_cast<uint16_t*>(dst);
+    if (vm.patch_embed) {
+        auto a = read_f32(vm.src);
+        auto b = read_f32(vm.src2);
+        constexpr uint64_t kVH = 1152, kC = 3, kPatch = 256;
+        if (a.size() != kVH * kC * kPatch || b.size() != a.size())
+            throw std::runtime_error("vision patch embedding layout mismatch");
+        for (uint64_t o = 0; o < kVH; ++o) {
+            for (uint64_t c = 0; c < kC; ++c) {
+                const uint64_t src_base = (o * kC + c) * kPatch;
+                const uint64_t dst_base = o * 1536 + c * (2 * kPatch);
+                for (uint64_t p = 0; p < kPatch; ++p) {
+                    out[dst_base + p] = bf16_from_f32(a[src_base + p]);
+                    out[dst_base + kPatch + p] = bf16_from_f32(b[src_base + p]);
+                }
+            }
+        }
+    } else {
+        auto a = read_f32(vm.src);
+        if (a.size() != bytes / 2) throw std::runtime_error("vision tensor element mismatch: " + name);
+        for (size_t i = 0; i < a.size(); ++i) out[i] = bf16_from_f32(a[i]);
     }
 }
 

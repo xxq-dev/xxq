@@ -118,6 +118,32 @@ def looks_like_model(p: Path) -> bool:
     return looks_like_exl3_model(p) or looks_like_gguf_model(p)
 
 
+def find_vision_file(model_dir: Path, explicit: str | None) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if p.is_dir():
+            cands = sorted(f.resolve() for f in p.iterdir()
+                           if f.is_file() and f.suffix.lower() == ".gguf"
+                           and any(k in f.name.lower() for k in ("mmproj", "vision", "projector")))
+            if not cands:
+                die(f"no mmproj/vision .gguf found in --vision directory {p}")
+            p = cands[0]
+        if not p.is_file():
+            die(f"--vision path not found or not a file: {p}")
+        if looks_like_exl3_model(model_dir):
+            die("--vision PATH is only for GGUF models; the EXL3 checkpoint has a built-in vision tower")
+        return p
+    if looks_like_exl3_model(model_dir):
+        return None  # built-in vision tower
+    try:
+        cands = sorted(f.resolve() for f in model_dir.iterdir()
+                       if f.is_file() and f.suffix.lower() == ".gguf"
+                       and any(k in f.name.lower() for k in ("mmproj", "vision", "projector")))
+    except OSError:
+        cands = []
+    return cands[0] if cands else None
+
+
 def find_model_dir(explicit: str | None) -> tuple[Path | None, str]:
     if explicit:
         return Path(explicit).expanduser().resolve(), "--model"
@@ -200,8 +226,10 @@ def cmd_serve(argv: list[str]) -> int:
                     help="DFlash2 drafter dir or model.safetensors (replaces MTP; also XXQ_DFLASH2)")
     ap.add_argument("--draft-w", type=int, default=0,
                     help="DFlash2 max draft width 1..7 (default 3 when --dflash2 is set; also XXQ_DRAFT_W)")
-    ap.add_argument("--vision", action=argparse.BooleanOptionalAction, default=True,
-                    help="enable the built-in Qwen4 vision tower (--no-vision for text only)")
+    ap.add_argument("--vision", nargs="?", const="", default=None, metavar="PATH",
+                    help="enable Qwen4 vision; optional external mmproj GGUF path (default: built-in EXL3 "
+                         "tower, or auto-detected mmproj next to a GGUF model)")
+    ap.add_argument("--no-vision", action="store_true", help="disable image input")
     try:
         _vmp_default = int(os.environ.get("XXQ_VISION_MAX_PIXELS", "4194304"))
     except ValueError:
@@ -234,6 +262,14 @@ def cmd_serve(argv: list[str]) -> int:
     if model_src == "auto-detected":
         sys.stderr.write(f"xxq: using auto-detected model {model_dir}\n")
 
+    vision_enabled = not a.no_vision
+    vision_file: Path | None = None
+    if vision_enabled:
+        explicit_vision = a.vision if a.vision else None
+        vision_file = find_vision_file(model_dir, explicit_vision)
+        if vision_file is not None:
+            sys.stderr.write(f"xxq: using vision projector {vision_file}\n")
+
     engine = find_engine(a.engine)
     server_dir = find_server_dir()
     py = ensure_python()
@@ -257,7 +293,12 @@ def cmd_serve(argv: list[str]) -> int:
         args += ["--dflash2", str(Path(a.dflash2).expanduser().resolve())]
         if a.draft_w > 0:
             args += ["--draft-w", str(max(1, min(7, int(a.draft_w))))]
-    args += ["--vision" if a.vision else "--no-vision"]
+    if vision_enabled:
+        args += ["--vision"]
+        if vision_file is not None:
+            args += [str(vision_file)]
+    else:
+        args += ["--no-vision"]
     vision_max_pixels = max(65536, min(16 * 1024 * 1024, int(a.vision_max_pixels)))
     args += ["--vision-max-pixels", str(vision_max_pixels)]
     args += ["--warmup" if a.warmup else "--no-warmup"]
@@ -284,7 +325,8 @@ def cmd_serve(argv: list[str]) -> int:
         "xxq_max_context": int(a.max_context),
         "xxq_warmup": bool(a.warmup),
         "xxq_log_level": a.log_level,
-        "xxq_vision": bool(a.vision),
+        "xxq_vision": bool(vision_enabled),
+        "xxq_vision_file": str(vision_file) if vision_file is not None else "",
         "xxq_vision_max_pixels": vision_max_pixels,
     }
     api_key = a.api_key or os.environ.get("XXQ_API_KEY", "")

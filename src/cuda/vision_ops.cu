@@ -442,6 +442,10 @@ void read_raw(const ModelWeights& W, const std::string& name, size_t expect_byte
     auto t = W.resolve("vision", name);
     if (!t.valid) throw std::runtime_error("vision tensor missing: " + name);
     if (t.size != expect_bytes) throw std::runtime_error("vision tensor size mismatch: " + name);
+    if (W.source.has_external_vision()) {
+        W.source.read_external_vision(name, dst, t.size);
+        return;
+    }
     W.source.read_at(t.src_file, dst, t.size, t.src_offset);
 }
 
@@ -451,7 +455,10 @@ void read_bf16_f32(const ModelWeights& W, const std::string& name, size_t elems,
     if (t.dtype != "BF16" || t.size != elems * 2)
         throw std::runtime_error("vision tensor dtype/size mismatch: " + name);
     std::vector<uint16_t> raw(elems);
-    W.source.read_at(t.src_file, raw.data(), t.size, t.src_offset);
+    if (W.source.has_external_vision())
+        W.source.read_external_vision(name, raw.data(), t.size);
+    else
+        W.source.read_at(t.src_file, raw.data(), t.size, t.src_offset);
     for (size_t i = 0; i < elems; ++i) dst[i] = bf16_host_to_f32(raw[i]);
 }
 

@@ -73,6 +73,15 @@ struct ExpertBlock {
     uint64_t offset = 0, bytes = 0;  // source block [offset, offset+bytes)
 };
 
+// External mmproj GGUF tensor mapping for the vision section. Source tensors are dequantized/
+// converted to the canonical BF16 layout on read, so no host-side vision weight copy is retained.
+struct VisionTensorSource {
+    std::string src;
+    std::string src2;       // second temporal patch-embedding tensor (patch_embed only)
+    bool patch_embed = false;
+    uint64_t out_bytes = 0;
+};
+
 struct ExpertPiece {
     uint32_t dst_offset = 0;  // offset in the cache record layout
     uint32_t src_rel = 0;     // offset relative to the expert's source block
@@ -110,6 +119,10 @@ public:
     bool ple_q8 = false;
     ggml::GgufFile gguf_main;
     ggml::GgufFile gguf_ngram;
+    ggml::GgufFile gguf_vision;
+    bool external_vision = false;
+    int vision_file = -1;
+    std::map<std::string, VisionTensorSource> vision_tensors;
     std::vector<GgufExpertLayout> gguf_expert;
     GgufExpertLayout gguf_mtp_expert;  // virtual offsets inside the "mtp" section
     std::map<std::string, std::vector<uint8_t>> raw_blobs;
@@ -140,9 +153,13 @@ public:
             total_source_bytes = o.total_source_bytes;
             format = o.format; ple_q8 = o.ple_q8;
             gguf_main = std::move(o.gguf_main); gguf_ngram = std::move(o.gguf_ngram);
+            gguf_vision = std::move(o.gguf_vision);
+            external_vision = o.external_vision; vision_file = o.vision_file;
+            vision_tensors = std::move(o.vision_tensors);
             gguf_expert = std::move(o.gguf_expert); gguf_mtp_expert = o.gguf_mtp_expert;
             raw_blobs = std::move(o.raw_blobs);
             for (auto& fd : o.fds_) fd = -1;
+            o.vision_file = -1;
             o.file_paths.clear(); o.file_sizes.clear();
         }
         return *this;
@@ -180,9 +197,12 @@ public:
         return b;
     }
 
-    void open(const std::string& dir) {
+    void open(const std::string& dir, const std::string& vision_path = std::string()) {
         close();
         sections.clear();
+        external_vision = false;
+        vision_file = -1;
+        vision_tensors.clear();
         model_dir = dir;
         namespace fs = std::filesystem;
         if (!fs::is_directory(model_dir)) throw std::runtime_error("model directory not found: " + model_dir);
@@ -196,9 +216,11 @@ public:
             }
         }
         if (!has_exl3) {
-            open_gguf(model_dir);
+            open_gguf(model_dir, vision_path);
             return;
         }
+        if (!vision_path.empty())
+            throw std::runtime_error("--vision PATH is only supported for GGUF models; EXL3 has a built-in vision tower");
 
         // config.json
         Json cfg_json = parse_json_file((fs::path(model_dir) / "config.json").string());
@@ -480,6 +502,13 @@ public:
         }
     }
 
+    bool has_external_vision() const { return external_vision; }
+    std::string external_vision_path() const {
+        return (external_vision && vision_file >= 0) ? file_path(vision_file) : std::string();
+    }
+    // Read one canonical vision tensor as BF16 bytes from an external mmproj GGUF.
+    void read_external_vision(const std::string& name, void* dst, uint64_t bytes) const;
+
     const SectionMeta& section(const std::string& name) const {
         auto it = sections.find(name);
         if (it == sections.end()) throw std::runtime_error("missing model section " + name);
@@ -563,7 +592,7 @@ public:
         return e.src_offset + (uint64_t)token_id * (uint64_t)e.shape[1] * 2;
     }
 
-    void open_gguf(const std::string& dir);
+    void open_gguf(const std::string& dir, const std::string& vision_path);
 
 private:
     std::vector<int> fds_;

@@ -239,7 +239,8 @@ static void print_usage(const char* argv0) {
         "  --mtp W              greedy speculative decoding draft width (default 0; opt-in)\n"
         "  --dflash2 PATH       DFlash2 drafter dir or model.safetensors (replaces MTP)\n"
         "  --draft-w N          DFlash2 max draft width 1..7 (default 3, or XXQ_DRAFT_W)\n"
-        "  --vision             enable the built-in Qwen4 vision tower (default: on)\n"
+        "  --vision [PATH]      enable Qwen4 vision (built-in EXL3 tower, or external mmproj GGUF;\n"
+        "                       without PATH, auto-detects a colocated mmproj next to a GGUF model)\n"
         "  --no-vision          disable image input\n"
         "  --vision-max-pixels N  cap image pixels fed to vision (default 4194304)\n"
         "  --warmup / --no-warmup  warm expert caches with calibration tokens at startup (default on)\n"
@@ -277,7 +278,11 @@ int main(int argc, char** argv) {
         else if (a == "--mtp" && i + 1 < argc) { opts.mtp_width = std::max(0, std::atoi(argv[++i])); }
         else if (a == "--dflash2" && i + 1 < argc) opts.dflash2_path = argv[++i];
         else if (a == "--draft-w" && i + 1 < argc) { opts.dflash2_draft_w = std::max(0, std::atoi(argv[++i])); draft_w_explicit = true; }
-        else if (a == "--vision") opts.vision = true;
+        else if (a == "--vision") {
+            opts.vision = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') opts.vision_path = argv[++i];
+        }
+        else if (a == "--vision-path" && i + 1 < argc) { opts.vision = true; opts.vision_path = argv[++i]; }
         else if (a == "--no-vision") opts.vision = false;
         else if (a == "--vision-max-pixels" && i + 1 < argc) opts.vision_max_pixels = std::atoll(argv[++i]);
         else if (a == "--warmup") warmup_enabled = true;
@@ -310,7 +315,9 @@ int main(int argc, char** argv) {
             opts.mtp_width = 0;
         }
         ModelWeights W;
-        W.open(model_dir);
+        W.open(model_dir, opts.vision_path);
+        if (W.source.has_external_vision())
+            log_info("vision tower: %s", W.source.external_vision_path().c_str());
         GpuModel model(W, opts);
         model.reset();
         if (warmup_enabled && opts.max_context >= 64 && warmup_tokens > 0) {
