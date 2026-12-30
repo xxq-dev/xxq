@@ -4,7 +4,9 @@ All notable changes to **xxq** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-31
+
+New XXQF1 expert forecaster, in-place GSQ-RCO IQ3_XXS GGUF support, GGUF vision projector support, and a 256K default context.
 
 ### Added
 - **GGUF vision projector support**: `--vision` now auto-detects a colocated Qwen4 `mmproj-*.gguf` next to the main GGUF, and `--vision PATH` selects an explicit projector file or directory. Q8_0/F16/F32/BF16 projector tensors are converted on read to the canonical BF16 vision layout, so RCO/GSQ GGUF checkpoints support image input without changing the main quantized weights; EXL3's built-in vision tower is unchanged.
