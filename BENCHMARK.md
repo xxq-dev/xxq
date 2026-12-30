@@ -24,7 +24,7 @@ What the numbers mean:
 - **Prefill** is how fast xxq reads the prompt before it starts answering: about 2.6 minutes for 256k tokens and 5.4 minutes for 512k tokens.
 - **Decode** is how fast it writes the answer: a 192-token reply takes about 5–7 seconds after prefill at 256k, and about 7 seconds at 512k.
 - **Full request** is the complete wall time including tokenization and HTTP.
-- **Vision on vs off** is nearly identical for text prompts. Vision support adds no text slowdown; the projector is read only when an image is sent. Differences above are single-run noise (a few percent).
+- **Vision on vs off** is nearly identical for text prompts. Vision support adds no text slowdown; the projector is read only when an image is sent. Differences above are single-run variation.
 
 ## Image input
 
