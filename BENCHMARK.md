@@ -10,14 +10,16 @@ Real long-context numbers from the current build on the 6 GB test laptop. Everyt
 - **Forecaster:** `qwen4-35b-a3b-gsq-rco-forecaster-v1.xxqf1` (recommended for this quant; changes cache placement only, never output tokens).
 - **Contexts:** `256k` and `512k`, coding prompts. The coding corpus is unique real source text at every length; prose repeats after ~119k tokens, so it is not used for long-context numbers.
 
-## Long-context speed
+## Long-context speed (text prompts)
 
 | Context | Prompt tokens | Vision | Prefill tok/s | Decode tok/s | First token | Full request | VRAM hit |
 |---|---:|---|---:|---:|---:|---:|---:|
 | 256k | 248,241 | off | **1,590** | **38.1** | 156.1 s | 162.0 s | 88.0% |
-| 256k | 248,241 | on | **1,524** | **35.3** | 162.9 s | 169.2 s | 87.9% |
+| 256k | 248,241 | on (text only) | **1,524** | **35.3** | 162.9 s | 169.2 s | 87.9% |
 | 512k | 503,859 | off | **1,561** | **28.6** | 322.7 s | 331.2 s | 87.7% |
-| 512k | 503,859 | on | **1,552** | **28.7** | 324.7 s | 333.2 s | 87.7% |
+| 512k | 503,859 | on (text only) | **1,552** | **28.7** | 324.7 s | 333.2 s | 87.7% |
+
+These rows are **text-only requests** even when vision is on: no image is sent, so the projector is not read. The vision-on and vision-off rows run the same text path on the same model weights; the small differences are single-run variation. Vision cost is measured in the image table below.
 
 What the numbers mean:
 
