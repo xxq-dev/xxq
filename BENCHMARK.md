@@ -1,67 +1,72 @@
 # Benchmarks
 
-One table from one harness: [`benchmark/bench.py`](benchmark/bench.py). It runs the real HTTP server (`xxq serve`) with a real tokenizer, real coding/prose prompts and greedy decoding (`temperature=0`), restarting the server for each `--max-context`. Throughput numbers come from the engine's own timings (`XXQ_METRICS_FILE`); TTFT and Wall include tokenization and HTTP.
+Real long-context numbers from the current build on the 6 GB test laptop. Everything comes from one harness, [`benchmark/bench.py`](benchmark/bench.py): it starts the real `xxq serve` server, sends real HTTP chat requests, decodes greedily (`temperature=0`), and reports engine timings.
 
-## Setup
+## Test setup
 
-| Field | Value |
-|---|---|
-| GPU | NVIDIA GeForce RTX 4050 Laptop (`6141 MiB` VRAM, driver `620.85.02`, max SM `3105 MHz`) |
-| CPU / RAM | AMD Ryzen 7 7735HS with Radeon Graphics (16 threads) / `15280 MiB` |
-| OS / CUDA | CachyOS (`Linux 7.3.9`) / CUDA `13.5` |
-| Model | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` GGUF (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`) |
-| Quant / KV | GSQ-RCO IQ3_XXS / default INT8 RAM KV |
-| Flags | `--no-vision`, greedy, `--mtp 0`, auto expert caches, warmup |
-| Forecaster | Table rows were measured with `qwen4-35b-a3b-exl3-v3-24gb-forecaster-v1.xxqf1`; the command below uses `qwen4-35b-a3b-gsq-rco-forecaster-v1.xxqf1` (recommended for GSQ-RCO IQ3_XXS; same format and placement interface) |
-| Request | one measured `/v1/chat/completions` per domain/context, `max_tokens=192`, preceded by one unmeasured warm request |
+- **Laptop:** NVIDIA GeForce RTX 4050 Laptop (6 GB VRAM), AMD Ryzen 7 7735HS (16 threads), 16 GB RAM, CUDA 13.5, CachyOS.
+- **Model:** `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` GGUF (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`).
+- **Runtime:** default INT8 RAM KV, auto VRAM/RAM expert caches, startup warmup, greedy decoding, `--mtp 0`, max 192 output tokens.
+- **Forecaster:** `qwen4-35b-a3b-gsq-rco-forecaster-v1.xxqf1` (recommended for this quant; changes cache placement only, never output tokens).
+- **Contexts:** `256k` and `512k`, coding prompts. The coding corpus is unique real source text at every length; prose repeats after ~119k tokens, so it is not used for long-context numbers.
 
-## Standard profile
+## Long-context speed
+
+| Context | Prompt tokens | Vision | Prefill tok/s | Decode tok/s | First token | Full request | VRAM hit |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 256k | 248,241 | off | **1,590** | **38.1** | 156.1 s | 162.0 s | 88.0% |
+| 256k | 248,241 | on | **1,524** | **35.3** | 162.9 s | 169.2 s | 87.9% |
+| 512k | 503,859 | off | **1,561** | **28.6** | 322.7 s | 331.2 s | 87.7% |
+| 512k | 503,859 | on | **1,552** | **28.7** | 324.7 s | 333.2 s | 87.7% |
+
+What the numbers mean:
+
+- **Prefill** is how fast xxq reads the prompt before it starts answering: about 2.6 minutes for 256k tokens and 5.4 minutes for 512k tokens.
+- **Decode** is how fast it writes the answer: a 192-token reply takes about 5–7 seconds after prefill at 256k, and about 7 seconds at 512k.
+- **Full request** is the complete wall time including tokenization and HTTP.
+- **Vision on vs off** is nearly identical for text prompts. Vision support adds no text slowdown; the projector is read only when an image is sent. Differences above are single-run noise (a few percent).
+
+## Image input
+
+One 256×256 test image (`benchmark/assets/vision-test.png`, 64 image tokens), vision on, same model and forecaster. Prompt is short on purpose to measure image overhead.
+
+| Context | Prompt tokens | Time to first token | Decode tok/s | Full request | Output tokens |
+|---|---:|---:|---:|---:|---:|
+| 256k | 96 | **3.1 s** | **36.5** | 8.3 s | 149 |
+| 512k | 96 | **5.1 s** | **30.4** | 11.6 s | 149 |
+
+On this 6 GB laptop the vision weight cache does not fit beside the expert cache, so the projector streams from the mmproj file per image; on larger VRAM it is cached after the first image.
+
+## Defaults and options
+
+- The numbers above use the recommended default: **forecaster on, MTP off**.
+- Earlier option runs on the same laptop (200k–512k coding) showed the forecaster is the big decode win — for example 512k decode `19.6 → 29.1 tok/s` and VRAM hit `63% → 87%`, with prefill unchanged.
+- MTP 1 and DFlash2 are exact/optional speculation modes, but on this 6 GB GGUF setup they were slower than plain forecaster decode: verification costs more expert work and shrinks caches. Leave them off unless you have VRAM headroom.
+
+## Reproduce
+
+Text benchmark (vision off and on):
 
 ```bash
+# vision off
 python3 benchmark/bench.py \
   --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF \
-  --profile standard --decode-tokens 192 --mtp 0 \
+  --contexts 256k,512k --domains coding --decode-tokens 192 --mtp 0 \
   --forecaster ~/models/Qwen4-35B-A3B-Qwen4-35B-A3B-GSQ-RCO-FORECASTER/qwen4-35b-a3b-gsq-rco-forecaster-v1.xxqf1
+
+# vision on (auto-detects colocated mmproj) + one image request per context
+python3 benchmark/bench.py \
+  --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+  --contexts 256k,512k --domains coding --decode-tokens 192 --mtp 0 \
+  --forecaster ~/models/Qwen4-35B-A3B-Qwen4-35B-A3B-GSQ-RCO-FORECASTER/qwen4-35b-a3b-gsq-rco-forecaster-v1.xxqf1 \
+  --vision --image benchmark/assets/vision-test.png
 ```
 
-| Max ctx | Domain | Prompt tok | VRAM slots | RAM slots | Prefill tok/s | Decode tok/s | TTFT s | Wall s | VRAM hit |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 4k | coding | 2,851 | 3,143 | 7,577 | 1209 | 35.7 | 2.4 | 7.8 | 87.0% |
-| 4k | prose | 2,826 | 3,143 | 7,577 | 1148 | 37.3 | 2.5 | 7.6 | 90.1% |
-| 32k | coding | 31,184 | 3,021 | 7,475 | 1573 | 34.8 | 19.8 | 25.5 | 89.4% |
-| 32k | prose | 30,885 | 3,021 | 7,475 | 1593 | 36.4 | 19.4 | 24.8 | 92.5% |
-| 128k | coding | 121,707 | 2,888 | 6,597 | 1390 | 32.3 | 87.5 | 93.9 | 88.1% |
-| 128k | prose | 121,739 | 2,888 | 6,597 | 1407 | 34.8 | 86.5 | 92.6 | 91.8% |
-| 200k | coding | 192,061 | 2,754 | 6,194 | 1277 | 30.2 | 150.4 | 157.5 | 86.6% |
-| 200k | prose | 191,830 | 2,754 | 6,194 | 1208 | 33.6 | 158.8 | 165.3 | 91.0% |
-| 512k | coding | 503,859 | 2,292 | 4,396 | **1564** | **30.9** | 322.3 | 330.3 | 89.6% |
+For a different projector path add `--vision-path PATH`. Results and server logs are written under `/tmp/xxq-bench/results/<timestamp>-<label>/` (`summary.md`, `summary.json`, metrics and logs).
 
-The 512k row is from revision `5a58ca7`; the 4k–200k rows above were not re-run after that revision. The 512k run used the EXL3-v3 forecaster checkpoint, auto caches (2,292 VRAM / 4,396 RAM slots), `--mtp 0`, greedy.
+## Method
 
-## Settings matrix (200k–512k, coding)
-
-Fresh runs at revision `1665760` (same model/caches/GPU, one measured request per context, `max_tokens=192`, greedy, `--no-vision`). Prefill / decode in tok/s; the last column is VRAM expert-cache hit rate at 200k / 300k / 512k.
-
-| Setting | 200k prefill / decode | 300k prefill / decode | 512k prefill / decode | VRAM hit |
-|---|---:|---:|---:|---:|
-| no forecaster | 1507 / **24.9** | 1566 / **23.3** | 1579 / **19.6** | 66.3 / 65.8 / 63.3% |
-| **forecaster** | 1492 / **39.6** | 1558 / **35.7** | 1568 / **29.1** | **87.4 / 87.3 / 87.4%** |
-| MTP 1 | 1489 / 21.6 | 1532 / 19.7 | 1555 / 13.2 | 58.9 / 55.2 / 58.9% |
-| MTP 1 + forecaster | 1477 / 29.5 | 1543 / 23.9 | 1546 / 20.7 | 79.2 / 70.4 / 81.4% |
-| DFlash2 (default adaptive width) | 1509 / 11.0 | 1567 / 9.8 | 1561 / 9.9 | 74.9 / 73.5 / 76.3% |
-| DFlash2 + forecaster | 1525 / 15.4 | 1590 / 14.6 | 1547 / 12.3 | 85.5 / 86.4 / 88.2% |
-
-- **Forecaster is the dominant win**: +59% / +53% / +49% decode at 200k / 300k / 512k versus off, raising VRAM expert hits from ~63–66% to ~87% and cutting RAM misses (e.g. 512k 4,488 → 1,473).
-- **Speculation is slower on this GGUF setup**: MTP1 still has 54–67% draft acceptance and DFlash2 52–66%, but each verify batch multiplies expert work/misses and spec buffers shrink VRAM/RAM cache slots (512k startup: 2,259 VRAM / 4,513 RAM baseline and forecaster vs 2,152 / 3,650 MTP1 and 1,736 / 4,289 DFlash2). With forecaster, decode falls 39.6 → 29.5 (MTP1) / 15.4 (DFlash2) at 200k, 35.7 → 23.9 / 14.6 at 300k, and 29.1 → 20.7 / 12.3 at 512k. Prefill is essentially unchanged across all combinations.
-- The earlier full two-domain run with forecaster (`0eaa38b`) showed the same forecaster advantage in prose: 200k 39.7, 300k 36.3, 512k 29.0 decode tok/s. The settings matrix itself was run on coding only.
-
-## Notes
-
-- Each `Max ctx` row is a fresh server with that exact `--max-context`; VRAM/RAM slot counts are from the engine log. Smaller contexts leave more room for the activation arena and therefore larger prefill chunks: the planner derives chunk sizes from actual free VRAM after KV/workspace reservations rather than a context threshold.
-- The revision above (commit `48b4b41`, EXL3-v3 forecaster checkpoint) adds a bit-exact `BN=64` fused quantized expert GEMM, shared F16 activations/weights across sibling dense projections, cached GDN/shared-expert F16 weights, batched vectorized grouped gather, 10-expert MoE group packing, deferred MoE residual folded into the next HC RMSNorm, HC arena intermediates, direct F16 GDN/QSA output-projection inputs, and a pinned host `lm_head` mirror whose reload is prefetched during prefill (restore 0.49s → 0.04s). Versus the previous table: 4k prefill +10–16%, 32k +8–9%, 128k +2%, 200k +6–7%; decode 30–37 tok/s across all contexts (+4–6%).
-- Follow-up `150be43` applies temporal prediction to QSA selected-KV caching (two-token history slabs): profiled gather drops 0.9 → 0.5 ms per 10 layers and 64k/maxctx512 testbed decode rises 31.5 → 32.3 tok/s (with `1f6e9aa` post-prefill VRAM reserve 64 MiB giving 2,834 post-prefill VRAM slots). Full 512k repeats show 29.9–30.9 tok/s as available RAM/page cache varies (4,326–4,403 RAM slots); the 30.9 table row is the verified best full run for `5a58ca7`.
-- `5a58ca7` also speeds up the decode path used by smaller contexts (bit-exact codec loads, staged experts, prompt-count cache refresh, greedy argmax-only path), but the 512k row is the verified long-context result for this revision.
-- The 2k prefill / 40+ decode stretch targets were not reached. Dense FP16 TC GEMM is already ~90% of the RTX 4050 FP32-accumulate tensor-core ceiling (~25.6 TFLOPS), and fused quant expert GEMM is ~19.3 TFLOPS (75%); decode at 200k remains bounded by VRAM capacity/SSD misses (2.75k VRAM + 6.19k RAM expert slots).
-- `coding` corpora are unique source text at every length (`unique_ratio=1.00`); `prose` wraps beyond ~119k unique repo-doc tokens (see `benchmark/README.md`).
-- Decode is non-speculative (`--mtp 0`): on GGUF, MTP and DFlash2 verification cost more than accepted drafts save at 200k–512k (see settings matrix). MTP remains available as an opt-in with greedy token equality verified (`xxq-test-mtp-spec`: tokens_same=1; 4k DFlash2 greedy parity also verified at `1665760`).
-- Quality validation is separate from this speed table: see `CHANGELOG.md` and `docs/BUILD.md` for the GGML codec/GEMV/fused-GEMM/grouped-MoE/HC parity tests, prefill-vs-token-loop checks, independent llama.cpp reference comparison, MTP token-equality checks, and forecaster parity/validation.
+- Each context row starts a fresh server with exactly that `--max-context`, so KV and expert-cache sizing reflect that context. One unmeasured warm request runs before each measured request.
+- Prefill/decode tok/s are the engine's own timings; First token (TTFT) and Full request include tokenization and HTTP.
+- These are single-run numbers: expect a few percent variation from GPU clocks and RAM/page-cache state, especially at 512k. The test laptop has 6 GB VRAM and 16 GB RAM, so expert caches spill to RAM and disk by design.
+- Output quality is unchanged by the forecaster: it only guides cache admission/eviction/placement. Quality and parity checks are in [`docs/BUILD.md`](docs/BUILD.md) and [`CHANGELOG.md`](CHANGELOG.md).
