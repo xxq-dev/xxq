@@ -166,16 +166,19 @@ def build_corpus(domain: str, target_tokens: int, tok, *, prose_file: Path | Non
         seg_ids = tok.encode(seg)
         if total + len(seg_ids) + 1 > target_tokens:
             if out:
-                ids = seg_ids[: max(0, target_tokens - total)]
-                frac = max(0.05, min(1.0, len(ids) / max(1, len(seg_ids))))
-                cut = int(len(seg) * frac)
-                nl = seg.rfind("\n", 0, cut)
-                piece = seg[:nl] if nl > 0 else seg[:cut]
-                if piece.strip():
-                    out.append(piece)
-                    total += len(tok.encode(piece))
-                    unique += 1
-                    count += 1
+                remain = target_tokens - total
+                ids = seg_ids[: max(0, remain)]
+                if ids:
+                    # Fit the tail proportionally; never clamp up past the remaining budget.
+                    frac = min(1.0, len(ids) / max(1, len(seg_ids)))
+                    cut = max(1, int(len(seg) * frac))
+                    nl = seg.rfind("\n", 0, cut)
+                    piece = seg[:nl] if nl > 0 else seg[:cut]
+                    if piece.strip():
+                        out.append(piece)
+                        total += len(tok.encode(piece))
+                        unique += 1
+                        count += 1
                 break
             # first segment is larger than target: trim it directly
             ids = seg_ids[:target_tokens]
