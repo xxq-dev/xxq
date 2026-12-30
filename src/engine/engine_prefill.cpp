@@ -3902,8 +3902,9 @@ void GpuModel::forward_prefill(const std::vector<int64_t>& tokens,
         if (exp_record_size_ > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             const size_t old_bytes = exp_cache_bytes_;
             const size_t avail = free_b + old_bytes;
-            size_t reserve = 64ull << 20;
-            if (mirror_released_ && mirror_freed_bytes_ > reserve) reserve = mirror_freed_bytes_;
+            // Mirror restore adaptively shrinks the expert cache when VRAM is needed, so keep
+            // only a small safety margin instead of reserving the whole released mirror.
+            const size_t reserve = 64ull << 20;
             size_t target_bytes = saved_exp_slots * (size_t)exp_record_size_;
             if (packed_experts_) target_bytes = saved_exp_cache_bytes;
             if (avail > reserve && avail - reserve > target_bytes) target_bytes = avail - reserve;
