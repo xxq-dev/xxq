@@ -33,13 +33,6 @@ Native C++/CUDA inference engine for running Qwen4-35B-A3B on a 6 GB laptop GPU 
 
 </details>
 
-## Features
-
-- **Runs Qwen4-35B-A3B on 6 GB VRAM + 16 GB RAM** with tiered VRAM/RAM/disk expert caches.
-- **Native GGUF and EXL3 v3 backends**; checkpoints load in place, no repacking or re-quantization.
-- **Optional vision, MTP, DFlash2, and expert forecaster**; forecaster/MTP placement and speculation never change accepted output tokens.
-- **OpenAI and Anthropic compatible server** with streaming, tool calls, prompt-prefix reuse, and a built-in chat UI.
-
 ## Requirements
 
 - Linux x86_64 with AVX2; NVIDIA GPU, Ampere or newer (driver 575+).
