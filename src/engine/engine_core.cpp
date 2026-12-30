@@ -375,7 +375,7 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
                               cudaHostAllocDefault), "cudaHostAlloc indices");
     }
     if (kv_q8_ && n_qsa_ > 0) {
-        const size_t slabs = (size_t)n_qsa_ + 1;
+        const size_t slabs = 2 * (size_t)n_qsa_ + 1;
         const size_t cap = (size_t)gather_cap_tokens_;
         const size_t kbytes = slabs * cap * (size_t)kv_dim_;
         const size_t sbytes = slabs * cap * (size_t)kv_scale_count_ * sizeof(uint16_t);
@@ -395,9 +395,13 @@ GpuModel::GpuModel(const ModelWeights& w, const EngineOptions& opts) : W_(w), op
             qsa_cache_cap_ = cap;
             vram_bytes_ += kbytes * 2 + sbytes * 2 + slabs * cap * sizeof(int32_t);
             qsa_layer_slab_.resize((size_t)n_qsa_);
+            qsa_layer_prev_slab_.resize((size_t)n_qsa_);
             qsa_slab_n_.assign(slabs, 0);
-            qsa_free_slab_ = n_qsa_;
-            for (int i = 0; i < n_qsa_; ++i) qsa_layer_slab_[(size_t)i] = i;
+            qsa_free_slab_ = 2 * n_qsa_;
+            for (int i = 0; i < n_qsa_; ++i) {
+                qsa_layer_slab_[(size_t)i] = i;
+                qsa_layer_prev_slab_[(size_t)i] = n_qsa_ + i;
+            }
             log_info("QSA selected-KV cache: %d slabs x %zu tokens (%.1f MiB VRAM)", (int)slabs, cap,
                      (double)(kbytes * 2 + sbytes * 2 + slabs * cap * sizeof(int32_t)) /
                          (1024.0 * 1024.0));

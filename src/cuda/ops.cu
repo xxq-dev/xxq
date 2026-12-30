@@ -873,11 +873,16 @@ __global__ __launch_bounds__(256)
 void kv_gather_planar_q8_cached_kernel(const uint8_t* __restrict__ kv_map,
                                        int64_t slot_block_base,
                                        const int32_t* __restrict__ indices, int n_tokens,
-                                       const int32_t* __restrict__ prev_idx, int prev_n,
-                                       const int8_t* __restrict__ prev_k,
-                                       const int8_t* __restrict__ prev_v,
-                                       const uint16_t* __restrict__ prev_ks,
-                                       const uint16_t* __restrict__ prev_vs,
+                                       const int32_t* __restrict__ prev0_idx, int prev0_n,
+                                       const int8_t* __restrict__ prev0_k,
+                                       const int8_t* __restrict__ prev0_v,
+                                       const uint16_t* __restrict__ prev0_ks,
+                                       const uint16_t* __restrict__ prev0_vs,
+                                       const int32_t* __restrict__ prev1_idx, int prev1_n,
+                                       const int8_t* __restrict__ prev1_k,
+                                       const int8_t* __restrict__ prev1_v,
+                                       const uint16_t* __restrict__ prev1_ks,
+                                       const uint16_t* __restrict__ prev1_vs,
                                        int8_t* __restrict__ k_out, int8_t* __restrict__ v_out,
                                        uint16_t* __restrict__ k_scale_out,
                                        uint16_t* __restrict__ v_scale_out,
@@ -889,32 +894,46 @@ void kv_gather_planar_q8_cached_kernel(const uint8_t* __restrict__ kv_map,
     const int sc = kv_heads * 8;
     const int nvec = kv_dim / 16;
     const int t = indices ? __ldg(indices + ti) : ti;
-    int pos = -1;
+    int pos = -1, from = -1;
     if (lane == 0) {
         if (out_idx) out_idx[ti] = t;
-        int lo = 0, hi = prev_n - 1;
+        int lo = 0, hi = prev0_n - 1;
         while (lo <= hi) {
             const int mid = (lo + hi) >> 1;
-            const int pv = prev_idx[mid];
-            if (pv == t) { pos = mid; break; }
+            const int pv = prev0_idx[mid];
+            if (pv == t) { pos = mid; from = 0; break; }
             if (pv < t) lo = mid + 1; else hi = mid - 1;
+        }
+        if (pos < 0) {
+            lo = 0; hi = prev1_n - 1;
+            while (lo <= hi) {
+                const int mid = (lo + hi) >> 1;
+                const int pv = prev1_idx[mid];
+                if (pv == t) { pos = mid; from = 1; break; }
+                if (pv < t) lo = mid + 1; else hi = mid - 1;
+            }
         }
     }
     pos = __shfl_sync(0xffffffffu, pos, 0);
+    from = __shfl_sync(0xffffffffu, from, 0);
     uint4* kdst = reinterpret_cast<uint4*>(k_out + (size_t)ti * kv_dim);
     uint4* vdst = reinterpret_cast<uint4*>(v_out + (size_t)ti * kv_dim);
     uint16_t* ksd = k_scale_out + (size_t)ti * sc;
     uint16_t* vsd = v_scale_out + (size_t)ti * sc;
     if (pos >= 0) {
-        const uint4* ksrc = reinterpret_cast<const uint4*>(prev_k + (size_t)pos * kv_dim);
-        const uint4* vsrc = reinterpret_cast<const uint4*>(prev_v + (size_t)pos * kv_dim);
+        const int8_t* pk = from == 0 ? prev0_k : prev1_k;
+        const int8_t* pv = from == 0 ? prev0_v : prev1_v;
+        const uint16_t* pks = from == 0 ? prev0_ks : prev1_ks;
+        const uint16_t* pvs = from == 0 ? prev0_vs : prev1_vs;
+        const uint4* ksrc = reinterpret_cast<const uint4*>(pk + (size_t)pos * kv_dim);
+        const uint4* vsrc = reinterpret_cast<const uint4*>(pv + (size_t)pos * kv_dim);
         for (int i = lane; i < nvec; i += 32) {
             kdst[i] = ksrc[i];
             vdst[i] = vsrc[i];
         }
         for (int i = lane; i < sc; i += 32) {
-            ksd[i] = prev_ks[(size_t)pos * sc + i];
-            vsd[i] = prev_vs[(size_t)pos * sc + i];
+            ksd[i] = pks[(size_t)pos * sc + i];
+            vsd[i] = pvs[(size_t)pos * sc + i];
         }
     } else {
         const int block = t >> 2;
@@ -2220,9 +2239,12 @@ void kv_gather_planar_q8(const void* kv_map, int64_t slot_block_base, const int3
 
 void kv_gather_planar_q8_cached(const void* kv_map, int64_t slot_block_base,
                                 const int32_t* indices, int n_tokens,
-                                const int32_t* prev_idx, int prev_n,
-                                const int8_t* prev_k, const int8_t* prev_v,
-                                const uint16_t* prev_ks, const uint16_t* prev_vs,
+                                const int32_t* prev0_idx, int prev0_n,
+                                const int8_t* prev0_k, const int8_t* prev0_v,
+                                const uint16_t* prev0_ks, const uint16_t* prev0_vs,
+                                const int32_t* prev1_idx, int prev1_n,
+                                const int8_t* prev1_k, const int8_t* prev1_v,
+                                const uint16_t* prev1_ks, const uint16_t* prev1_vs,
                                 int8_t* k_out, int8_t* v_out, uint16_t* k_scale_out,
                                 uint16_t* v_scale_out, int32_t* out_idx, int kv_dim,
                                 int kv_heads, cudaStream_t s) {
@@ -2231,9 +2253,10 @@ void kv_gather_planar_q8_cached(const void* kv_map, int64_t slot_block_base,
         throw std::runtime_error("kv_gather_planar_q8_cached: bad kv shape");
     const int blocks = (n_tokens + 7) / 8;
     kv_gather_planar_q8_cached_kernel<<<blocks, 256, 0, s>>>(
-        reinterpret_cast<const uint8_t*>(kv_map), slot_block_base, indices, n_tokens, prev_idx,
-        prev_n, prev_k, prev_v, prev_ks, prev_vs, k_out, v_out, k_scale_out, v_scale_out, out_idx,
-        kv_dim, kv_heads);
+        reinterpret_cast<const uint8_t*>(kv_map), slot_block_base, indices, n_tokens,
+        prev0_idx, prev0_n, prev0_k, prev0_v, prev0_ks, prev0_vs,
+        prev1_idx, prev1_n, prev1_k, prev1_v, prev1_ks, prev1_vs,
+        k_out, v_out, k_scale_out, v_scale_out, out_idx, kv_dim, kv_heads);
     check_cuda(cudaGetLastError(), "kv_gather_planar_q8_cached");
 }
 

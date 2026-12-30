@@ -255,7 +255,12 @@ void GpuModel::gather_qsa_q8_kv_to_device(int slot, const int32_t* tokens, int n
 
 void GpuModel::qsa_kv_cache_reset() {
     for (int& n : qsa_slab_n_) n = 0;
-    for (int i = 0; i < (int)qsa_layer_slab_.size(); ++i) qsa_layer_slab_[(size_t)i] = i;
+    const int nq = (int)qsa_layer_slab_.size();
+    for (int i = 0; i < nq; ++i) {
+        qsa_layer_slab_[(size_t)i] = i;
+        if (i < (int)qsa_layer_prev_slab_.size())
+            qsa_layer_prev_slab_[(size_t)i] = nq + i;
+    }
     qsa_free_slab_ = qsa_cache_slabs_ > 0 ? (int)qsa_cache_slabs_ - 1 : 0;
 }
 
@@ -506,18 +511,23 @@ void GpuModel::qsa_layer_gpu(const LayerWeights& lw, LayerStateDev& ls, const fl
                 if (qsa_cache_kq_ && qsa_cache_slabs_ > 0 && sparse &&
                     (size_t)n_tokens <= qsa_cache_cap_ && slot >= 0 &&
                     slot < (int)qsa_layer_slab_.size()) {
-                    const int prev_slab = qsa_layer_slab_[(size_t)slot];
+                    const int prev0_slab = qsa_layer_slab_[(size_t)slot];
+                    const int prev1_slab = qsa_layer_prev_slab_[(size_t)slot];
                     const int cur_slab = qsa_free_slab_;
-                    const int prev_n = qsa_slab_n_[(size_t)prev_slab];
+                    const int prev0_n = qsa_slab_n_[(size_t)prev0_slab];
+                    const int prev1_n = qsa_slab_n_[(size_t)prev1_slab];
                     cuda::kv_gather_planar_q8_cached(
                         kv_map_dev_, slot_block_base, indices_dev, n_tokens,
-                        qsa_slab_idx(prev_slab), prev_n, qsa_slab_kq(prev_slab),
-                        qsa_slab_vq(prev_slab), qsa_slab_ks(prev_slab), qsa_slab_vs(prev_slab),
+                        qsa_slab_idx(prev0_slab), prev0_n, qsa_slab_kq(prev0_slab),
+                        qsa_slab_vq(prev0_slab), qsa_slab_ks(prev0_slab), qsa_slab_vs(prev0_slab),
+                        qsa_slab_idx(prev1_slab), prev1_n, qsa_slab_kq(prev1_slab),
+                        qsa_slab_vq(prev1_slab), qsa_slab_ks(prev1_slab), qsa_slab_vs(prev1_slab),
                         qsa_slab_kq(cur_slab), qsa_slab_vq(cur_slab), qsa_slab_ks(cur_slab),
                         qsa_slab_vs(cur_slab), qsa_slab_idx(cur_slab), kvdim, kvh, 0);
                     qsa_slab_n_[(size_t)cur_slab] = n_tokens;
+                    qsa_layer_prev_slab_[(size_t)slot] = prev0_slab;
                     qsa_layer_slab_[(size_t)slot] = cur_slab;
-                    qsa_free_slab_ = prev_slab;
+                    qsa_free_slab_ = prev1_slab;
                     kq_src = qsa_slab_kq(cur_slab);
                     vq_src = qsa_slab_vq(cur_slab);
                     ks_src = qsa_slab_ks(cur_slab);

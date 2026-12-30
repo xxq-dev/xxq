@@ -406,9 +406,10 @@ private:
     uint16_t* gather_ks_pin_ = nullptr;
     uint16_t* gather_vs_pin_ = nullptr;
     int32_t* indices_pin_ = nullptr;       // pinned int32 staging for sparse indices
-    // Selected QSA KV slab cache: one slab per QSA layer plus one rotating free slab. Each slab
-    // stores token-major q8 K/V rows + scales and the selected token indices in selection order,
-    // letting the next decode token reuse rows selected by the previous token without PCIe copies.
+    // Selected QSA KV slab cache: two history slabs per QSA layer plus one rotating free slab.
+    // Each slab stores token-major q8 K/V rows + scales and the selected token indices in selection
+    // order, letting the next decode token reuse rows from either of the two previous selections
+    // without PCIe copies.
     int8_t* qsa_cache_kq_ = nullptr;
     int8_t* qsa_cache_vq_ = nullptr;
     uint16_t* qsa_cache_ks_ = nullptr;
@@ -416,7 +417,8 @@ private:
     int32_t* qsa_cache_idx_ = nullptr;
     size_t qsa_cache_slabs_ = 0;
     size_t qsa_cache_cap_ = 0;
-    std::vector<int> qsa_layer_slab_;
+    std::vector<int> qsa_layer_slab_;       // most recent selection slab per QSA layer
+    std::vector<int> qsa_layer_prev_slab_;  // previous selection slab per QSA layer
     std::vector<int> qsa_slab_n_;
     int qsa_free_slab_ = 0;
     int32_t* ntok_dev_ = nullptr;          // 1-int device scratch for batched decode attention
