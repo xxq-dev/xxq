@@ -47,11 +47,12 @@ xxq serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF --max-context 200000
 xxq serve --model ~/models/Qwen4-35B-A3B-EXL3-v3-24GB --max-context 200000
 ```
 
-Recommended forecaster placement (download `Qwen4-35B-A3B-EXL3-v3-24GB-FORECASTER` and pass `--forecaster PATH/…-forecaster.xxqf1`; see the model card for usage):
+Recommended forecaster placement (download `Qwen4-35B-A3B-Qwen4-35B-A3B-GSQ-RCO-FORECASTER` and pass `--forecaster PATH/…-forecaster-v1.xxqf1`; see the model card for usage):
+*(Also published: `Qwen4-35B-A3B-EXL3-v3-24GB-FORECASTER` for EXL3-v3 traces. Both models share the Qwen4-35B-A3B geometry and run on any supported Qwen4-35B-A3B quant; use the model matching your target quant for best accuracy.)*
 
 ```bash
 xxq serve --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF \
-  --forecaster ~/models/Qwen4-35B-A3B-EXL3-v3-24GB-FORECASTER/qwen4-35b-a3b-exl3-v3-24gb-forecaster.xxqf1
+  --forecaster ~/models/Qwen4-35B-A3B-Qwen4-35B-A3B-GSQ-RCO-FORECASTER/qwen4-35b-a3b-gsq-rco-forecaster-v1.xxqf1
 ```
 
 From a source checkout, use `./xxq` in place of `xxq`. The server listens on `http://127.0.0.1:8097` (API base `http://127.0.0.1:8097/v1`, chat page at `/`). `--model` can be omitted when `XXQ_MODEL` is set or a known model directory is found (see [docs/USAGE.md](docs/USAGE.md)).

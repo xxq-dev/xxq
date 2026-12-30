@@ -9,7 +9,7 @@ python3 benchmark/bench.py --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF --profile
 # Standard table (4k, 32k, 128k, 200k; both domains)
 python3 benchmark/bench.py --model ~/models/Qwen4-35B-A3B-GSQ-RCO-GGUF \
   --profile standard --decode-tokens 192 \
-  --forecaster ~/models/Qwen4-35B-A3B-EXL3-v3-24GB-FORECASTER/qwen4-35b-a3b-exl3-v3-24gb-forecaster.xxqf1
+  --forecaster ~/models/Qwen4-35B-A3B-Qwen4-35B-A3B-GSQ-RCO-FORECASTER/qwen4-35b-a3b-gsq-rco-forecaster-v1.xxqf1
 
 # Custom contexts/domains
 python3 benchmark/bench.py --model DIR --contexts 4k,32k,200k --domains coding,prose --repeats 1
