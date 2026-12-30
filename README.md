@@ -7,7 +7,7 @@ Native C++/CUDA inference engine for running Qwen4-35B-A3B on a 6 GB laptop GPU 
 ## Models
 
 <details open>
-<summary><img src="assets/qwen-small.png" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B · GGUF (recommended)</b></summary>
+<summary><img src="assets/qwen-small.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B · GGUF (recommended)</b></summary>
 
 | Component | Size | Link / notes |
 |---|---:|---|
@@ -35,7 +35,7 @@ Qwen4-35B-A3B-GSQ-RCO-GGUF/
 </details>
 
 <details>
-<summary><img src="assets/qwen-small.png" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B · EXL3 v3 24GB</b></summary>
+<summary><img src="assets/qwen-small.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B · EXL3 v3 24GB</b></summary>
 
 | Component | Size | Link / notes |
 |---|---:|---|
